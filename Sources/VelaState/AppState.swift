@@ -173,6 +173,7 @@ public final class AppState {
 
     public func bootstrap() async {
         let startGeneration = sessionGeneration
+        let startNamespace = currentCacheNamespace
 
         await auth.restoreSession()
         guard startGeneration == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
@@ -180,9 +181,11 @@ public final class AppState {
         await innerTube.updateCredentials(auth.credentials)
         guard startGeneration == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
 
-        sessionGeneration &+= 1
+        if currentCacheNamespace != startNamespace {
+            sessionGeneration &+= 1
+            resetAllFeeds()
+        }
         let generation = sessionGeneration
-        resetAllFeeds()
 
         if auth.isAuthenticated, let namespace = currentCacheNamespace {
             await loadCachedAccountState(namespace: namespace, generation: generation)
@@ -265,7 +268,7 @@ public final class AppState {
     public func loadSidebarMetadata() async {
         guard !isSigningOut, auth.isAuthenticated, !isLoadingSidebarMetadata else { return }
         let generation = sessionGeneration
-        let namespace = currentCacheNamespace
+        guard let namespace = currentCacheNamespace else { return }
         isLoadingSidebarMetadata = true
 
         let client = innerTube
@@ -284,25 +287,33 @@ public final class AppState {
             sidebarMetadataTask = nil
             isLoadingSidebarMetadata = false
         }
-        guard generation == sessionGeneration, !Task.isCancelled, auth.isAuthenticated else {
+        guard !isSigningOut,
+              generation == sessionGeneration,
+              !Task.isCancelled,
+              auth.isAuthenticated,
+              currentCacheNamespace == namespace else {
             return
         }
 
         if let channels {
             subscribedChannels = channels
-            if let namespace {
-                await snapshotCache.save(channels, key: "subscribed_channels", namespace: namespace)
-            }
+            await snapshotCache.save(channels, key: "subscribed_channels", namespace: namespace)
         }
-        guard generation == sessionGeneration, !Task.isCancelled, auth.isAuthenticated else { return }
+        guard !isSigningOut,
+              generation == sessionGeneration,
+              !Task.isCancelled,
+              auth.isAuthenticated,
+              currentCacheNamespace == namespace else { return }
 
         if let playlists {
             mergePlaylistsPreservingThumbnails(playlists)
-            if let namespace {
-                await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
-            }
+            await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
         }
-        guard generation == sessionGeneration, !Task.isCancelled, auth.isAuthenticated else { return }
+        guard !isSigningOut,
+              generation == sessionGeneration,
+              !Task.isCancelled,
+              auth.isAuthenticated,
+              currentCacheNamespace == namespace else { return }
 
         if let watchLaterPage {
             let loadedIDs = Set(watchLaterPage.items.map(\.id))
@@ -311,18 +322,18 @@ public final class AppState {
             } else {
                 watchLaterVideoIDs.formUnion(loadedIDs)
             }
-            if let namespace {
-                await snapshotCache.save(watchLaterVideoIDs, key: "watch_later_ids", namespace: namespace)
-            }
+            await snapshotCache.save(watchLaterVideoIDs, key: "watch_later_ids", namespace: namespace)
         }
-        guard generation == sessionGeneration, !Task.isCancelled, auth.isAuthenticated else { return }
+        guard !isSigningOut,
+              generation == sessionGeneration,
+              !Task.isCancelled,
+              auth.isAuthenticated,
+              currentCacheNamespace == namespace else { return }
 
         if let account {
             accountInfo = account
             loadAccountAvatar(for: account, generation: generation)
-            if let namespace {
-                await snapshotCache.save(account, key: "account_info", namespace: namespace)
-            }
+            await snapshotCache.save(account, key: "account_info", namespace: namespace)
         }
     }
 
@@ -332,10 +343,15 @@ public final class AppState {
             accountAvatarImage = nil
             return
         }
+        let expectedNamespace = currentCacheNamespace
         let pipeline = thumbnailPipeline
         avatarLoadTask = Task { [weak self] in
             let image = await pipeline.image(for: url, maxPixelSize: 96)
-            guard !Task.isCancelled, let self, self.sessionGeneration == generation else { return }
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isSigningOut,
+                  self.sessionGeneration == generation,
+                  self.currentCacheNamespace == expectedNamespace else { return }
             self.accountAvatarImage = image
         }
     }
@@ -343,7 +359,7 @@ public final class AppState {
     public func refreshPlaylists() async {
         guard !isSigningOut, auth.isAuthenticated, !isLoadingPlaylists else { return }
         let generation = sessionGeneration
-        let namespace = currentCacheNamespace
+        guard let namespace = currentCacheNamespace else { return }
         isLoadingPlaylists = true
 
         let client = innerTube
@@ -357,16 +373,18 @@ public final class AppState {
             playlistRefreshTask = nil
             isLoadingPlaylists = false
         }
-        guard generation == sessionGeneration, !Task.isCancelled, auth.isAuthenticated else {
+        guard !isSigningOut,
+              generation == sessionGeneration,
+              !Task.isCancelled,
+              auth.isAuthenticated,
+              currentCacheNamespace == namespace else {
             return
         }
 
         if let playlists {
             attemptedPlaylistThumbnailIDs.removeAll()
             mergePlaylistsPreservingThumbnails(playlists)
-            if let namespace {
-                await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
-            }
+            await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
         }
     }
 
@@ -381,7 +399,7 @@ public final class AppState {
 
         attemptedPlaylistThumbnailIDs.insert(playlist.id)
         let generation = sessionGeneration
-        let namespace = currentCacheNamespace
+        guard let namespace = currentCacheNamespace else { return }
         let playlistID = playlist.id
         let client = innerTube
         let task = Task<URL?, Never> {
@@ -394,7 +412,11 @@ public final class AppState {
             playlistThumbnailTasks[playlistID] = nil
         }
 
-        guard generation == sessionGeneration, !Task.isCancelled, auth.isAuthenticated,
+        guard !isSigningOut,
+              generation == sessionGeneration,
+              !Task.isCancelled,
+              auth.isAuthenticated,
+              currentCacheNamespace == namespace,
               let thumbURL,
               let index = userPlaylists.firstIndex(where: { $0.id == playlistID }) else {
             return
@@ -403,9 +425,7 @@ public final class AppState {
         var updated = userPlaylists
         updated[index] = updated[index].withThumbnailURL(thumbURL)
         userPlaylists = updated
-        if let namespace {
-            await snapshotCache.save(updated, key: "user_playlists", namespace: namespace)
-        }
+        await snapshotCache.save(updated, key: "user_playlists", namespace: namespace)
         await thumbnailPipeline.prefetch(urls: [thumbURL], maxPixelSize: 640)
     }
 
@@ -469,11 +489,15 @@ public final class AppState {
         let onItemsLoaded: (@MainActor ([VideoItem]) -> Void)?
         if source == .watchLater {
             onItemsLoaded = { [weak self] items in
-                guard let self, !self.isSigningOut, self.sessionGeneration == generation, self.auth.isAuthenticated else { return }
+                guard let self,
+                      !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.auth.isAuthenticated,
+                      self.currentCacheNamespace == expectedNamespace else { return }
                 for item in items {
                     self.watchLaterVideoIDs.insert(item.id)
                 }
-                self.persistWatchLaterIDs()
+                self.persistWatchLaterIDs(namespace: expectedNamespace)
             }
         } else {
             onItemsLoaded = nil
@@ -487,7 +511,9 @@ public final class AppState {
             onItemsLoaded: onItemsLoaded,
             isSessionActive: { [weak self] in
                 guard let self else { return false }
-                return !self.isSigningOut && self.sessionGeneration == generation
+                return !self.isSigningOut
+                    && self.sessionGeneration == generation
+                    && self.currentCacheNamespace == expectedNamespace
             }
         )
         feedStores[source] = created
@@ -680,11 +706,15 @@ public final class AppState {
 
     public func makeWatchStore(for video: VideoItem) -> WatchStore {
         let generation = sessionGeneration
+        let expectedNamespace = currentCacheNamespace
         return WatchStore(
             video: video,
             initialSavedToWatchLater: isVideoInWatchLater(video.id),
             watchLaterLookup: { [weak self] videoId in
-                guard let self, !self.isSigningOut, self.sessionGeneration == generation else {
+                guard let self,
+                      !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.currentCacheNamespace == expectedNamespace else {
                     return false
                 }
                 return self.isVideoInWatchLater(videoId)
@@ -693,7 +723,8 @@ public final class AppState {
                 self?.updateWatchLaterStatus(
                     videoId: videoId,
                     saved: saved,
-                    expectedSessionGeneration: generation
+                    expectedSessionGeneration: generation,
+                    expectedCacheNamespace: expectedNamespace
                 )
             }
         )
@@ -706,10 +737,18 @@ public final class AppState {
     public func updateWatchLaterStatus(
         videoId: String,
         saved: Bool,
-        expectedSessionGeneration: UInt64? = nil
+        expectedSessionGeneration: UInt64? = nil,
+        expectedCacheNamespace: String? = nil
     ) {
-        guard !isSigningOut, auth.isAuthenticated else { return }
+        guard !isSigningOut,
+              auth.isAuthenticated,
+              let activeNamespace = currentCacheNamespace else {
+            return
+        }
         if let expectedSessionGeneration, expectedSessionGeneration != sessionGeneration {
+            return
+        }
+        if let expectedCacheNamespace, expectedCacheNamespace != activeNamespace {
             return
         }
         if saved {
@@ -717,20 +756,28 @@ public final class AppState {
         } else {
             watchLaterVideoIDs.remove(videoId)
         }
-        persistWatchLaterIDs()
+        persistWatchLaterIDs(namespace: activeNamespace)
         feedStores[.watchLater]?.reset()
     }
 
-    private func persistWatchLaterIDs() {
+    private func persistWatchLaterIDs(namespace explicitNamespace: String? = nil) {
         watchLaterSaveTask?.cancel()
-        guard let namespace = currentCacheNamespace else {
+        guard let namespace = explicitNamespace ?? currentCacheNamespace else {
             watchLaterSaveTask = nil
             return
         }
         let snapshot = watchLaterVideoIDs
         let cache = snapshotCache
-        watchLaterSaveTask = Task {
+        let generation = sessionGeneration
+        watchLaterSaveTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
+            if let self {
+                guard !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.currentCacheNamespace == namespace else {
+                    return
+                }
+            }
             await cache.save(snapshot, key: "watch_later_ids", namespace: namespace)
         }
     }
@@ -742,12 +789,22 @@ public final class AppState {
             return
         }
         let generation = sessionGeneration
+        let expectedNamespace = currentCacheNamespace
         do {
             try await innerTube.editWatchLater(videoId: videoId, add: true)
-            guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, auth.isAuthenticated else {
+            guard !isSigningOut,
+                  generation == sessionGeneration,
+                  currentCacheNamespace == expectedNamespace,
+                  !Task.isCancelled,
+                  auth.isAuthenticated else {
                 return
             }
-            updateWatchLaterStatus(videoId: videoId, saved: true, expectedSessionGeneration: generation)
+            updateWatchLaterStatus(
+                videoId: videoId,
+                saved: true,
+                expectedSessionGeneration: generation,
+                expectedCacheNamespace: expectedNamespace
+            )
         } catch {
             // Preserve existing Watch Later state if network request fails.
         }

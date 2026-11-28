@@ -4,6 +4,29 @@ import VelaCore
 import WebKit
 
 @MainActor
+public protocol CookieStoreProviding: AnyObject {
+    func allCookies() async -> [HTTPCookie]
+    func deleteCookie(_ cookie: HTTPCookie) async
+}
+
+@MainActor
+public final class WKHTTPCookieStoreAdapter: CookieStoreProviding {
+    private let store: WKHTTPCookieStore
+
+    public init(store: WKHTTPCookieStore = WKWebsiteDataStore.default().httpCookieStore) {
+        self.store = store
+    }
+
+    public func allCookies() async -> [HTTPCookie] {
+        await store.allCookies()
+    }
+
+    public func deleteCookie(_ cookie: HTTPCookie) async {
+        await store.deleteCookie(cookie)
+    }
+}
+
+@MainActor
 public protocol AuthSessionProviding: AnyObject, Observable {
     var credentials: AuthCredentials { get }
     var isCheckingSession: Bool { get }
@@ -25,46 +48,75 @@ public final class AuthSessionManager: AuthSessionProviding {
         credentials.isAuthenticated
     }
 
-    private let innerTube: any InnerTubeService
-    private let snapshotCache: SnapshotCache
-    private let thumbnailPipeline: ThumbnailPipeline
+    @ObservationIgnored private let innerTube: any InnerTubeService
+    @ObservationIgnored private let snapshotCache: SnapshotCache
+    @ObservationIgnored private let thumbnailPipeline: ThumbnailPipeline
+    @ObservationIgnored private let cookieStore: any CookieStoreProviding
+
+    @ObservationIgnored private var sessionEpoch: UInt64 = 0
+    @ObservationIgnored private var isSigningOut = false
 
     public init(
         innerTube: any InnerTubeService,
         snapshotCache: SnapshotCache = .shared,
-        thumbnailPipeline: ThumbnailPipeline = .shared
+        thumbnailPipeline: ThumbnailPipeline = .shared,
+        cookieStore: (any CookieStoreProviding)? = nil
     ) {
         self.innerTube = innerTube
         self.snapshotCache = snapshotCache
         self.thumbnailPipeline = thumbnailPipeline
+        self.cookieStore = cookieStore ?? WKHTTPCookieStoreAdapter()
     }
 
     public func restoreSession() async {
-        isCheckingSession = true
-        defer { isCheckingSession = false }
+        guard !isSigningOut else { return }
 
-        let allCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        isCheckingSession = true
+        defer {
+            if sessionEpoch == epoch {
+                isCheckingSession = false
+            }
+        }
+
+        let allCookies = await cookieStore.allCookies()
+        guard sessionEpoch == epoch, !isSigningOut, !Task.isCancelled else {
+            return
+        }
+
         let parsed = Self.extractCredentials(from: allCookies)
         self.credentials = parsed
         await innerTube.updateCredentials(parsed)
+
+        if sessionEpoch != epoch || isSigningOut {
+            await innerTube.updateCredentials(self.credentials)
+        }
     }
 
     public func signOut() async {
+        sessionEpoch &+= 1
+        isSigningOut = true
+        isCheckingSession = false
+        defer { isSigningOut = false }
+
         let empty = AuthCredentials(cookieHeader: "")
         self.credentials = empty
         await innerTube.updateCredentials(empty)
 
-        let store = WKWebsiteDataStore.default().httpCookieStore
-        let allCookies = await store.allCookies()
+        let allCookies = await cookieStore.allCookies()
         for cookie in allCookies {
             let domain = cookie.domain.lowercased()
             if domain.contains("youtube.com") || domain.contains("google.com") || domain.contains("youtu.be") {
-                await store.deleteCookie(cookie)
+                await cookieStore.deleteCookie(cookie)
             }
         }
 
         await snapshotCache.clearAll()
         await thumbnailPipeline.clearAll()
+        if self.credentials == empty {
+            await innerTube.updateCredentials(empty)
+        }
     }
 
     public static func extractCredentials(

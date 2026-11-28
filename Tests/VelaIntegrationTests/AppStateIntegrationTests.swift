@@ -26,6 +26,7 @@ actor MockInnerTubeService: InnerTubeService {
     var commentsHandler: (@Sendable (String) async throws -> CommentsPage)?
     var editWatchLaterHandler: (@Sendable (String, Bool) async throws -> Void)?
 
+    private(set) var lastUpdatedCredentials: AuthCredentials?
     private(set) var fetchedHomeCount = 0
     private(set) var fetchedPlaylistsCount = 0
     private(set) var fetchedPlaylistFeedIDs: [String] = []
@@ -74,7 +75,9 @@ actor MockInnerTubeService: InnerTubeService {
         editWatchLaterHandler = handler
     }
 
-    func updateCredentials(_ newCredentials: AuthCredentials) async {}
+    func updateCredentials(_ newCredentials: AuthCredentials) async {
+        lastUpdatedCredentials = newCredentials
+    }
     func bootstrapClientContext() async {}
 
     func fetchHome(continuation: String?) async throws -> FeedPage {

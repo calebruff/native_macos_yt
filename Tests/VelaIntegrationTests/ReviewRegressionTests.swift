@@ -563,4 +563,163 @@ struct ReviewRegressionTests {
         let updatedSnapshot = await snapshots.load(FeedPage.self, key: "feed_home", namespace: credsA.cacheNamespace)
         #expect(updatedSnapshot?.items.map(\.id) == ["online-home-2"])
     }
+
+    @Test("Watch Later completions arriving between credential update and onAuthenticated do not write into Account B cache")
+    func watchLaterDuringCredentialTransitionWindowDoesNotLeakToAccountB() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let watchGate = AsyncGate()
+        let feedGate = AsyncGate()
+        let service = MockInnerTubeService()
+        await service.setEditWatchLaterHandler { videoId, _ in
+            if videoId == "vid-wl-watch-gap" {
+                await watchGate.arriveAndWaitForRelease()
+            } else if videoId == "vid-wl-feed-gap" {
+                await feedGate.arriveAndWaitForRelease()
+            }
+        }
+        await service.setPlaylistFeedHandler { playlistId, _ in
+            if playlistId == "WL" {
+                return FeedPage(
+                    items: [VideoItem(id: "vid-wl-b1", title: "Account B WL", channelName: "ChB")],
+                    continuation: "wl-b-page-2"
+                )
+            }
+            return FeedPage(items: [])
+        }
+
+        let credsA = AuthCredentials(cookieHeader: "SAPISID=sapiA", sapisid: "sapiA")
+        let credsB = AuthCredentials(cookieHeader: "SAPISID=sapiB", sapisid: "sapiB")
+        let auth = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let watchStoreA = appState.makeWatchStore(for: VideoItem(id: "vid-wl-watch-gap", title: "A Watch", channelName: "ChA"))
+        let watchTask = Task { await watchStoreA.toggleWatchLater(using: service) }
+        let feedTask = Task { await appState.saveToWatchLater(videoId: "vid-wl-feed-gap") }
+
+        await watchGate.waitUntilArrived()
+        await feedGate.waitUntilArrived()
+
+        // Reproduce login sheet updating credentials to Account B BEFORE onAuthenticated() advances sessionGeneration.
+        auth.credentials = credsB
+
+        await watchGate.release()
+        await feedGate.release()
+        await watchTask.value
+        await feedTask.value
+        await Task.yield()
+
+        #expect(appState.isVideoInWatchLater("vid-wl-watch-gap") == false)
+        #expect(appState.isVideoInWatchLater("vid-wl-feed-gap") == false)
+        let premigrationCacheB = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: credsB.cacheNamespace)
+        #expect(premigrationCacheB == nil)
+
+        // After onAuthenticated() loads Account B WL (page 1 with continuation), leaked Account A IDs must still be absent.
+        await appState.onAuthenticated()
+        #expect(appState.isVideoInWatchLater("vid-wl-b1") == true)
+        #expect(appState.isVideoInWatchLater("vid-wl-watch-gap") == false)
+        #expect(appState.isVideoInWatchLater("vid-wl-feed-gap") == false)
+    }
+
+    @Test("In-flight restoreSession completing during signOut cookie deletion cannot resurrect Account A credentials")
+    func unfinishedRestoreSessionCannotUndoSignOut() async throws {
+        @MainActor
+        final class MockCookieStore: CookieStoreProviding {
+            var cookies: [HTTPCookie]
+            var onFirstAllCookies: (@MainActor () async -> Void)?
+            var onDeleteCookie: (@MainActor () async -> Void)?
+            private var allCookiesCalls = 0
+
+            init(cookies: [HTTPCookie]) {
+                self.cookies = cookies
+            }
+
+            func allCookies() async -> [HTTPCookie] {
+                allCookiesCalls += 1
+                let snapshot = cookies
+                if allCookiesCalls == 1, let hook = onFirstAllCookies {
+                    await hook()
+                }
+                return snapshot
+            }
+
+            func deleteCookie(_ cookie: HTTPCookie) async {
+                if let hook = onDeleteCookie {
+                    await hook()
+                }
+                cookies.removeAll { $0.name == cookie.name && $0.domain == cookie.domain && $0.path == cookie.path }
+            }
+        }
+
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let restoreGate = AsyncGate()
+        let deleteGate = AsyncGate()
+        let cookieA = try #require(HTTPCookie(properties: [
+            .domain: ".youtube.com", .path: "/", .name: "SAPISID", .value: "sapiA", .secure: "TRUE"
+        ]))
+        let cookieStore = MockCookieStore(cookies: [cookieA])
+        cookieStore.onFirstAllCookies = {
+            await restoreGate.arriveAndWaitForRelease()
+        }
+        cookieStore.onDeleteCookie = {
+            await deleteGate.arriveAndWaitForRelease()
+        }
+
+        let service = MockInnerTubeService()
+        let manager = AuthSessionManager(
+            innerTube: service,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            cookieStore: cookieStore
+        )
+
+        let restoreTask = Task {
+            await manager.restoreSession()
+        }
+        await restoreGate.waitUntilArrived()
+
+        let signOutTask = Task {
+            await manager.signOut()
+        }
+        await deleteGate.waitUntilArrived()
+
+        // Release old restoreSession while signOut is mid-deletion.
+        await restoreGate.release()
+        await restoreTask.value
+
+        #expect(manager.isAuthenticated == false)
+        #expect(manager.credentials.sapisid == nil)
+        #expect(manager.isCheckingSession == false)
+        #expect(await service.lastUpdatedCredentials?.isAuthenticated == false)
+
+        await deleteGate.release()
+        await signOutTask.value
+
+        #expect(manager.isAuthenticated == false)
+        #expect(manager.credentials.sapisid == nil)
+        #expect(manager.isCheckingSession == false)
+        #expect(cookieStore.cookies.isEmpty)
+        #expect(await service.lastUpdatedCredentials?.isAuthenticated == false)
+
+        // Signing in afterwards as Account B still works cleanly.
+        let cookieB = try #require(HTTPCookie(properties: [
+            .domain: ".youtube.com", .path: "/", .name: "SAPISID", .value: "sapiB", .secure: "TRUE"
+        ]))
+        cookieStore.onDeleteCookie = nil
+        cookieStore.cookies = [cookieB]
+        await manager.restoreSession()
+
+        #expect(manager.isAuthenticated == true)
+        #expect(manager.credentials.sapisid == "sapiB")
+        #expect(await service.lastUpdatedCredentials?.sapisid == "sapiB")
+    }
 }
