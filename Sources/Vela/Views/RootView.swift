@@ -69,15 +69,6 @@ struct RootView: View {
                 ToolbarSpacer(.flexible)
 
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if let query = appState.submittedSearchQuery {
-                        Button {
-                            appState.clearSearch()
-                        } label: {
-                            Label("Сбросить поиск «\(query)»", systemImage: "xmark.circle")
-                        }
-                        .help("Сбросить результаты поиска")
-                    }
-
                     collapsibleSearchControl
 
                     Button {
