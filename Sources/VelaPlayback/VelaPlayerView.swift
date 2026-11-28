@@ -18,6 +18,10 @@ public struct VelaPlayerView: NSViewRepresentable {
     public func updateNSView(_ nsView: PlayerContainerNSView, context: Context) {
         nsView.attach(webView: engine.webView)
     }
+
+    public static func dismantleNSView(_ nsView: PlayerContainerNSView, coordinator: ()) {
+        nsView.detach()
+    }
 }
 
 @MainActor
@@ -51,5 +55,13 @@ public final class PlayerContainerNSView: NSView {
         } else if webView.frame != bounds {
             webView.frame = bounds
         }
+    }
+
+    func detach() {
+        guard let hostedWebView else { return }
+        if hostedWebView.superview === self {
+            hostedWebView.removeFromSuperview()
+        }
+        self.hostedWebView = nil
     }
 }

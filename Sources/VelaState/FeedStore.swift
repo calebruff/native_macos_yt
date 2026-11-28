@@ -13,44 +13,85 @@ public final class FeedStore {
     public private(set) var errorMessage: String?
 
     private var hasLoadedOnce = false
+    private var requestGeneration: UInt64 = 0
+    private var activeRefreshTask: Task<FeedPage, Error>?
+    private var activeLoadMoreTask: Task<FeedPage, Error>?
 
-    public init(source: FeedSource) {
+    private let snapshotCache: SnapshotCache
+    private let thumbnailPipeline: ThumbnailPipeline
+
+    public init(
+        source: FeedSource,
+        snapshotCache: SnapshotCache = .shared,
+        thumbnailPipeline: ThumbnailPipeline = .shared
+    ) {
         self.source = source
+        self.snapshotCache = snapshotCache
+        self.thumbnailPipeline = thumbnailPipeline
     }
 
-    public func loadIfNeeded(using client: InnerTubeClient) async {
+    public func loadIfNeeded(using client: any InnerTubeService) async {
         guard !hasLoadedOnce else { return }
-        if let snapshotKey, let cached = await SnapshotCache.shared.load(FeedPage.self, key: snapshotKey), !cached.items.isEmpty {
+        let generation = requestGeneration
+        if let snapshotKey,
+           let cached = await snapshotCache.load(FeedPage.self, key: snapshotKey),
+           generation == requestGeneration,
+           !Task.isCancelled,
+           !cached.items.isEmpty {
             items = ContentFilter.filterVideos(cached.items)
             continuation = cached.continuation
         }
+        guard generation == requestGeneration, !Task.isCancelled else { return }
         await refresh(using: client)
     }
 
-    public func refresh(using client: InnerTubeClient) async {
+    public func refresh(using client: any InnerTubeService) async {
         guard !isLoading else { return }
+        let generation = requestGeneration
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+
+        let source = self.source
+        let task = Task<FeedPage, Error> {
+            try await Self.fetchPage(source: source, continuation: nil, using: client)
+        }
+        activeRefreshTask = task
+
+        defer {
+            if requestGeneration == generation {
+                activeRefreshTask = nil
+                isLoading = false
+            }
+        }
 
         do {
-            let page = try await fetchPage(continuation: nil, using: client)
+            let page = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard requestGeneration == generation, !Task.isCancelled else { return }
             items = ContentFilter.filterVideos(page.items)
             continuation = page.continuation
             hasLoadedOnce = true
 
             if let snapshotKey {
-                await SnapshotCache.shared.save(FeedPage(items: Array(items.prefix(40)), continuation: continuation), key: snapshotKey)
+                await snapshotCache.save(
+                    FeedPage(items: Array(items.prefix(40)), continuation: continuation),
+                    key: snapshotKey
+                )
             }
+            guard requestGeneration == generation, !Task.isCancelled else { return }
             prefetchThumbnails(for: items.prefix(12))
         } catch {
+            guard requestGeneration == generation, !Task.isCancelled else { return }
             if items.isEmpty {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
     }
 
-    public func loadMoreIfNeeded(currentItem: VideoItem, using client: InnerTubeClient) async {
+    public func loadMoreIfNeeded(currentItem: VideoItem, using client: any InnerTubeService) async {
         guard let token = continuation, !token.isEmpty,
               !isLoading, !isLoadingMore else {
             return
@@ -61,11 +102,29 @@ public final class FeedStore {
             return
         }
 
+        let generation = requestGeneration
         isLoadingMore = true
-        defer { isLoadingMore = false }
+
+        let source = self.source
+        let task = Task<FeedPage, Error> {
+            try await Self.fetchPage(source: source, continuation: token, using: client)
+        }
+        activeLoadMoreTask = task
+
+        defer {
+            if requestGeneration == generation {
+                activeLoadMoreTask = nil
+                isLoadingMore = false
+            }
+        }
 
         do {
-            let nextPage = try await fetchPage(continuation: token, using: client)
+            let nextPage = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard requestGeneration == generation, !Task.isCancelled else { return }
             let merged = ContentFilter.filterVideos(items + nextPage.items)
             items = merged
             continuation = nextPage.continuation
@@ -76,13 +135,24 @@ public final class FeedStore {
     }
 
     public func reset() {
+        requestGeneration &+= 1
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
+        activeLoadMoreTask?.cancel()
+        activeLoadMoreTask = nil
+        isLoading = false
+        isLoadingMore = false
         items = []
         continuation = nil
         errorMessage = nil
         hasLoadedOnce = false
     }
 
-    private func fetchPage(continuation: String?, using client: InnerTubeClient) async throws -> FeedPage {
+    private nonisolated static func fetchPage(
+        source: FeedSource,
+        continuation: String?,
+        using client: any InnerTubeService
+    ) async throws -> FeedPage {
         switch source {
         case .home:
             return try await client.fetchHome(continuation: continuation)
@@ -114,8 +184,9 @@ public final class FeedStore {
     private func prefetchThumbnails(for slice: ArraySlice<VideoItem>) {
         let urls = slice.compactMap(\.thumbnailURL)
         guard !urls.isEmpty else { return }
+        let pipeline = thumbnailPipeline
         Task {
-            await ThumbnailPipeline.shared.prefetch(urls: urls, maxPixelSize: 680)
+            await pipeline.prefetch(urls: urls, maxPixelSize: 680)
         }
     }
 }

@@ -1,5 +1,6 @@
 import SwiftUI
 import VelaCore
+import VelaState
 
 struct PlaylistsView: View {
     let appState: AppState
@@ -33,6 +34,9 @@ struct PlaylistsView: View {
                             PlaylistCardView(playlist: playlist) {
                                 appState.openPlaylist(playlist)
                             }
+                            .task(id: playlist.id) {
+                                await appState.loadLatestThumbnailIfNeeded(for: playlist)
+                            }
                         }
                     }
                     .padding(20)
@@ -41,12 +45,8 @@ struct PlaylistsView: View {
         }
         .navigationTitle("Плейлисты")
         .task(id: appState.auth.isAuthenticated) {
-            if appState.auth.isAuthenticated {
-                if appState.userPlaylists.isEmpty {
-                    await appState.refreshPlaylists()
-                } else {
-                    await appState.enrichPlaylistLatestThumbnails()
-                }
+            if appState.auth.isAuthenticated && appState.userPlaylists.isEmpty {
+                await appState.refreshPlaylists()
             }
         }
     }

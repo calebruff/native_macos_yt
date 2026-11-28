@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import VelaState
 
 @MainActor
 final class VelaAppDelegate: NSObject, NSApplicationDelegate {
@@ -25,7 +26,7 @@ struct VelaApp: App {
     @State private var appState = AppState()
 
     var body: some Scene {
-        WindowGroup("Vela") {
+        Window("Vela", id: "main") {
             RootView(appState: appState)
                 .frame(minWidth: 920, minHeight: 620)
                 .onAppear {
@@ -56,13 +57,13 @@ struct VelaApp: App {
                 }
                 .keyboardShortcut("f", modifiers: .command)
 
-                Button("Назад к ленте") {
-                    appState.closeWatch()
+                Button("Назад") {
+                    appState.navigateBack()
                 }
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(appState.navigationPath.isEmpty)
 
-                Button("Обновить ленту") {
+                Button("Обновить") {
                     Task { await appState.refreshActiveFeed() }
                 }
                 .keyboardShortcut("r", modifiers: .command)

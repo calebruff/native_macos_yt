@@ -15,67 +15,86 @@ public actor ThumbnailPipeline {
     private let memoryCache = NSCache<NSString, CGImageBox>()
     private let session: URLSession
     private let diskDirectory: URL
+    private let maxDiskBytes: Int
+    private let trimWriteInterval: Int
+    private var writesSinceLastTrim = 0
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
+    private var inFlightDownloads: [String: Task<Data?, Never>] = [:]
 
-    public init() {
+    public init(
+        session: URLSession? = nil,
+        diskDirectory: URL? = nil,
+        maxDiskBytes: Int = 80 * 1024 * 1024,
+        trimWriteInterval: Int = 16
+    ) {
         memoryCache.countLimit = 240
         memoryCache.totalCostLimit = 48 * 1024 * 1024
 
-        let config = URLSessionConfiguration.default
-        config.httpMaximumConnectionsPerHost = 8
-        config.timeoutIntervalForRequest = 12
-        self.session = URLSession(configuration: config)
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.default
+            config.httpMaximumConnectionsPerHost = 8
+            config.timeoutIntervalForRequest = 12
+            self.session = URLSession(configuration: config)
+        }
 
-        let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        self.diskDirectory = cachesBase.appendingPathComponent("VelaThumbnails", isDirectory: true)
-        try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+        if let diskDirectory {
+            self.diskDirectory = diskDirectory
+        } else {
+            let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            self.diskDirectory = cachesBase.appendingPathComponent("VelaThumbnails", isDirectory: true)
+        }
+
+        self.maxDiskBytes = max(0, maxDiskBytes)
+        self.trimWriteInterval = max(1, trimWriteInterval)
+        try? FileManager.default.createDirectory(at: self.diskDirectory, withIntermediateDirectories: true)
     }
 
     public func image(for url: URL, maxPixelSize: Int = 720) async -> CGImage? {
-        let cacheKey = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
-        if let cached = memoryCache.object(forKey: cacheKey as NSString) {
+        let memoryKey = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
+        if let cached = memoryCache.object(forKey: memoryKey as NSString) {
             return cached.image
         }
 
-        if let existingTask = inFlight[cacheKey] {
+        if let existingTask = inFlight[memoryKey] {
             return await existingTask.value
         }
 
-        let task = Task<CGImage?, Never> { [diskDirectory, session] in
-            let diskURL = diskDirectory.appendingPathComponent(cacheKey)
-            if let diskData = try? Data(contentsOf: diskURL),
+        let diskKey = Self.diskCacheKey(for: url)
+        let diskURL = diskDirectory.appendingPathComponent(diskKey)
+
+        let task = Task<CGImage?, Never> {
+            if let diskData = Self.readDiskData(at: diskURL),
                let decoded = Self.downsample(data: diskData, maxPixelSize: maxPixelSize) {
+                Self.touchDiskFile(at: diskURL)
                 return decoded
             }
 
-            var request = URLRequest(url: url)
-            request.cachePolicy = .returnCacheDataElseLoad
-            guard let (data, response) = try? await session.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode),
+            guard let data = await self.downloadOriginalData(for: url, diskKey: diskKey),
                   let decoded = Self.downsample(data: data, maxPixelSize: maxPixelSize) else {
                 return nil
             }
 
-            try? data.write(to: diskURL, options: .atomic)
+            self.persistOriginalDataToDisk(data, at: diskURL)
             return decoded
         }
 
-        inFlight[cacheKey] = task
+        inFlight[memoryKey] = task
         let result = await task.value
-        inFlight[cacheKey] = nil
+        inFlight[memoryKey] = nil
 
         if let result {
             let cost = result.bytesPerRow * result.height
-            memoryCache.setObject(CGImageBox(result), forKey: cacheKey as NSString, cost: cost)
+            memoryCache.setObject(CGImageBox(result), forKey: memoryKey as NSString, cost: cost)
         }
         return result
     }
 
     public func prefetch(urls: [URL], maxPixelSize: Int = 720) {
         for url in urls.prefix(16) {
-            let key = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
+            let key = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
             if memoryCache.object(forKey: key as NSString) != nil || inFlight[key] != nil {
                 continue
             }
@@ -91,8 +110,127 @@ public actor ThumbnailPipeline {
             task.cancel()
         }
         inFlight.removeAll()
+        for task in inFlightDownloads.values {
+            task.cancel()
+        }
+        inFlightDownloads.removeAll()
+        writesSinceLastTrim = 0
         try? FileManager.default.removeItem(at: diskDirectory)
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+    }
+
+    public func diskCacheUsage() -> Int {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: diskDirectory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        var total = 0
+        for fileURL in entries {
+            guard let values = try? fileURL.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true,
+                  let size = values.fileSize else {
+                continue
+            }
+            total += size
+        }
+        return total
+    }
+
+    public func trimDiskCacheIfNeeded() {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: diskDirectory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        struct DiskEntry {
+            let url: URL
+            let size: Int
+            let modifiedAt: Date
+        }
+
+        var files: [DiskEntry] = []
+        var totalBytes = 0
+
+        for fileURL in entries {
+            guard let values = try? fileURL.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true,
+                  let size = values.fileSize else {
+                continue
+            }
+            let modified = values.contentModificationDate ?? .distantPast
+            files.append(DiskEntry(url: fileURL, size: size, modifiedAt: modified))
+            totalBytes += size
+        }
+
+        guard totalBytes > maxDiskBytes else { return }
+
+        files.sort {
+            if $0.modifiedAt != $1.modifiedAt {
+                return $0.modifiedAt < $1.modifiedAt
+            }
+            return $0.url.lastPathComponent < $1.url.lastPathComponent
+        }
+
+        for entry in files {
+            guard totalBytes > maxDiskBytes else { break }
+            if (try? FileManager.default.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+            }
+        }
+    }
+
+    private func downloadOriginalData(for url: URL, diskKey: String) async -> Data? {
+        if let existing = inFlightDownloads[diskKey] {
+            return await existing.value
+        }
+
+        let downloadTask = Task<Data?, Never> { [session] in
+            var request = URLRequest(url: url)
+            request.cachePolicy = .returnCacheDataElseLoad
+            guard let (data, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                return nil
+            }
+            return data
+        }
+
+        inFlightDownloads[diskKey] = downloadTask
+        let result = await downloadTask.value
+        inFlightDownloads[diskKey] = nil
+        return result
+    }
+
+    private func persistOriginalDataToDisk(_ data: Data, at diskURL: URL) {
+        guard maxDiskBytes > 0, data.count <= maxDiskBytes else { return }
+        if (try? data.write(to: diskURL, options: .atomic)) != nil {
+            Self.touchDiskFile(at: diskURL)
+            writesSinceLastTrim += 1
+            if writesSinceLastTrim >= trimWriteInterval {
+                writesSinceLastTrim = 0
+                trimDiskCacheIfNeeded()
+            }
+        }
+    }
+
+    private nonisolated static func readDiskData(at diskURL: URL) -> Data? {
+        try? Data(contentsOf: diskURL)
+    }
+
+    private nonisolated static func touchDiskFile(at diskURL: URL) {
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()],
+            ofItemAtPath: diskURL.path
+        )
     }
 
     private static func downsample(data: Data, maxPixelSize: Int) -> CGImage? {
@@ -111,8 +249,15 @@ public actor ThumbnailPipeline {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, downsampleOptions as CFDictionary)
     }
 
-    private static func cacheKey(for url: URL, maxPixelSize: Int) -> String {
-        let input = "\(url.absoluteString)|\(maxPixelSize)"
+    private static func memoryCacheKey(for url: URL, maxPixelSize: Int) -> String {
+        sha256Hex("\(url.absoluteString)|\(maxPixelSize)")
+    }
+
+    private static func diskCacheKey(for url: URL) -> String {
+        sha256Hex(url.absoluteString)
+    }
+
+    private static func sha256Hex(_ input: String) -> String {
         let digest = SHA256.hash(data: Data(input.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

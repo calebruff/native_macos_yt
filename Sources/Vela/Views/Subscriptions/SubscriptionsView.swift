@@ -1,5 +1,6 @@
 import SwiftUI
 import VelaCore
+import VelaState
 
 struct SubscriptionsView: View {
     @Bindable var appState: AppState

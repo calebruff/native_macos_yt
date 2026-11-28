@@ -1,9 +1,10 @@
 import SwiftUI
 import VelaCore
+import VelaState
 
 struct CommentsSectionView: View {
     let store: WatchStore
-    let client: InnerTubeClient
+    let client: any InnerTubeService
     let commentsCountText: String?
 
     var body: some View {

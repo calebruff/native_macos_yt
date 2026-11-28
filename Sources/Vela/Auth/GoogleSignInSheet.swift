@@ -1,10 +1,11 @@
 import AppKit
 import SwiftUI
+import VelaState
 import WebKit
 
 struct GoogleSignInSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let authManager: AuthSessionManager
+    let authManager: any AuthSessionProviding
     let onAuthenticated: @MainActor () -> Void
 
     @State private var isLoadingPage = true

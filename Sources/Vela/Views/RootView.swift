@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 import VelaCore
+import VelaState
 
 struct RootView: View {
     @Bindable var appState: AppState

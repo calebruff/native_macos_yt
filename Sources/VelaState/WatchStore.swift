@@ -31,7 +31,7 @@ public final class WatchStore {
         self.video = video
     }
 
-    public func loadDetails(using client: InnerTubeClient) async {
+    public func loadDetails(using client: any InnerTubeService) async {
         guard !isLoadingDetails else { return }
         isLoadingDetails = true
         detailsError = nil
@@ -49,15 +49,25 @@ public final class WatchStore {
         }
     }
 
-    public func loadInitialCommentsIfNeeded(using client: InnerTubeClient) async {
-        guard !hasTriggeredCommentsLoad, let token = commentsContinuation else { return }
-        hasTriggeredCommentsLoad = true
+    public func reload(using client: any InnerTubeService) async {
+        hasTriggeredCommentsLoad = false
+        comments = []
+        commentsContinuation = nil
+        commentsError = nil
+        expandedReplies = [:]
+        loadingRepliesFor = []
+        await loadDetails(using: client)
+    }
+
+    public func loadInitialCommentsIfNeeded(using client: any InnerTubeService) async {
+        guard !hasTriggeredCommentsLoad, !isLoadingComments, let token = commentsContinuation else { return }
         isLoadingComments = true
         commentsError = nil
         defer { isLoadingComments = false }
 
         do {
             let page = try await client.fetchComments(continuation: token)
+            hasTriggeredCommentsLoad = true
             comments = page.items
             commentsContinuation = page.continuation
         } catch {
@@ -65,7 +75,7 @@ public final class WatchStore {
         }
     }
 
-    public func loadMoreComments(using client: InnerTubeClient) async {
+    public func loadMoreComments(using client: any InnerTubeService) async {
         guard let token = commentsContinuation, !isLoadingMoreComments, !isLoadingComments else { return }
         isLoadingMoreComments = true
         defer { isLoadingMoreComments = false }
@@ -81,7 +91,7 @@ public final class WatchStore {
         }
     }
 
-    public func toggleReplies(for comment: CommentItem, using client: InnerTubeClient) async {
+    public func toggleReplies(for comment: CommentItem, using client: any InnerTubeService) async {
         if expandedReplies[comment.id] != nil {
             expandedReplies.removeValue(forKey: comment.id)
             return
@@ -100,7 +110,7 @@ public final class WatchStore {
         }
     }
 
-    public func toggleLike(using client: InnerTubeClient) async {
+    public func toggleLike(using client: any InnerTubeService) async {
         let target = !isLiked
         isLiked = target
         do {
@@ -111,7 +121,7 @@ public final class WatchStore {
         }
     }
 
-    public func toggleWatchLater(using client: InnerTubeClient) async {
+    public func toggleWatchLater(using client: any InnerTubeService) async {
         let target = !isSavedToWatchLater
         isSavedToWatchLater = target
         do {
@@ -123,7 +133,7 @@ public final class WatchStore {
         }
     }
 
-    public func toggleSubscribe(using client: InnerTubeClient) async {
+    public func toggleSubscribe(using client: any InnerTubeService) async {
         guard let channelId = details?.channelId ?? video.channelId else { return }
         let target = !isSubscribed
         isSubscribed = target

@@ -20,7 +20,7 @@ public enum InnerTubeError: Error, LocalizedError, Sendable {
     }
 }
 
-public actor InnerTubeClient {
+public actor InnerTubeClient: InnerTubeService {
     private let session: URLSession
     private var credentials: AuthCredentials
     private var clientVersion: String

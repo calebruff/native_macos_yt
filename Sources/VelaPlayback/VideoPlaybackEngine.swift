@@ -33,6 +33,7 @@ public protocol VideoPlaybackEngine: AnyObject {
     func seekBy(_ delta: TimeInterval)
     func setPlaybackRate(_ rate: Double)
     func toggleMute()
+    func switchToEmbedMode()
     func switchToMinimalFallback()
     func stop()
 }

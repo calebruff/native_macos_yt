@@ -1,9 +1,10 @@
 import SwiftUI
 import VelaCore
+import VelaState
 
 struct VideoGridView: View {
     let store: FeedStore
-    let client: InnerTubeClient
+    let client: any InnerTubeService
     var emptyTitle: String = "Видео не найдены"
     var emptyDescription: String = "Попробуйте обновить ленту или выбрать другой раздел."
     var emptySystemImage: String = "film.stack"

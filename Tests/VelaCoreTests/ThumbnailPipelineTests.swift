@@ -1,0 +1,227 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Testing
+@testable import VelaCore
+
+private final class StubURLProtocol: URLProtocol {
+    final class Registry: @unchecked Sendable {
+        static let shared = Registry()
+        private let lock = NSLock()
+        private var responses: [URL: (data: Data, statusCode: Int)] = [:]
+        private var hits: [URL: Int] = [:]
+
+        func register(url: URL, data: Data, statusCode: Int = 200) {
+            lock.lock()
+            defer { lock.unlock() }
+            responses[url] = (data, statusCode)
+            hits[url] = 0
+        }
+
+        func clear(urls: [URL]) {
+            lock.lock()
+            defer { lock.unlock() }
+            for url in urls {
+                responses.removeValue(forKey: url)
+                hits.removeValue(forKey: url)
+            }
+        }
+
+        func handle(_ url: URL) -> (data: Data, statusCode: Int)? {
+            lock.lock()
+            defer { lock.unlock() }
+            hits[url, default: 0] += 1
+            return responses[url]
+        }
+
+        func hitCount(for url: URL) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return hits[url, default: 0]
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "thumbs.vela.test"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url, let entry = Registry.shared.handle(url) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))
+            return
+        }
+
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: entry.statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "image/png"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: entry.data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite("ThumbnailPipeline")
+struct ThumbnailPipelineTests {
+    private static func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-thumb-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func makeStubSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    private static func makePNGData(width: Int, height: Int, seed: UInt8) throws -> Data {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        for index in stride(from: 0, to: bytes.count, by: 4) {
+            let step = UInt8(truncatingIfNeeded: (index / 4) &+ Int(seed) &* 37)
+            bytes[index] = step &+ seed
+            bytes[index + 1] = step ^ seed
+            bytes[index + 2] = UInt8(truncatingIfNeeded: Int(seed) &* 13 &+ (index % 251))
+            bytes[index + 3] = 255
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let cgImage = context.makeImage() else {
+            throw NSError(domain: "ThumbnailPipelineTests", code: 1)
+        }
+
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
+            throw NSError(domain: "ThumbnailPipelineTests", code: 2)
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw NSError(domain: "ThumbnailPipelineTests", code: 3)
+        }
+        return data as Data
+    }
+
+    @Test("Stores one disk file per URL across different decode pixel sizes and deduplicates downloads")
+    func deduplicatesDownloadAndDiskByURL() async throws {
+        let tempDir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let url = URL(string: "https://thumbs.vela.test/\(UUID().uuidString)/cover.png")!
+        let pngData = try Self.makePNGData(width: 400, height: 400, seed: 7)
+        StubURLProtocol.Registry.shared.register(url: url, data: pngData)
+        defer { StubURLProtocol.Registry.shared.clear(urls: [url]) }
+
+        let pipeline = ThumbnailPipeline(
+            session: Self.makeStubSession(),
+            diskDirectory: tempDir,
+            maxDiskBytes: 512 * 1024,
+            trimWriteInterval: 1
+        )
+
+        async let firstDecode = pipeline.image(for: url, maxPixelSize: 320)
+        async let secondDecode = pipeline.image(for: url, maxPixelSize: 160)
+        let (img320, img160) = await (firstDecode, secondDecode)
+
+        #expect(img320 != nil)
+        #expect(img160 != nil)
+        #expect(img320?.width == 320)
+        #expect(img160?.width == 160)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: url) == 1)
+
+        let diskFilesAfterFirstWave = try FileManager.default.contentsOfDirectory(
+            at: tempDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        #expect(diskFilesAfterFirstWave.count == 1)
+
+        let img96 = await pipeline.image(for: url, maxPixelSize: 96)
+        #expect(img96?.width == 96)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: url) == 1)
+
+        let diskFilesAfterThirdDecode = try FileManager.default.contentsOfDirectory(
+            at: tempDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        #expect(diskFilesAfterThirdDecode.count == 1)
+    }
+
+    @Test("Enforces disk byte quota with LRU eviction refreshed on disk hits")
+    func enforcesDiskQuotaLRU() async throws {
+        let tempDir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let id = UUID().uuidString
+        let url1 = URL(string: "https://thumbs.vela.test/\(id)/1.png")!
+        let url2 = URL(string: "https://thumbs.vela.test/\(id)/2.png")!
+        let url3 = URL(string: "https://thumbs.vela.test/\(id)/3.png")!
+
+        let data1 = try Self.makePNGData(width: 96, height: 96, seed: 11)
+        let data2 = try Self.makePNGData(width: 96, height: 96, seed: 29)
+        let data3 = try Self.makePNGData(width: 96, height: 96, seed: 53)
+
+        StubURLProtocol.Registry.shared.register(url: url1, data: data1)
+        StubURLProtocol.Registry.shared.register(url: url2, data: data2)
+        StubURLProtocol.Registry.shared.register(url: url3, data: data3)
+        defer { StubURLProtocol.Registry.shared.clear(urls: [url1, url2, url3]) }
+
+        let maxQuota = max(data1.count, data3.count) + min(data1.count, data3.count) + 512
+        #expect(data1.count + data2.count + data3.count > maxQuota)
+
+        let pipeline = ThumbnailPipeline(
+            session: Self.makeStubSession(),
+            diskDirectory: tempDir,
+            maxDiskBytes: maxQuota,
+            trimWriteInterval: 1
+        )
+
+        _ = await pipeline.image(for: url1, maxPixelSize: 96)
+        try await Task.sleep(for: .milliseconds(35))
+        _ = await pipeline.image(for: url2, maxPixelSize: 96)
+        try await Task.sleep(for: .milliseconds(35))
+
+        // Touch url1 via a different pixel size (disk hit, not memory hit), refreshing its LRU mtime.
+        let url1DiskHit = await pipeline.image(for: url1, maxPixelSize: 48)
+        #expect(url1DiskHit != nil)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: url1) == 1)
+        try await Task.sleep(for: .milliseconds(35))
+
+        _ = await pipeline.image(for: url3, maxPixelSize: 96)
+
+        let usage = await pipeline.diskCacheUsage()
+        #expect(usage <= maxQuota)
+
+        let remainingFiles = try FileManager.default.contentsOfDirectory(
+            at: tempDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        #expect(remainingFiles.count == 2)
+
+        // url1 should still be cached on disk (no extra network fetch at a new pixel size).
+        _ = await pipeline.image(for: url1, maxPixelSize: 64)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: url1) == 1)
+
+        // url2 should have been evicted as least recently used.
+        _ = await pipeline.image(for: url2, maxPixelSize: 64)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: url2) == 2)
+    }
+}

@@ -1,5 +1,6 @@
 import SwiftUI
 import VelaCore
+import VelaState
 
 struct LibraryFeedView: View {
     let appState: AppState

@@ -7,11 +7,15 @@ public actor SnapshotCache {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    public init() {
-        let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        self.directory = cachesBase.appendingPathComponent("VelaSnapshots", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    public init(directory: URL? = nil) {
+        if let directory {
+            self.directory = directory
+        } else {
+            let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            self.directory = cachesBase.appendingPathComponent("VelaSnapshots", isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
     }
 
     public func save<T: Codable & Sendable>(_ value: T, key: String) {

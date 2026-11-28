@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import VelaCore
 import VelaPlayback
+import VelaState
 
 struct WatchView: View {
     let appState: AppState
@@ -48,9 +49,17 @@ struct WatchView: View {
                     }
                     .padding(.vertical, 12)
                 } else if let error = store.detailsError {
-                    Text(error)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(error)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button("Повторить") {
+                            Task { await store.loadDetails(using: appState.innerTube) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 8)
                 }
             }
             .frame(maxWidth: 1120)
@@ -69,6 +78,19 @@ struct WatchView: View {
             )
             await store.loadDetails(using: appState.innerTube)
         }
+        .onChange(of: appState.watchRefreshID) { _, _ in
+            Task {
+                await store.reload(using: appState.innerTube)
+                if case .error = appState.playerEngine.state {
+                    appState.playerEngine.load(
+                        videoId: route.video.id,
+                        title: route.video.title,
+                        channelName: route.video.channelName,
+                        startSeconds: route.startSeconds
+                    )
+                }
+            }
+        }
         .onAppear {
             installKeyboardMonitor()
         }
@@ -79,7 +101,11 @@ struct WatchView: View {
 
     private var playerSection: some View {
         ZStack {
-            VelaPlayerView(engine: appState.playerEngine)
+            if let embedEngine = appState.embedPlayerEngine {
+                VelaPlayerView(engine: embedEngine)
+            } else {
+                Color.black
+            }
 
             if case .error(let message) = appState.playerEngine.state {
                 VStack(spacing: 10) {

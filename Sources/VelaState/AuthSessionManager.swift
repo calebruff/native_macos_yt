@@ -4,8 +4,19 @@ import VelaCore
 import WebKit
 
 @MainActor
+public protocol AuthSessionProviding: AnyObject, Observable {
+    var credentials: AuthCredentials { get }
+    var isCheckingSession: Bool { get }
+    var isShowingLoginSheet: Bool { get set }
+    var isAuthenticated: Bool { get }
+
+    func restoreSession() async
+    func signOut() async
+}
+
+@MainActor
 @Observable
-public final class AuthSessionManager {
+public final class AuthSessionManager: AuthSessionProviding {
     public private(set) var credentials = AuthCredentials(cookieHeader: "")
     public private(set) var isCheckingSession = true
     public var isShowingLoginSheet = false
@@ -14,10 +25,18 @@ public final class AuthSessionManager {
         credentials.isAuthenticated
     }
 
-    private let innerTube: InnerTubeClient
+    private let innerTube: any InnerTubeService
+    private let snapshotCache: SnapshotCache
+    private let thumbnailPipeline: ThumbnailPipeline
 
-    public init(innerTube: InnerTubeClient) {
+    public init(
+        innerTube: any InnerTubeService,
+        snapshotCache: SnapshotCache = .shared,
+        thumbnailPipeline: ThumbnailPipeline = .shared
+    ) {
         self.innerTube = innerTube
+        self.snapshotCache = snapshotCache
+        self.thumbnailPipeline = thumbnailPipeline
     }
 
     public func restoreSession() async {
@@ -43,8 +62,8 @@ public final class AuthSessionManager {
         let empty = AuthCredentials(cookieHeader: "")
         self.credentials = empty
         await innerTube.updateCredentials(empty)
-        await SnapshotCache.shared.clearAll()
-        await ThumbnailPipeline.shared.clearAll()
+        await snapshotCache.clearAll()
+        await thumbnailPipeline.clearAll()
     }
 
     public static func extractCredentials(from cookies: [HTTPCookie]) -> AuthCredentials {

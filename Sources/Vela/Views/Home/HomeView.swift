@@ -1,5 +1,6 @@
 import SwiftUI
 import VelaCore
+import VelaState
 
 struct HomeView: View {
     let appState: AppState
