@@ -115,6 +115,11 @@ public final class AppState {
 
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
     @ObservationIgnored private var isSigningOut = false
+    @ObservationIgnored private var watchLaterOwnerNamespace: String?
+    @ObservationIgnored private var playlistsOwnerNamespace: String?
+    @ObservationIgnored private var searchHistoryOwnerNamespace: String?
+    @ObservationIgnored private var pendingWatchLaterDiskMergeNamespace: String?
+    @ObservationIgnored private var watchLaterRemovedBeforeMergeIDs: Set<String> = []
     @ObservationIgnored private var sidebarMetadataTask: Task<(channels: [ChannelSummary]?, playlists: [PlaylistSummary]?, account: AccountInfo?, watchLaterPage: FeedPage?), Never>?
     @ObservationIgnored private var playlistRefreshTask: Task<[PlaylistSummary]?, Never>?
     @ObservationIgnored private var playlistThumbnailTasks: [String: Task<URL?, Never>] = [:]
@@ -169,6 +174,10 @@ public final class AppState {
         self.snapshotCache = snapshotCache
         self.thumbnailPipeline = thumbnailPipeline
         self.maxRetainedFeedStores = max(2, maxRetainedFeedStores)
+        let initialNamespace = auth.credentials.cacheNamespace
+        self.watchLaterOwnerNamespace = initialNamespace
+        self.playlistsOwnerNamespace = initialNamespace
+        self.searchHistoryOwnerNamespace = initialNamespace
     }
 
     public func bootstrap() async {
@@ -242,27 +251,38 @@ public final class AppState {
     }
 
     private func loadCachedAccountState(namespace: String, generation: UInt64) async {
-        if let cachedChannels = await snapshotCache.load([ChannelSummary].self, key: "subscribed_channels", namespace: namespace),
-           generation == sessionGeneration, !Task.isCancelled {
-            subscribedChannels = cachedChannels
-        }
-        if let cachedPlaylists = await snapshotCache.load([PlaylistSummary].self, key: "user_playlists", namespace: namespace),
-           generation == sessionGeneration, !Task.isCancelled {
-            userPlaylists = cachedPlaylists
-        }
-        if let cachedAccount = await snapshotCache.load(AccountInfo.self, key: "account_info", namespace: namespace),
-           generation == sessionGeneration, !Task.isCancelled {
+        let cachedChannels = await snapshotCache.load([ChannelSummary].self, key: "subscribed_channels", namespace: namespace)
+        guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
+        subscribedChannels = cachedChannels ?? []
+
+        let cachedPlaylists = await snapshotCache.load([PlaylistSummary].self, key: "user_playlists", namespace: namespace)
+        guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
+        userPlaylists = cachedPlaylists ?? []
+        playlistsOwnerNamespace = namespace
+
+        let cachedAccount = await snapshotCache.load(AccountInfo.self, key: "account_info", namespace: namespace)
+        guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
+        if let cachedAccount {
             accountInfo = cachedAccount
             loadAccountAvatar(for: cachedAccount, generation: generation)
+        } else {
+            accountInfo = nil
+            accountAvatarImage = nil
         }
-        if let cachedHistory = await snapshotCache.load(SearchHistory.self, key: "search_history", namespace: namespace),
-           generation == sessionGeneration, !Task.isCancelled {
-            searchHistory = cachedHistory
-        }
-        if let cachedWatchLater = await snapshotCache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace),
-           generation == sessionGeneration, !Task.isCancelled {
-            watchLaterVideoIDs = cachedWatchLater
-        }
+
+        let cachedHistory = await snapshotCache.load(SearchHistory.self, key: "search_history", namespace: namespace)
+        guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
+        searchHistory = cachedHistory ?? SearchHistory()
+        searchHistoryOwnerNamespace = namespace
+
+        let cachedWatchLater = await snapshotCache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace)
+        guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
+        watchLaterSaveTask?.cancel()
+        watchLaterSaveTask = nil
+        pendingWatchLaterDiskMergeNamespace = nil
+        watchLaterRemovedBeforeMergeIDs.removeAll()
+        watchLaterVideoIDs = cachedWatchLater ?? []
+        watchLaterOwnerNamespace = namespace
     }
 
     public func loadSidebarMetadata() async {
@@ -306,7 +326,11 @@ public final class AppState {
               currentCacheNamespace == namespace else { return }
 
         if let playlists {
-            mergePlaylistsPreservingThumbnails(playlists)
+            guard let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation) else {
+                return
+            }
+            mergePlaylistsPreservingThumbnails(playlists, existing: existingPlaylists)
+            playlistsOwnerNamespace = namespace
             await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
         }
         guard !isSigningOut,
@@ -319,9 +343,30 @@ public final class AppState {
             let loadedIDs = Set(watchLaterPage.items.map(\.id))
             if watchLaterPage.continuation == nil {
                 watchLaterVideoIDs = loadedIDs
-            } else {
+                watchLaterOwnerNamespace = namespace
+            } else if watchLaterOwnerNamespace == namespace {
                 watchLaterVideoIDs.formUnion(loadedIDs)
+            } else {
+                let cachedIDs = await snapshotCache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace) ?? []
+                guard !isSigningOut,
+                      generation == sessionGeneration,
+                      !Task.isCancelled,
+                      auth.isAuthenticated,
+                      currentCacheNamespace == namespace else { return }
+                if watchLaterOwnerNamespace == namespace {
+                    if pendingWatchLaterDiskMergeNamespace == namespace {
+                        watchLaterVideoIDs.formUnion(cachedIDs.subtracting(watchLaterRemovedBeforeMergeIDs))
+                    }
+                    watchLaterVideoIDs.formUnion(loadedIDs)
+                } else {
+                    watchLaterVideoIDs = cachedIDs.union(loadedIDs)
+                    watchLaterOwnerNamespace = namespace
+                }
             }
+            watchLaterSaveTask?.cancel()
+            watchLaterSaveTask = nil
+            pendingWatchLaterDiskMergeNamespace = nil
+            watchLaterRemovedBeforeMergeIDs.removeAll()
             await snapshotCache.save(watchLaterVideoIDs, key: "watch_later_ids", namespace: namespace)
         }
         guard !isSigningOut,
@@ -382,14 +427,21 @@ public final class AppState {
         }
 
         if let playlists {
+            guard let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation) else {
+                return
+            }
             attemptedPlaylistThumbnailIDs.removeAll()
-            mergePlaylistsPreservingThumbnails(playlists)
+            mergePlaylistsPreservingThumbnails(playlists, existing: existingPlaylists)
+            playlistsOwnerNamespace = namespace
             await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
         }
     }
 
     public func loadLatestThumbnailIfNeeded(for playlist: PlaylistSummary) async {
-        guard !isSigningOut, auth.isAuthenticated else { return }
+        guard !isSigningOut,
+              auth.isAuthenticated,
+              let namespace = currentCacheNamespace,
+              playlistsOwnerNamespace == namespace else { return }
         guard !attemptedPlaylistThumbnailIDs.contains(playlist.id) else { return }
         guard playlistThumbnailTasks[playlist.id] == nil else { return }
         guard let current = userPlaylists.first(where: { $0.id == playlist.id }),
@@ -399,7 +451,6 @@ public final class AppState {
 
         attemptedPlaylistThumbnailIDs.insert(playlist.id)
         let generation = sessionGeneration
-        guard let namespace = currentCacheNamespace else { return }
         let playlistID = playlist.id
         let client = innerTube
         let task = Task<URL?, Never> {
@@ -417,6 +468,7 @@ public final class AppState {
               !Task.isCancelled,
               auth.isAuthenticated,
               currentCacheNamespace == namespace,
+              playlistsOwnerNamespace == namespace,
               let thumbURL,
               let index = userPlaylists.firstIndex(where: { $0.id == playlistID }) else {
             return
@@ -429,15 +481,34 @@ public final class AppState {
         await thumbnailPipeline.prefetch(urls: [thumbURL], maxPixelSize: 640)
     }
 
-    private func mergePlaylistsPreservingThumbnails(_ incoming: [PlaylistSummary]) {
+    private func resolvePlaylistsForMerge(namespace: String, generation: UInt64) async -> [PlaylistSummary]? {
+        if playlistsOwnerNamespace == namespace {
+            return userPlaylists
+        }
+        let cached = await snapshotCache.load([PlaylistSummary].self, key: "user_playlists", namespace: namespace) ?? []
+        guard !isSigningOut,
+              generation == sessionGeneration,
+              !Task.isCancelled,
+              auth.isAuthenticated,
+              currentCacheNamespace == namespace else {
+            return nil
+        }
+        attemptedPlaylistThumbnailIDs.removeAll()
+        if playlistsOwnerNamespace == namespace {
+            return userPlaylists
+        }
+        return cached
+    }
+
+    private func mergePlaylistsPreservingThumbnails(_ incoming: [PlaylistSummary], existing: [PlaylistSummary]) {
         let existingThumbs = Dictionary(
-            uniqueKeysWithValues: userPlaylists.compactMap { playlist in
+            uniqueKeysWithValues: existing.compactMap { playlist in
                 playlist.thumbnailURL.map { (playlist.id, $0) }
             }
         )
         userPlaylists = incoming.map { playlist in
-            if playlist.thumbnailURL == nil, let existing = existingThumbs[playlist.id] {
-                return playlist.withThumbnailURL(existing)
+            if playlist.thumbnailURL == nil, let existingThumb = existingThumbs[playlist.id] {
+                return playlist.withThumbnailURL(existingThumb)
             }
             return playlist
         }
@@ -490,14 +561,24 @@ public final class AppState {
         if source == .watchLater {
             onItemsLoaded = { [weak self] items in
                 guard let self,
+                      let expectedNamespace,
                       !self.isSigningOut,
                       self.sessionGeneration == generation,
                       self.auth.isAuthenticated,
                       self.currentCacheNamespace == expectedNamespace else { return }
-                for item in items {
-                    self.watchLaterVideoIDs.insert(item.id)
+                let loadedIDs = Set(items.map(\.id))
+                let ownerChanged = self.watchLaterOwnerNamespace != expectedNamespace
+                if ownerChanged {
+                    self.watchLaterVideoIDs = loadedIDs
+                    self.watchLaterOwnerNamespace = expectedNamespace
+                    self.watchLaterRemovedBeforeMergeIDs.removeAll()
+                } else {
+                    self.watchLaterVideoIDs.formUnion(loadedIDs)
+                    if self.pendingWatchLaterDiskMergeNamespace == expectedNamespace {
+                        self.watchLaterRemovedBeforeMergeIDs.subtract(loadedIDs)
+                    }
                 }
-                self.persistWatchLaterIDs(namespace: expectedNamespace)
+                self.persistWatchLaterIDs(namespace: expectedNamespace, mergeDiskCache: ownerChanged)
             }
         } else {
             onItemsLoaded = nil
@@ -663,6 +744,10 @@ public final class AppState {
             clearSearch()
             return
         }
+        if searchHistoryOwnerNamespace != currentCacheNamespace {
+            searchHistory.clear()
+            searchHistoryOwnerNamespace = currentCacheNamespace
+        }
         searchText = trimmed
         searchHistory.record(trimmed)
         persistSearchHistory()
@@ -679,11 +764,25 @@ public final class AppState {
     }
 
     public func removeSearchHistoryItem(_ query: String) {
+        if searchHistoryOwnerNamespace != currentCacheNamespace {
+            searchHistory.clear()
+            searchHistoryOwnerNamespace = currentCacheNamespace
+            searchHistorySaveTask?.cancel()
+            searchHistorySaveTask = nil
+            return
+        }
         searchHistory.remove(query)
         persistSearchHistory()
     }
 
     public func clearSearchHistory() {
+        if searchHistoryOwnerNamespace != currentCacheNamespace {
+            searchHistory.clear()
+            searchHistoryOwnerNamespace = currentCacheNamespace
+            searchHistorySaveTask?.cancel()
+            searchHistorySaveTask = nil
+            return
+        }
         searchHistory.clear()
         persistSearchHistory()
     }
@@ -696,8 +795,16 @@ public final class AppState {
         }
         let historySnapshot = searchHistory
         let cache = snapshotCache
-        searchHistorySaveTask = Task {
+        let generation = sessionGeneration
+        searchHistorySaveTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
+            if let self {
+                guard !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.currentCacheNamespace == namespace else {
+                    return
+                }
+            }
             await cache.save(historySnapshot, key: "search_history", namespace: namespace)
         }
     }
@@ -731,7 +838,12 @@ public final class AppState {
     }
 
     public func isVideoInWatchLater(_ videoId: String) -> Bool {
-        watchLaterVideoIDs.contains(videoId)
+        guard !isSigningOut,
+              let activeNamespace = currentCacheNamespace,
+              watchLaterOwnerNamespace == activeNamespace else {
+            return false
+        }
+        return watchLaterVideoIDs.contains(videoId)
     }
 
     public func updateWatchLaterStatus(
@@ -751,25 +863,62 @@ public final class AppState {
         if let expectedCacheNamespace, expectedCacheNamespace != activeNamespace {
             return
         }
+        let ownerChanged = watchLaterOwnerNamespace != activeNamespace
+        if ownerChanged {
+            watchLaterVideoIDs.removeAll()
+            watchLaterOwnerNamespace = activeNamespace
+            watchLaterRemovedBeforeMergeIDs.removeAll()
+        }
         if saved {
             watchLaterVideoIDs.insert(videoId)
+            if ownerChanged || pendingWatchLaterDiskMergeNamespace == activeNamespace {
+                watchLaterRemovedBeforeMergeIDs.remove(videoId)
+            }
         } else {
             watchLaterVideoIDs.remove(videoId)
+            if ownerChanged || pendingWatchLaterDiskMergeNamespace == activeNamespace {
+                watchLaterRemovedBeforeMergeIDs.insert(videoId)
+            }
         }
-        persistWatchLaterIDs(namespace: activeNamespace)
+        persistWatchLaterIDs(namespace: activeNamespace, mergeDiskCache: ownerChanged)
         feedStores[.watchLater]?.reset()
     }
 
-    private func persistWatchLaterIDs(namespace explicitNamespace: String? = nil) {
+    private func persistWatchLaterIDs(namespace explicitNamespace: String? = nil, mergeDiskCache: Bool = false) {
         watchLaterSaveTask?.cancel()
         guard let namespace = explicitNamespace ?? currentCacheNamespace else {
             watchLaterSaveTask = nil
             return
         }
+        if mergeDiskCache {
+            pendingWatchLaterDiskMergeNamespace = namespace
+        }
+        let shouldMergeDiskCache = pendingWatchLaterDiskMergeNamespace == namespace
         let snapshot = watchLaterVideoIDs
         let cache = snapshotCache
         let generation = sessionGeneration
         watchLaterSaveTask = Task { [weak self] in
+            var idsToSave = snapshot
+            if shouldMergeDiskCache {
+                let cached = await cache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace) ?? []
+                guard !Task.isCancelled else { return }
+                if let self {
+                    guard !self.isSigningOut,
+                          self.sessionGeneration == generation,
+                          self.currentCacheNamespace == namespace else {
+                        return
+                    }
+                    let filteredCached = cached.subtracting(self.watchLaterRemovedBeforeMergeIDs)
+                    if self.watchLaterOwnerNamespace == namespace {
+                        self.watchLaterVideoIDs.formUnion(filteredCached)
+                    }
+                    idsToSave.formUnion(filteredCached)
+                    if self.pendingWatchLaterDiskMergeNamespace == namespace {
+                        self.pendingWatchLaterDiskMergeNamespace = nil
+                        self.watchLaterRemovedBeforeMergeIDs.removeAll()
+                    }
+                }
+            }
             guard !Task.isCancelled else { return }
             if let self {
                 guard !self.isSigningOut,
@@ -778,7 +927,7 @@ public final class AppState {
                     return
                 }
             }
-            await cache.save(snapshot, key: "watch_later_ids", namespace: namespace)
+            await cache.save(idsToSave, key: "watch_later_ids", namespace: namespace)
         }
     }
 
@@ -861,11 +1010,16 @@ public final class AppState {
         submittedSearchQuery = nil
         isSearchExpanded = false
         searchHistory.clear()
+        searchHistoryOwnerNamespace = nil
         accountInfo = nil
         accountAvatarImage = nil
         subscribedChannels = []
         userPlaylists = []
+        playlistsOwnerNamespace = nil
         watchLaterVideoIDs.removeAll()
+        watchLaterOwnerNamespace = nil
+        pendingWatchLaterDiskMergeNamespace = nil
+        watchLaterRemovedBeforeMergeIDs.removeAll()
     }
 
     private func invalidateInFlightSessionWork() {

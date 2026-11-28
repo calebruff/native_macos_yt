@@ -722,4 +722,167 @@ struct ReviewRegressionTests {
         #expect(manager.credentials.sapisid == "sapiB")
         #expect(await service.lastUpdatedCredentials?.sapisid == "sapiB")
     }
+
+    @Test("Refreshing Subscriptions after credential switch does not merge Account A Watch Later IDs into Account B")
+    func subscriptionsRefreshAfterCredentialSwitchDoesNotMergePreviousAccountWatchLater() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        await service.setPlaylistFeedHandler { playlistId, _ in
+            guard playlistId == "WL" else { return FeedPage(items: []) }
+            return FeedPage(
+                items: [VideoItem(id: "only-A", title: "Only Account A", channelName: "ChA")],
+                continuation: nil
+            )
+        }
+
+        let credsA = AuthCredentials(cookieHeader: "SID=subA; SAPISID=sapiSubA", sapisid: "sapiSubA")
+        let credsB = AuthCredentials(cookieHeader: "SID=subB; SAPISID=sapiSubB", sapisid: "sapiSubB")
+        let auth = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState.loadSidebarMetadata()
+        #expect(appState.watchLaterVideoIDs == ["only-A"])
+        #expect(appState.isVideoInWatchLater("only-A") == true)
+
+        appState.selectedDestination = .subscriptions
+
+        // Reproduce the credential transition window: credentials switch to Account B before onAuthenticated() runs.
+        auth.credentials = credsB
+        #expect(appState.isVideoInWatchLater("only-A") == false)
+
+        await service.setPlaylistFeedHandler { playlistId, _ in
+            guard playlistId == "WL" else { return FeedPage(items: []) }
+            return FeedPage(
+                items: [VideoItem(id: "only-B", title: "Only Account B", channelName: "ChB")],
+                continuation: "wl-b-page-2"
+            )
+        }
+
+        await appState.refreshActiveFeed()
+
+        #expect(appState.watchLaterVideoIDs == ["only-B"])
+        #expect(appState.isVideoInWatchLater("only-B") == true)
+        #expect(appState.isVideoInWatchLater("only-A") == false)
+        let immediateCacheB = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: credsB.cacheNamespace)
+        #expect(immediateCacheB == ["only-B"])
+
+        await appState.onAuthenticated()
+
+        #expect(appState.watchLaterVideoIDs == ["only-B"])
+        #expect(appState.isVideoInWatchLater("only-B") == true)
+        #expect(appState.isVideoInWatchLater("only-A") == false)
+        let finalCacheB = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: credsB.cacheNamespace)
+        #expect(finalCacheB == ["only-B"])
+        let cacheA = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: credsA.cacheNamespace)
+        #expect(cacheA == ["only-A"])
+    }
+
+    @Test("Credential transition gap preserves Account B cached Watch Later pages while isolating WL feed, playlists, and search history")
+    func credentialSwitchGapPreservesAccountBOwnCacheAndIsolatesCollections() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let credsA = AuthCredentials(cookieHeader: "SID=gapA; SAPISID=sapiGapA", sapisid: "sapiGapA")
+        let credsB = AuthCredentials(cookieHeader: "SID=gapB; SAPISID=sapiGapB", sapisid: "sapiGapB")
+        await snapshots.save(Set(["cached-b-p2"]), key: "watch_later_ids", namespace: credsB.cacheNamespace)
+
+        let thumbA = URL(string: "https://i.ytimg.com/vi/thumbA/hqdefault.jpg")!
+        let service = MockInnerTubeService()
+        await service.setPlaylistFeedHandler { playlistId, _ in
+            guard playlistId == "WL" else { return FeedPage(items: []) }
+            return FeedPage(
+                items: [VideoItem(id: "only-A", title: "Only A", channelName: "ChA")],
+                continuation: nil
+            )
+        }
+        await service.setPlaylistsHandler {
+            [PlaylistSummary(id: "shared-pl", title: "Shared Playlist", thumbnailURL: thumbA)]
+        }
+
+        let auth = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState.loadSidebarMetadata()
+        appState.submitSearch(query: "secret-query-A")
+        appState.clearSearch()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(appState.searchHistory.queries == ["secret-query-A"])
+        #expect(appState.userPlaylists.first(where: { $0.id == "shared-pl" })?.thumbnailURL == thumbA)
+
+        // Transition credentials to Account B before onAuthenticated().
+        auth.credentials = credsB
+        await service.setPlaylistFeedHandler { playlistId, _ in
+            guard playlistId == "WL" else { return FeedPage(items: []) }
+            return FeedPage(
+                items: [VideoItem(id: "only-B", title: "Only B", channelName: "ChB")],
+                continuation: "wl-b-page-2"
+            )
+        }
+        await service.setPlaylistsHandler {
+            [PlaylistSummary(id: "shared-pl", title: "Shared Playlist", thumbnailURL: nil)]
+        }
+
+        appState.selectedDestination = .subscriptions
+        await appState.refreshActiveFeed()
+        appState.submitSearch(query: "query-B")
+        try await Task.sleep(for: .milliseconds(30))
+        await appState.onAuthenticated()
+
+        #expect(appState.watchLaterVideoIDs == ["only-B", "cached-b-p2"])
+        #expect(appState.isVideoInWatchLater("only-A") == false)
+        let persistedWLB = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: credsB.cacheNamespace)
+        #expect(persistedWLB == ["only-B", "cached-b-p2"])
+        #expect(appState.userPlaylists.first(where: { $0.id == "shared-pl" })?.thumbnailURL == nil)
+        #expect(appState.searchHistory.queries == ["query-B"])
+        let persistedHistoryB = await snapshots.load(SearchHistory.self, key: "search_history", namespace: credsB.cacheNamespace)
+        #expect(persistedHistoryB?.queries == ["query-B"])
+
+        // Independently verify Watch Later FeedStore refresh in the transition gap before loadSidebarMetadata runs.
+        let service2 = MockInnerTubeService()
+        await service2.setPlaylistFeedHandler { playlistId, _ in
+            guard playlistId == "WL" else { return FeedPage(items: []) }
+            return FeedPage(items: [VideoItem(id: "feed-A", title: "Feed A", channelName: "ChA")])
+        }
+        let auth2 = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState2 = AppState(
+            innerTube: service2,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth2,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+        await appState2.loadSidebarMetadata()
+        #expect(appState2.isVideoInWatchLater("feed-A") == true)
+
+        auth2.credentials = credsB
+        await service2.setPlaylistFeedHandler { playlistId, _ in
+            guard playlistId == "WL" else { return FeedPage(items: []) }
+            return FeedPage(
+                items: [VideoItem(id: "feed-B", title: "Feed B", channelName: "ChB")],
+                continuation: "wl-b-feed-p2"
+            )
+        }
+        appState2.selectedDestination = .watchLater
+        await appState2.refreshActiveFeed()
+        try await Task.sleep(for: .milliseconds(30))
+
+        #expect(appState2.watchLaterVideoIDs == ["feed-B", "only-B", "cached-b-p2"])
+        #expect(appState2.isVideoInWatchLater("feed-A") == false)
+        let persistedWL2B = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: credsB.cacheNamespace)
+        #expect(persistedWL2B == ["feed-B", "only-B", "cached-b-p2"])
+    }
 }
