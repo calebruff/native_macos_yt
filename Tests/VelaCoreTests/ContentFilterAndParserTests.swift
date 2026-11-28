@@ -1,0 +1,584 @@
+import Foundation
+import Testing
+@testable import VelaCore
+
+@Suite("ContentFilter and InnerTubeParsers")
+struct ContentFilterAndParserTests {
+
+    @Test("Home feed keeps standard videos and strictly removes Shorts, playlists, podcasts, community posts, mixes, and ads")
+    func homeFeedStrictFiltering() throws {
+        let json = """
+        {
+          "contents": {
+            "twoColumnBrowseResultsRenderer": {
+              "tabs": [
+                {
+                  "tabRenderer": {
+                    "selected": true,
+                    "content": {
+                      "richGridRenderer": {
+                        "contents": [
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "lockupViewModel": {
+                                  "contentId": "vid_modern_01",
+                                  "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                  "rendererContext": {
+                                    "commandContext": {
+                                      "onTap": {
+                                        "innertubeCommand": {
+                                          "commandMetadata": {
+                                            "webCommandMetadata": { "url": "/watch?v=vid_modern_01" }
+                                          },
+                                          "watchEndpoint": { "videoId": "vid_modern_01" }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "contentImage": {
+                                    "thumbnailViewModel": {
+                                      "image": {
+                                        "sources": [
+                                          { "url": "https://i.ytimg.com/vi/vid_modern_01/hq720.jpg", "width": 720, "height": 404 }
+                                        ]
+                                      },
+                                      "overlays": [
+                                        {
+                                          "thumbnailBottomOverlayViewModel": {
+                                            "progressBar": {
+                                              "thumbnailOverlayProgressBarViewModel": { "startPercent": 45 }
+                                            },
+                                            "badges": [
+                                              { "thumbnailBadgeViewModel": { "text": "14:22" } }
+                                            ]
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  },
+                                  "metadata": {
+                                    "lockupMetadataViewModel": {
+                                      "title": { "content": "Modern Swift 6.4 Concurrency Deep Dive" },
+                                      "image": {
+                                        "decoratedAvatarViewModel": {
+                                          "avatar": {
+                                            "avatarViewModel": {
+                                              "image": {
+                                                "sources": [{ "url": "//yt3.ggpht.com/avatar1=s88", "width": 88, "height": 88 }]
+                                              }
+                                            }
+                                          },
+                                          "rendererContext": {
+                                            "commandContext": {
+                                              "onTap": {
+                                                "innertubeCommand": {
+                                                  "browseEndpoint": { "browseId": "UC_SWIFT_DEV" }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      },
+                                      "metadata": {
+                                        "contentMetadataViewModel": {
+                                          "metadataRows": [
+                                            { "metadataParts": [{ "text": { "content": "Swift Channel" } }] },
+                                            { "metadataParts": [{ "text": { "content": "120K views" } }, { "text": { "content": "2 days ago" } }] }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "videoRenderer": {
+                                  "videoId": "vid_legacy_02",
+                                  "title": { "runs": [{ "text": "Building Liquid Glass Apps on macOS 27" }] },
+                                  "ownerText": {
+                                    "runs": [{
+                                      "text": "Mac Builders",
+                                      "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_MAC_BUILD" } }
+                                    }]
+                                  },
+                                  "lengthText": { "simpleText": "21:05" },
+                                  "shortViewCountText": { "simpleText": "45K views" },
+                                  "publishedTimeText": { "simpleText": "1 week ago" },
+                                  "thumbnail": {
+                                    "thumbnails": [{ "url": "https://i.ytimg.com/vi/vid_legacy_02/hqdefault.jpg", "width": 480, "height": 360 }]
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "lockupViewModel": {
+                                  "contentId": "PL_MIX_123",
+                                  "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                                  "metadata": { "lockupMetadataViewModel": { "title": { "content": "Recommended Playlist Mix" } } }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "lockupViewModel": {
+                                  "contentId": "POD_123",
+                                  "contentType": "LOCKUP_CONTENT_TYPE_PODCAST",
+                                  "metadata": { "lockupMetadataViewModel": { "title": { "content": "Podcast Shelf Entry" } } }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "lockupViewModel": {
+                                  "contentId": "short_badge_item",
+                                  "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                  "contentImage": {
+                                    "thumbnailViewModel": {
+                                      "overlays": [
+                                        {
+                                          "thumbnailOverlayBadgeViewModel": {
+                                            "thumbnailBadges": [
+                                              { "badgeViewModel": { "text": "SHORTS", "style": "BADGE_STYLE_TYPE_SHORTS" } }
+                                            ]
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  },
+                                  "metadata": { "lockupMetadataViewModel": { "title": { "content": "Sneaky Short" } } }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "shortsLockupViewModel": { "entityId": "short_vm_1" }
+                              }
+                            }
+                          },
+                          {
+                            "richSectionRenderer": {
+                              "content": {
+                                "richShelfRenderer": {
+                                  "title": { "runs": [{ "text": "Shorts" }] },
+                                  "contents": [
+                                    { "richItemRenderer": { "content": { "videoRenderer": { "videoId": "blocked_inside_shelf", "title": { "simpleText": "Blocked" } } } } }
+                                  ]
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "backstagePostThreadRenderer": {
+                                  "post": { "backstagePostRenderer": { "postId": "post_1" } }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "radioRenderer": { "playlistId": "RD_123" }
+                              }
+                            }
+                          },
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "adSlotRenderer": { "adSlotMetadata": {} }
+                              }
+                            }
+                          },
+                          {
+                            "richItemRenderer": {
+                              "content": {
+                                "videoRenderer": {
+                                  "videoId": "vid_short_url",
+                                  "title": { "simpleText": "Vertical Clip" },
+                                  "navigationEndpoint": {
+                                    "commandMetadata": { "webCommandMetadata": { "url": "/shorts/vid_short_url" } }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "continuationItemRenderer": {
+                              "continuationEndpoint": {
+                                "continuationCommand": { "token": "CONT_HOME_NEXT" }
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let page = try InnerTubeParsers.parseFeed(data: Data(json.utf8), allowShelfSections: false)
+        #expect(page.items.count == 2)
+        #expect(page.continuation == "CONT_HOME_NEXT")
+
+        let first = page.items[0]
+        #expect(first.id == "vid_modern_01")
+        #expect(first.title == "Modern Swift 6.4 Concurrency Deep Dive")
+        #expect(first.channelName == "Swift Channel")
+        #expect(first.channelId == "UC_SWIFT_DEV")
+        #expect(first.channelAvatarURL?.absoluteString == "https://yt3.ggpht.com/avatar1=s88")
+        #expect(first.durationText == "14:22")
+        #expect(first.watchedProgress == 0.45)
+        #expect(first.viewsText == "120K views")
+        #expect(first.publishedText == "2 days ago")
+
+        let second = page.items[1]
+        #expect(second.id == "vid_legacy_02")
+        #expect(second.channelName == "Mac Builders")
+        #expect(second.channelId == "UC_MAC_BUILD")
+        #expect(second.durationText == "21:05")
+    }
+
+    @Test("Subscriptions parses guide channels including collapsible items and filters Shorts inside feed shelves")
+    func subscriptionsAndChannels() throws {
+        let guideJSON = """
+        {
+          "items": [
+            {
+              "guideSubscriptionsSectionRenderer": {
+                "items": [
+                  {
+                    "guideEntryRenderer": {
+                      "title": "All Subscriptions",
+                      "navigationEndpoint": { "browseEndpoint": { "browseId": "FEchannels" } }
+                    }
+                  },
+                  {
+                    "guideEntryRenderer": {
+                      "formattedTitle": { "simpleText": "Channel Alpha" },
+                      "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_ALPHA" } },
+                      "thumbnail": { "thumbnails": [{ "url": "https://yt3.ggpht.com/alpha.jpg", "width": 88, "height": 88 }] },
+                      "badges": { "liveBroadcasting": true }
+                    }
+                  },
+                  {
+                    "guideCollapsibleEntryRenderer": {
+                      "expandableItems": [
+                        {
+                          "guideEntryRenderer": {
+                            "title": "Channel Beta",
+                            "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_BETA" } },
+                            "presentationStyle": "GUIDE_ENTRY_PRESENTATION_STYLE_NEW_CONTENT"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+        """
+
+        let channels = InnerTubeParsers.parseSubscribedChannels(guideData: Data(guideJSON.utf8), channelsBrowseData: nil)
+        #expect(channels.count == 2)
+        #expect(channels[0].id == "UC_ALPHA")
+        #expect(channels[0].isLive == true)
+        #expect(channels[1].id == "UC_BETA")
+        #expect(channels[1].hasNewContent == true)
+
+        let subsFeedJSON = """
+        {
+          "contents": {
+            "twoColumnBrowseResultsRenderer": {
+              "tabs": [
+                {
+                  "tabRenderer": {
+                    "selected": true,
+                    "content": {
+                      "sectionListRenderer": {
+                        "contents": [
+                          {
+                            "itemSectionRenderer": {
+                              "contents": [
+                                {
+                                  "shelfRenderer": {
+                                    "title": { "runs": [{ "text": "Today" }] },
+                                    "content": {
+                                      "gridRenderer": {
+                                        "items": [
+                                          {
+                                            "gridVideoRenderer": {
+                                              "videoId": "sub_vid_1",
+                                              "title": { "simpleText": "Weekly Engineering Update" },
+                                              "shortBylineText": { "runs": [{ "text": "Channel Alpha" }] },
+                                              "lengthText": { "simpleText": "09:15" }
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "itemSectionRenderer": {
+                              "contents": [
+                                {
+                                  "reelShelfRenderer": {
+                                    "items": [
+                                      { "reelItemRenderer": { "videoId": "sub_short_1" } }
+                                    ]
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let subsPage = try InnerTubeParsers.parseFeed(data: Data(subsFeedJSON.utf8), allowShelfSections: true)
+        #expect(subsPage.items.count == 1)
+        #expect(subsPage.items[0].id == "sub_vid_1")
+    }
+
+    @Test("Watch details parses primary info, description, chapters, and comments continuation while ignoring recommendations")
+    func watchDetailsParsing() throws {
+        let nextJSON = """
+        {
+          "contents": {
+            "twoColumnWatchNextResults": {
+              "results": {
+                "results": {
+                  "contents": [
+                    {
+                      "videoPrimaryInfoRenderer": {
+                        "title": { "runs": [{ "text": "Architecture Walkthrough" }] },
+                        "viewCount": {
+                          "videoViewCountRenderer": { "shortViewCount": { "simpleText": "18K views" } }
+                        },
+                        "dateText": { "simpleText": "Nov 28, 2026" },
+                        "videoActions": {
+                          "menuRenderer": {
+                            "topLevelButtons": [
+                              {
+                                "segmentedLikeDislikeButtonViewModel": {
+                                  "likeButtonViewModel": {
+                                    "likeButtonViewModel": {
+                                      "likeStatusEntity": { "likeStatus": "LIKE" },
+                                      "toggleButtonViewModel": {
+                                        "toggleButtonViewModel": {
+                                          "isTogglingDisabled": false,
+                                          "defaultButtonViewModel": {
+                                            "buttonViewModel": { "title": "1.2K" }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "videoSecondaryInfoRenderer": {
+                        "owner": {
+                          "videoOwnerRenderer": {
+                            "title": { "runs": [{ "text": "Native Builders" }] },
+                            "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_NATIVE" } },
+                            "subscriberCountText": { "simpleText": "85K subscribers" }
+                          }
+                        },
+                        "subscribeButton": {
+                          "subscribeButtonRenderer": { "subscribed": true }
+                        },
+                        "attributedDescription": {
+                          "content": "00:00 Intro\\n02:30 Core Layer\\n07:45 Playback"
+                        }
+                      }
+                    },
+                    {
+                      "itemSectionRenderer": {
+                        "sectionIdentifier": "comment-item-section",
+                        "contents": [
+                          {
+                            "commentsEntryPointHeaderRenderer": {
+                              "commentCount": { "simpleText": "94" }
+                            }
+                          },
+                          {
+                            "continuationItemRenderer": {
+                              "continuationEndpoint": {
+                                "continuationCommand": { "token": "CONT_COMMENTS_1" }
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              "secondaryResults": {
+                "secondaryResults": {
+                  "results": [
+                    { "compactVideoRenderer": { "videoId": "noise_up_next", "title": { "simpleText": "Noise" } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+        """
+
+        let details = try InnerTubeParsers.parseWatchDetails(videoId: "watch_01", data: Data(nextJSON.utf8))
+        #expect(details.videoId == "watch_01")
+        #expect(details.title == "Architecture Walkthrough")
+        #expect(details.viewsText == "18K views")
+        #expect(details.publishedText == "Nov 28, 2026")
+        #expect(details.likeCountText == "1.2K")
+        #expect(details.isLiked == true)
+        #expect(details.channelName == "Native Builders")
+        #expect(details.channelId == "UC_NATIVE")
+        #expect(details.isSubscribed == true)
+        #expect(details.commentsCountText == "94")
+        #expect(details.commentsContinuation == "CONT_COMMENTS_1")
+        #expect(details.chapters.count == 3)
+        #expect(details.chapters[1].title == "Core Layer")
+        #expect(details.chapters[1].startSeconds == 150)
+    }
+
+    @Test("Comments parser joins commentViewModel entityKey with frameworkUpdates mutations and preserves replies & pagination")
+    func commentsMutationJoin() throws {
+        let commentsJSON = """
+        {
+          "onResponseReceivedEndpoints": [
+            {
+              "reloadContinuationItemsCommand": {
+                "continuationItems": [
+                  {
+                    "commentThreadRenderer": {
+                      "commentViewModel": {
+                        "commentViewModel": { "commentKey": "COMMENT_KEY_1" }
+                      },
+                      "replies": {
+                        "commentRepliesRenderer": {
+                          "contents": [
+                            {
+                              "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                  "continuationCommand": { "token": "CONT_REPLIES_1" }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "commentThreadRenderer": {
+                      "comment": {
+                        "commentRenderer": {
+                          "commentId": "legacy_c2",
+                          "authorText": { "simpleText": "Legacy User" },
+                          "contentText": { "runs": [{ "text": "Great breakdown!" }] },
+                          "publishedTimeText": { "runs": [{ "text": "3 hours ago" }] },
+                          "voteCount": { "simpleText": "7" }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "continuationItemRenderer": {
+                      "continuationEndpoint": {
+                        "continuationCommand": { "token": "CONT_COMMENTS_2" }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "frameworkUpdates": {
+            "entityBatchUpdate": {
+              "mutations": [
+                {
+                  "entityKey": "COMMENT_KEY_1",
+                  "payload": {
+                    "commentEntityPayload": {
+                      "properties": {
+                        "commentId": "modern_c1",
+                        "content": { "content": "Pinned note with details" },
+                        "publishedTime": "1 day ago"
+                      },
+                      "author": {
+                        "displayName": "Channel Owner",
+                        "avatarThumbnailUrl": "https://yt3.ggpht.com/owner.jpg",
+                        "isCreator": true
+                      },
+                      "toolbar": {
+                        "likeCountNotliked": "42",
+                        "replyCount": "3"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let page = try InnerTubeParsers.parseComments(data: Data(commentsJSON.utf8))
+        #expect(page.items.count == 2)
+        #expect(page.continuation == "CONT_COMMENTS_2")
+
+        let first = page.items[0]
+        #expect(first.id == "modern_c1")
+        #expect(first.authorName == "Channel Owner")
+        #expect(first.authorIsCreator == true)
+        #expect(first.contentText == "Pinned note with details")
+        #expect(first.likeCountText == "42")
+        #expect(first.replyCountText == "3")
+        #expect(first.repliesContinuation == "CONT_REPLIES_1")
+
+        let second = page.items[1]
+        #expect(second.id == "legacy_c2")
+        #expect(second.authorName == "Legacy User")
+        #expect(second.contentText == "Great breakdown!")
+        #expect(second.likeCountText == "7")
+    }
+}

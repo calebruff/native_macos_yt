@@ -1,0 +1,70 @@
+import SwiftUI
+import VelaCore
+
+struct HomeView: View {
+    let appState: AppState
+
+    var body: some View {
+        let store = appState.feedStore(for: .home)
+
+        Group {
+            if !appState.auth.isAuthenticated && store.items.isEmpty && !store.isLoading {
+                SignInCalloutView(
+                    title: "Персональная лента YouTube",
+                    subtitle: "Войдите в аккаунт Google, чтобы видеть только рекомендации видео из вашей истории и подписок — без Shorts, постов сообщества и лишних рекомендаций.",
+                    onSignIn: { appState.auth.isShowingLoginSheet = true }
+                )
+            } else {
+                VideoGridView(
+                    store: store,
+                    client: appState.innerTube,
+                    emptyTitle: "Лента пока пуста",
+                    emptyDescription: "Нажмите «Обновить» или воспользуйтесь поиском сверху.",
+                    onSelectVideo: { appState.openVideo($0) },
+                    onOpenChannel: { appState.openChannel($0) },
+                    onWatchLater: { video in
+                        Task { await appState.saveToWatchLater(videoId: video.id) }
+                    }
+                )
+            }
+        }
+        .navigationTitle("Главная")
+        .task(id: appState.auth.isAuthenticated) {
+            if appState.auth.isAuthenticated {
+                await store.loadIfNeeded(using: appState.innerTube)
+            }
+        }
+    }
+}
+
+struct SignInCalloutView: View {
+    let title: String
+    let subtitle: String
+    let onSignIn: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "play.rectangle.on.rectangle")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(.secondary)
+
+            VStack(spacing: 6) {
+                Text(title)
+                    .font(.title2.weight(.semibold))
+                Text(subtitle)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
+            }
+
+            Button("Войти через Google", action: onSignIn)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+        }
+        .padding(32)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

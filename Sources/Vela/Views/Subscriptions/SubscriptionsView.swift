@@ -1,0 +1,68 @@
+import SwiftUI
+import VelaCore
+
+struct SubscriptionsView: View {
+    @Bindable var appState: AppState
+
+    var body: some View {
+        Group {
+            if !appState.auth.isAuthenticated && appState.selectedSubscriptionChannel == nil {
+                SignInCalloutView(
+                    title: "Подписки и каналы",
+                    subtitle: "Войдите в аккаунт Google, чтобы просматривать общую ленту видео ваших подписок и переключаться между каналами.",
+                    onSignIn: { appState.auth.isShowingLoginSheet = true }
+                )
+            } else {
+                VStack(spacing: 0) {
+                    if !appState.subscribedChannels.isEmpty {
+                        ChannelAvatarStrip(
+                            channels: appState.subscribedChannels,
+                            selectedChannel: $appState.selectedSubscriptionChannel
+                        )
+                        Divider()
+                    }
+
+                    if let channel = appState.selectedSubscriptionChannel {
+                        HStack(spacing: 10) {
+                            AvatarImageView(url: channel.avatarURL, fallbackText: channel.title, size: 24)
+                            Text(channel.title)
+                                .font(.headline)
+                            Spacer()
+                            Button("Все подписки") {
+                                appState.selectedSubscriptionChannel = nil
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 12)
+                    }
+
+                    let activeSource: FeedSource = appState.selectedSubscriptionChannel.map { .channel($0) } ?? .subscriptions
+                    let store = appState.feedStore(for: activeSource)
+
+                    VideoGridView(
+                        store: store,
+                        client: appState.innerTube,
+                        emptyTitle: appState.selectedSubscriptionChannel == nil ? "Нет новых видео" : "На канале пока нет видео",
+                        emptyDescription: "Попробуйте выбрать другой канал или обновить ленту.",
+                        onSelectVideo: { appState.openVideo($0) },
+                        onOpenChannel: { appState.openChannel($0) },
+                        onWatchLater: { video in
+                            Task { await appState.saveToWatchLater(videoId: video.id) }
+                        }
+                    )
+                    .task(id: activeSource) {
+                        await store.loadIfNeeded(using: appState.innerTube)
+                    }
+                }
+            }
+        }
+        .navigationTitle(appState.selectedSubscriptionChannel?.title ?? "Подписки")
+        .task(id: appState.auth.isAuthenticated) {
+            if appState.auth.isAuthenticated && appState.subscribedChannels.isEmpty {
+                await appState.loadSidebarMetadata()
+            }
+        }
+    }
+}
