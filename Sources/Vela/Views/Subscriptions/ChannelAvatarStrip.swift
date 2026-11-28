@@ -29,15 +29,15 @@ struct ChannelAvatarStrip: View {
             VStack(spacing: 6) {
                 ZStack {
                     Circle()
-                        .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.14))
+                        .fill(isSelected ? Color.primary.opacity(0.18) : Color.secondary.opacity(0.14))
                         .frame(width: 46, height: 46)
                     Image(systemName: "square.grid.2x2")
                         .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .foregroundStyle(.primary)
                 }
                 .overlay(
                     Circle()
-                        .strokeBorder(isSelected ? Color.accentColor : .clear, lineWidth: 2)
+                        .strokeBorder(isSelected ? Color.primary.opacity(0.75) : .clear, lineWidth: 2)
                 )
 
                 Text("Все")
@@ -74,7 +74,7 @@ struct ChannelAvatarStrip: View {
                     AvatarImageView(url: channel.avatarURL, fallbackText: channel.title, size: 46)
                         .overlay(
                             Circle()
-                                .strokeBorder(isSelected ? Color.accentColor : .clear, lineWidth: 2.2)
+                                .strokeBorder(isSelected ? Color.primary.opacity(0.85) : .clear, lineWidth: 2.2)
                         )
 
                     if channel.isLive {
@@ -84,7 +84,7 @@ struct ChannelAvatarStrip: View {
                             .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
                     } else if channel.hasNewContent {
                         Circle()
-                            .fill(Color.accentColor)
+                            .fill(Color.primary)
                             .frame(width: 10, height: 10)
                             .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
                     }

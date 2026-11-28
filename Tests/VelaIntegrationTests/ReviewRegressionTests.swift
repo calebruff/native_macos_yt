@@ -885,4 +885,67 @@ struct ReviewRegressionTests {
         let persistedWL2B = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: credsB.cacheNamespace)
         #expect(persistedWL2B == ["feed-B", "only-B", "cached-b-p2"])
     }
+
+    @Test("Cold launch bootstrap notifies Home observers when feedStore replaces pre-restore store and auto-refreshes Home")
+    func coldLaunchBootstrapNotifiesHomeFeedStoreObserversAndAutoRefreshesHome() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        final class AtomicFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var flag = false
+            func set() {
+                lock.lock()
+                flag = true
+                lock.unlock()
+            }
+            var isSet: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return flag
+            }
+        }
+
+        let credsA = AuthCredentials(cookieHeader: "SID=coldA; SAPISID=sapiColdA", sapisid: "sapiColdA")
+        let service = MockInnerTubeService()
+        await service.setHomeHandler { _ in
+            FeedPage(items: [VideoItem(id: "launch-home-1", title: "Launch Video", channelName: "ChA")])
+        }
+
+        let auth = MockAuthSession(
+            credentials: AuthCredentials(cookieHeader: ""),
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        var midBootstrapStore: FeedStore?
+        let didObserveStoreReplacement = AtomicFlag()
+        auth.restoreSessionHandler = { [weak appState] in
+            auth.credentials = credsA
+            if let appState {
+                midBootstrapStore = withObservationTracking {
+                    appState.feedStore(for: .home)
+                } onChange: {
+                    didObserveStoreReplacement.set()
+                }
+            }
+        }
+
+        await appState.bootstrap()
+
+        let activeHomeStore = appState.feedStore(for: .home)
+        #expect(didObserveStoreReplacement.isSet == true)
+        #expect(midBootstrapStore != nil)
+        #expect(activeHomeStore !== midBootstrapStore)
+        #expect(activeHomeStore.items.map(\.id) == ["launch-home-1"])
+        #expect(await service.fetchedHomeCount == 1)
+        #expect(appState.isBootstrapping == false)
+    }
 }

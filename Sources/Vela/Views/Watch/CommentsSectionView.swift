@@ -102,7 +102,7 @@ struct CommentsSectionView: View {
                             Text(replyLabel(for: comment, isExpanded: isExpanded))
                         }
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
                 }

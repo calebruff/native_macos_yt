@@ -2,12 +2,20 @@ import SwiftUI
 import VelaCore
 import VelaState
 
+struct FeedTaskKey: Equatable {
+    let source: FeedSource
+    let isAuthenticated: Bool
+    let generation: UInt64
+    let isBootstrapping: Bool
+}
+
 struct VideoGridView: View {
     let store: FeedStore
     let client: any InnerTubeService
     var emptyTitle: String = "Видео не найдены"
     var emptyDescription: String = "Попробуйте обновить ленту или выбрать другой раздел."
     var emptySystemImage: String = "film.stack"
+    var isExternallyLoading: Bool = false
     let onSelectVideo: (VideoItem) -> Void
     let onOpenChannel: (ChannelSummary) -> Void
     let onWatchLater: (VideoItem) -> Void
@@ -18,7 +26,7 @@ struct VideoGridView: View {
 
     var body: some View {
         ScrollView {
-            if (store.isLoading || store.isLoadingMore) && store.items.isEmpty {
+            if (isExternallyLoading || store.isLoading || store.isLoadingMore) && store.items.isEmpty {
                 skeletonGrid
             } else if let error = store.errorMessage, store.items.isEmpty {
                 VStack(spacing: 14) {

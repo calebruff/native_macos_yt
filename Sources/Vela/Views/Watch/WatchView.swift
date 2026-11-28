@@ -212,7 +212,7 @@ struct WatchView: View {
                         )
                     }
                     .buttonStyle(.bordered)
-                    .tint(store.isLiked ? .accentColor : .primary)
+                    .tint(.primary)
 
                     Button {
                         Task { await store.toggleWatchLater(using: appState.innerTube) }
@@ -223,6 +223,7 @@ struct WatchView: View {
                         )
                     }
                     .buttonStyle(.bordered)
+                    .tint(.primary)
 
                     Menu {
                         Button("Перезагрузить плеер", systemImage: "arrow.clockwise") {
@@ -247,6 +248,7 @@ struct WatchView: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
+                            .foregroundStyle(.primary)
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()

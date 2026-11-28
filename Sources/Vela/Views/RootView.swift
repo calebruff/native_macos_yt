@@ -274,6 +274,8 @@ struct RootView: View {
                 .renderingMode(.original)
         } else {
             Image(systemName: appState.auth.isAuthenticated ? "person.crop.circle.fill" : "person.crop.circle")
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(.primary)
                 .font(.system(size: 16))
         }
     }
@@ -308,19 +310,27 @@ struct RootView: View {
             }
         }
         .listStyle(.sidebar)
+        .listItemTint(.fixed(.primary))
         .navigationSplitViewColumnWidth(min: 205, ideal: 230, max: 270)
     }
 
     private func sidebarRow(_ destination: SidebarDestination) -> some View {
-        Label(destination.title, systemImage: destination.systemImage)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .simultaneousGesture(
-                TapGesture().onEnded {
-                    appState.handleSidebarDestinationActivated(destination)
-                }
-            )
-            .tag(destination)
+        Label {
+            Text(destination.title)
+        } icon: {
+            Image(systemName: destination.systemImage)
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(.primary)
+        }
+        .listItemTint(.fixed(.primary))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                appState.handleSidebarDestinationActivated(destination)
+            }
+        )
+        .tag(destination)
     }
 
     @ViewBuilder

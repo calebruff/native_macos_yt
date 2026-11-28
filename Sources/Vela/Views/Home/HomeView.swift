@@ -7,9 +7,10 @@ struct HomeView: View {
 
     var body: some View {
         let store = appState.feedStore(for: .home)
+        let isStartupLoading = appState.isBootstrapping || (appState.auth.isCheckingSession && !appState.auth.isAuthenticated)
 
         Group {
-            if !appState.auth.isAuthenticated && store.items.isEmpty && !store.isLoading {
+            if !isStartupLoading && !appState.auth.isAuthenticated && store.items.isEmpty && !store.isLoading {
                 SignInCalloutView(
                     title: "Персональная лента YouTube",
                     subtitle: "Войдите в аккаунт Google, чтобы видеть только рекомендации видео из вашей истории и подписок — без Shorts, постов сообщества и лишних рекомендаций.",
@@ -21,6 +22,7 @@ struct HomeView: View {
                     client: appState.innerTube,
                     emptyTitle: "Лента пока пуста",
                     emptyDescription: "Нажмите «Обновить» или воспользуйтесь поиском сверху.",
+                    isExternallyLoading: isStartupLoading,
                     onSelectVideo: { appState.openVideo($0) },
                     onOpenChannel: { appState.openChannel($0) },
                     onWatchLater: { video in
@@ -30,10 +32,14 @@ struct HomeView: View {
             }
         }
         .navigationTitle("Главная")
-        .task(id: appState.auth.isAuthenticated) {
-            if appState.auth.isAuthenticated {
-                await store.loadIfNeeded(using: appState.innerTube)
-            }
+        .task(id: FeedTaskKey(
+            source: .home,
+            isAuthenticated: appState.auth.isAuthenticated,
+            generation: appState.sessionGeneration,
+            isBootstrapping: appState.isBootstrapping
+        )) {
+            guard appState.auth.isAuthenticated, !appState.isBootstrapping else { return }
+            await appState.feedStore(for: .home).loadIfNeeded(using: appState.innerTube)
         }
     }
 }

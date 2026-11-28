@@ -47,14 +47,21 @@ struct SubscriptionsView: View {
                         client: appState.innerTube,
                         emptyTitle: appState.selectedSubscriptionChannel == nil ? "Нет новых видео" : "На канале пока нет видео",
                         emptyDescription: "Попробуйте выбрать другой канал или обновить ленту.",
+                        isExternallyLoading: appState.isBootstrapping,
                         onSelectVideo: { appState.openVideo($0) },
                         onOpenChannel: { appState.openChannel($0) },
                         onWatchLater: { video in
                             Task { await appState.saveToWatchLater(videoId: video.id) }
                         }
                     )
-                    .task(id: activeSource) {
-                        await store.loadIfNeeded(using: appState.innerTube)
+                    .task(id: FeedTaskKey(
+                        source: activeSource,
+                        isAuthenticated: appState.auth.isAuthenticated,
+                        generation: appState.sessionGeneration,
+                        isBootstrapping: appState.isBootstrapping
+                    )) {
+                        guard appState.auth.isAuthenticated, !appState.isBootstrapping else { return }
+                        await appState.feedStore(for: activeSource).loadIfNeeded(using: appState.innerTube)
                     }
                 }
             }

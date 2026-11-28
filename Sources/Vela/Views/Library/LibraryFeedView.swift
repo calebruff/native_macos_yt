@@ -24,14 +24,21 @@ struct LibraryFeedView: View {
                     emptyTitle: "Список пуст",
                     emptyDescription: emptyDescription,
                     emptySystemImage: emptyIcon,
+                    isExternallyLoading: appState.isBootstrapping,
                     onSelectVideo: { appState.openVideo($0) },
                     onOpenChannel: { appState.openChannel($0) },
                     onWatchLater: { video in
                         Task { await appState.saveToWatchLater(videoId: video.id) }
                     }
                 )
-                .task(id: source) {
-                    await store.loadIfNeeded(using: appState.innerTube)
+                .task(id: FeedTaskKey(
+                    source: source,
+                    isAuthenticated: appState.auth.isAuthenticated,
+                    generation: appState.sessionGeneration,
+                    isBootstrapping: appState.isBootstrapping
+                )) {
+                    guard !appState.isBootstrapping else { return }
+                    await appState.feedStore(for: source).loadIfNeeded(using: appState.innerTube)
                 }
             }
         }

@@ -105,6 +105,8 @@ public final class AppState {
     public private(set) var watchLaterVideoIDs: Set<String> = []
     public private(set) var isLoadingSidebarMetadata = false
     public private(set) var isLoadingPlaylists = false
+    public private(set) var sessionGeneration: UInt64 = 0
+    public private(set) var isBootstrapping = false
 
     @ObservationIgnored private let snapshotCache: SnapshotCache
     @ObservationIgnored private let thumbnailPipeline: ThumbnailPipeline
@@ -113,7 +115,7 @@ public final class AppState {
     @ObservationIgnored private var feedStores: [FeedSource: FeedStore] = [:]
     @ObservationIgnored private var feedStoreOrder: [FeedSource] = []
 
-    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored private var bootstrapActiveCount = 0
     @ObservationIgnored private var isSigningOut = false
     @ObservationIgnored private var watchLaterOwnerNamespace: String?
     @ObservationIgnored private var playlistsOwnerNamespace: String?
@@ -181,6 +183,13 @@ public final class AppState {
     }
 
     public func bootstrap() async {
+        bootstrapActiveCount += 1
+        isBootstrapping = true
+        defer {
+            bootstrapActiveCount -= 1
+            isBootstrapping = (bootstrapActiveCount > 0)
+        }
+
         let startGeneration = sessionGeneration
         let startNamespace = currentCacheNamespace
 
@@ -207,10 +216,13 @@ public final class AppState {
         guard generation == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
 
         if auth.isAuthenticated {
-            await loadSidebarMetadata()
-            guard generation == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
             if let source = selectedDestination.feedSource {
-                await feedStore(for: source).loadIfNeeded(using: innerTube)
+                let store = feedStore(for: source)
+                async let feed: () = store.loadIfNeeded(using: innerTube)
+                async let meta: () = loadSidebarMetadata()
+                _ = await (feed, meta)
+            } else {
+                await loadSidebarMetadata()
             }
         }
     }
@@ -231,11 +243,12 @@ public final class AppState {
         await innerTube.bootstrapClientContext()
         guard generation == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
 
-        await loadSidebarMetadata()
-        guard generation == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
-
-        if let source = activeFeedSource {
-            await feedStore(for: source).refresh(using: innerTube)
+        if auth.isAuthenticated, let source = activeFeedSource {
+            async let feed: () = feedStore(for: source).refresh(using: innerTube)
+            async let meta: () = loadSidebarMetadata()
+            _ = await (feed, meta)
+        } else {
+            await loadSidebarMetadata()
         }
     }
 
@@ -543,6 +556,7 @@ public final class AppState {
     }
 
     public func feedStore(for source: FeedSource) -> FeedStore {
+        let generation = sessionGeneration
         let expectedNamespace = currentCacheNamespace
         if let existing = feedStores[source] {
             if existing.cacheNamespace == expectedNamespace {
@@ -556,7 +570,6 @@ public final class AppState {
             }
         }
 
-        let generation = sessionGeneration
         let onItemsLoaded: (@MainActor ([VideoItem]) -> Void)?
         if source == .watchLater {
             onItemsLoaded = { [weak self] items in
