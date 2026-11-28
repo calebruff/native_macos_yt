@@ -174,4 +174,93 @@ struct InnerTubeClientTests {
         #expect(swRequest?.value(forHTTPHeaderField: "Cookie") == "SAPISID=broad_sapi")
         #expect(browseRequest?.value(forHTTPHeaderField: "Cookie") == "INNER_ONLY=v1_secret; SAPISID=broad_sapi")
     }
+
+    @Test("updateCredentials clears cached topbar Premium and avatar across account switches")
+    func updateCredentialsClearsCachedTopbarMetadataOnAccountSwitch() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let accountATopbarJSON = """
+        {
+          "topbar": {
+            "desktopTopbarRenderer": {
+              "logo": {
+                "topbarLogoRenderer": {
+                  "iconImage": { "iconType": "YOUTUBE_PREMIUM_LOGO" }
+                }
+              },
+              "topbarButtons": [
+                {
+                  "topbarMenuButtonRenderer": {
+                    "avatar": {
+                      "thumbnails": [{ "url": "https://yt3.ggpht.com/avatar_A.jpg", "width": 88, "height": 88 }]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let accountBTopbarJSON = """
+        {
+          "topbar": {
+            "desktopTopbarRenderer": {
+              "logo": {
+                "topbarLogoRenderer": {
+                  "iconImage": { "iconType": "YOUTUBE_LOGO" }
+                }
+              }
+            }
+          }
+        }
+        """
+
+        let emptyMenuJSON = """
+        {
+          "actions": [
+            {
+              "openPopupAction": {
+                "popup": {
+                  "multiPageMenuRenderer": {
+                    "header": {
+                      "activeAccountHeaderRenderer": {
+                        "accountName": { "simpleText": "User" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """
+
+        let accountA = AuthCredentials(cookieHeader: "SAPISID=secretA", sapisid: "secretA")
+        let accountB = AuthCredentials(cookieHeader: "SAPISID=secretB", sapisid: "secretB")
+
+        let client = InnerTubeClient(credentials: accountA, session: Self.makeStubSession())
+        StubInnerTubeURLProtocol.Registry.shared.configure { request in
+            if request.url?.path.contains("account_menu") == true {
+                return (200, Data(emptyMenuJSON.utf8))
+            }
+            return (200, Data(accountATopbarJSON.utf8))
+        }
+
+        let infoA = try await client.fetchAccountInfo()
+        #expect(infoA.isPremium == true)
+        #expect(infoA.avatarURL?.absoluteString == "https://yt3.ggpht.com/avatar_A.jpg")
+
+        await client.updateCredentials(accountB)
+        StubInnerTubeURLProtocol.Registry.shared.configure { request in
+            if request.url?.path.contains("account_menu") == true {
+                return (200, Data(emptyMenuJSON.utf8))
+            }
+            return (200, Data(accountBTopbarJSON.utf8))
+        }
+
+        let infoB = try await client.fetchAccountInfo()
+        #expect(infoB.isPremium == false)
+        #expect(infoB.avatarURL == nil)
+    }
 }

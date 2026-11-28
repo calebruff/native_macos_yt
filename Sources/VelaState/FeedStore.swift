@@ -12,26 +12,29 @@ public final class FeedStore {
     public private(set) var isLoadingMore = false
     public private(set) var errorMessage: String?
 
-    private var hasLoadedOnce = false
-    private var requestGeneration: UInt64 = 0
-    private var activeRefreshTask: Task<FeedPage, Error>?
-    private var activeLoadMoreTask: Task<FeedPage, Error>?
+    @ObservationIgnored private var hasLoadedOnce = false
+    @ObservationIgnored private var requestGeneration: UInt64 = 0
+    @ObservationIgnored private var activeRefreshTask: Task<FeedPage, Error>?
+    @ObservationIgnored private var activeLoadMoreTask: Task<FeedPage, Error>?
 
-    private let snapshotCache: SnapshotCache
-    private let thumbnailPipeline: ThumbnailPipeline
-    private let maxConsecutiveEmptyFilteredPages: Int
-    private let onItemsLoaded: (@MainActor ([VideoItem]) -> Void)?
+    @ObservationIgnored private let snapshotCache: SnapshotCache
+    @ObservationIgnored private let thumbnailPipeline: ThumbnailPipeline
+    @ObservationIgnored private let cacheNamespace: String?
+    @ObservationIgnored private let maxConsecutiveEmptyFilteredPages: Int
+    @ObservationIgnored private let onItemsLoaded: (@MainActor ([VideoItem]) -> Void)?
 
     public init(
         source: FeedSource,
         snapshotCache: SnapshotCache = .shared,
         thumbnailPipeline: ThumbnailPipeline = .shared,
+        cacheNamespace: String? = nil,
         maxConsecutiveEmptyFilteredPages: Int = 4,
         onItemsLoaded: (@MainActor ([VideoItem]) -> Void)? = nil
     ) {
         self.source = source
         self.snapshotCache = snapshotCache
         self.thumbnailPipeline = thumbnailPipeline
+        self.cacheNamespace = cacheNamespace
         self.maxConsecutiveEmptyFilteredPages = max(0, maxConsecutiveEmptyFilteredPages)
         self.onItemsLoaded = onItemsLoaded
     }
@@ -40,7 +43,8 @@ public final class FeedStore {
         guard !hasLoadedOnce else { return }
         let generation = requestGeneration
         if let snapshotKey,
-           let cached = await snapshotCache.load(FeedPage.self, key: snapshotKey),
+           let cacheNamespace,
+           let cached = await snapshotCache.load(FeedPage.self, key: snapshotKey, namespace: cacheNamespace),
            generation == requestGeneration,
            !Task.isCancelled,
            !cached.items.isEmpty {
@@ -54,7 +58,11 @@ public final class FeedStore {
 
     public func refresh(using client: any InnerTubeService) async {
         guard !isLoading else { return }
+        requestGeneration &+= 1
         let generation = requestGeneration
+        activeLoadMoreTask?.cancel()
+        activeLoadMoreTask = nil
+        isLoadingMore = false
         isLoading = true
         errorMessage = nil
 
@@ -92,10 +100,11 @@ public final class FeedStore {
             hasLoadedOnce = true
             onItemsLoaded?(items)
 
-            if let snapshotKey {
+            if let snapshotKey, let cacheNamespace {
                 await snapshotCache.save(
                     FeedPage(items: Array(items.prefix(40)), continuation: continuation),
-                    key: snapshotKey
+                    key: snapshotKey,
+                    namespace: cacheNamespace
                 )
             }
             guard requestGeneration == generation, !Task.isCancelled else { return }

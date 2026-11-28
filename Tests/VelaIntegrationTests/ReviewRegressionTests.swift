@@ -1,0 +1,373 @@
+import Foundation
+import Observation
+import Testing
+@testable import VelaCore
+@testable import VelaPlayback
+@testable import VelaState
+
+@Suite("Code Review Regressions")
+@MainActor
+struct ReviewRegressionTests {
+    private static func makeCaches() throws -> (root: URL, snapshots: SnapshotCache, thumbs: ThumbnailPipeline) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-regression-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let snapshots = SnapshotCache(directory: root.appendingPathComponent("snapshots", isDirectory: true))
+        let thumbs = ThumbnailPipeline(
+            diskDirectory: root.appendingPathComponent("thumbs", isDirectory: true),
+            maxDiskBytes: 2 * 1024 * 1024
+        )
+        return (root, snapshots, thumbs)
+    }
+
+    @Test("Switching accounts clears search history, open route, playback, and isolates per-account caches")
+    func accountSwitchResetsSessionAndIsolatesCache() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        await service.setAccountHandler { AccountInfo(displayName: "User A", isPremium: true) }
+        await service.setPlaylistsHandler { [PlaylistSummary(id: "PL-A", title: "Private A")] }
+        await service.setChannelsHandler { [ChannelSummary(id: "CH-A", title: "Channel A")] }
+
+        let credsA = AuthCredentials(cookieHeader: "SAPISID=sapiA", sapisid: "sapiA")
+        let credsB = AuthCredentials(cookieHeader: "SAPISID=sapiB", sapisid: "sapiB")
+        let auth = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let player = MockPlaybackEngine()
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: player,
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState.bootstrap()
+        appState.expandSearch()
+        appState.submitSearch(query: "secret query A")
+        appState.openVideo(VideoItem(id: "vid-A", title: "Secret Video", channelName: "CH-A"))
+        player.load(videoId: "vid-A", title: "Secret Video", channelName: "CH-A", startSeconds: 0)
+        try await Task.sleep(for: .milliseconds(30))
+
+        #expect(appState.searchHistory.queries == ["secret query A"])
+        #expect(appState.submittedSearchQuery == "secret query A")
+        #expect(!appState.navigationPath.isEmpty)
+
+        // Switch directly to Account B via onAuthenticated() without calling signOut().
+        auth.credentials = credsB
+        await service.setAccountHandler { AccountInfo(displayName: "User B", isPremium: false) }
+        await service.setPlaylistsHandler { [PlaylistSummary(id: "PL-B", title: "Playlists B")] }
+        await service.setChannelsHandler { [ChannelSummary(id: "CH-B", title: "Channel B")] }
+        await appState.onAuthenticated()
+
+        #expect(appState.searchHistory.queries.isEmpty)
+        #expect(appState.searchText.isEmpty)
+        #expect(appState.submittedSearchQuery == nil)
+        #expect(appState.isSearchExpanded == false)
+        #expect(appState.navigationPath.isEmpty)
+        #expect(player.stopCallCount >= 1)
+        #expect(appState.accountInfo?.displayName == "User B")
+        #expect(appState.accountInfo?.isPremium == false)
+        #expect(appState.userPlaylists.map(\.id) == ["PL-B"])
+        #expect(appState.subscribedChannels.map(\.id) == ["CH-B"])
+
+        // Cold restart while signed out must never display Account A or Account B cached playlists or search history.
+        let loggedOutAuth = MockAuthSession(
+            credentials: AuthCredentials(cookieHeader: ""),
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+        let coldLoggedOutState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: loggedOutAuth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+        await coldLoggedOutState.bootstrap()
+        #expect(coldLoggedOutState.userPlaylists.isEmpty)
+        #expect(coldLoggedOutState.searchHistory.queries.isEmpty)
+        #expect(coldLoggedOutState.watchLaterVideoIDs.isEmpty)
+    }
+
+    @Test("Late saveToWatchLater completion after signOut does not mutate state or recreate cache")
+    func lateSaveToWatchLaterIgnoredAfterSignOut() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let gate = AsyncGate()
+        await service.setEditWatchLaterHandler { _, _ in
+            await gate.arriveAndWaitForRelease()
+        }
+
+        let creds = AuthCredentials(cookieHeader: "SAPISID=sapiWL", sapisid: "sapiWL")
+        let auth = MockAuthSession(credentials: creds, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let saveTask = Task {
+            await appState.saveToWatchLater(videoId: "wl-late-1")
+        }
+        await gate.waitUntilArrived()
+
+        await appState.signOut()
+        await gate.release()
+        await saveTask.value
+        await Task.yield()
+
+        #expect(appState.isVideoInWatchLater("wl-late-1") == false)
+        let persisted = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: creds.cacheNamespace)
+        #expect(persisted == nil)
+    }
+
+    @Test("FeedStore.refresh cancels and discards in-flight loadMore page results")
+    func refreshCancelsAndDiscardsStaleLoadMore() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let page2Gate = AsyncGate()
+
+        await service.setHomeHandler { continuation in
+            if continuation == "tok-page-2" {
+                await page2Gate.arriveAndWaitForRelease()
+                return FeedPage(
+                    items: [VideoItem(id: "stale-page-2", title: "Stale Page 2", channelName: "Old")],
+                    continuation: "stale-tok-3"
+                )
+            }
+            return FeedPage(
+                items: [VideoItem(id: "old-1", title: "Old 1", channelName: "Old")],
+                continuation: "tok-page-2"
+            )
+        }
+
+        let store = FeedStore(source: .home, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        await store.refresh(using: service)
+        #expect(store.items.map(\.id) == ["old-1"])
+
+        let loadMoreTask = Task {
+            await store.loadMore(using: service)
+        }
+        await page2Gate.waitUntilArrived()
+
+        // Switch home handler to fresh page 1 before refreshing while page 2 is still in flight.
+        await service.setHomeHandler { continuation in
+            if continuation == "tok-page-2" {
+                await page2Gate.arriveAndWaitForRelease()
+                return FeedPage(
+                    items: [VideoItem(id: "stale-page-2", title: "Stale Page 2", channelName: "Old")],
+                    continuation: "stale-tok-3"
+                )
+            }
+            return FeedPage(
+                items: [VideoItem(id: "fresh-1", title: "Fresh 1", channelName: "New")],
+                continuation: "fresh-tok-2"
+            )
+        }
+
+        await store.refresh(using: service)
+        await page2Gate.release()
+        await loadMoreTask.value
+        await Task.yield()
+
+        #expect(store.items.map(\.id) == ["fresh-1"])
+        #expect(store.continuation == "fresh-tok-2")
+        #expect(store.isLoadingMore == false)
+    }
+
+    @Test("WatchStore.reload refreshes visible comments and recovers cleanly when triggered mid-comment-load")
+    func watchStoreReloadCommentsWhenVisibleAndMidLoad() async throws {
+        let service = MockInnerTubeService()
+        let initialCommentsGate = AsyncGate()
+
+        await service.setWatchDetailsHandler { _ in
+            WatchDetails(
+                videoId: "vid-1",
+                title: "Video 1",
+                channelName: "Chan",
+                commentsContinuation: "c-v1"
+            )
+        }
+        await service.setCommentsHandler { token in
+            if token == "c-v1" {
+                await initialCommentsGate.arriveAndWaitForRelease()
+                return CommentsPage(items: [
+                    CommentItem(id: "old-c1", authorName: "Old", publishedText: "1h", contentText: "Stale comment")
+                ])
+            }
+            return CommentsPage(items: [
+                CommentItem(id: "new-c2", authorName: "New", publishedText: "1m", contentText: "Fresh comment")
+            ])
+        }
+
+        let video = VideoItem(id: "vid-1", title: "Video 1", channelName: "Chan")
+        let store = WatchStore(video: video)
+        await store.loadDetails(using: service)
+
+        // Start initial comments load and trigger reload WHILE it is still in flight.
+        let firstCommentLoad = Task {
+            await store.loadInitialCommentsIfNeeded(using: service)
+        }
+        await initialCommentsGate.waitUntilArrived()
+        #expect(store.isLoadingComments == true)
+
+        await service.setWatchDetailsHandler { _ in
+            WatchDetails(
+                videoId: "vid-1",
+                title: "Video 1 Updated",
+                channelName: "Chan",
+                commentsContinuation: "c-v2"
+            )
+        }
+
+        await store.reload(using: service)
+        await initialCommentsGate.release()
+        await firstCommentLoad.value
+        await Task.yield()
+
+        #expect(store.isLoadingComments == false)
+        #expect(store.comments.map(\.id) == ["new-c2"])
+
+        // Reload again while comments are already visible -> refreshes comments again automatically.
+        await service.setCommentsHandler { _ in
+            CommentsPage(items: [
+                CommentItem(id: "third-c3", authorName: "Third", publishedText: "now", contentText: "Reloaded while visible")
+            ])
+        }
+        await store.reload(using: service)
+
+        #expect(store.comments.map(\.id) == ["third-c3"])
+        #expect(store.isLoadingComments == false)
+    }
+
+    @Test("Metadata refresh preserves Watch Later IDs loaded from subsequent playlist pages")
+    func watchLaterPageTwoPreservedAcrossMetadataRefresh() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        await service.setPlaylistFeedHandler { playlistId, continuation in
+            guard playlistId == "WL" else { return FeedPage(items: []) }
+            if continuation == "wl-p2" {
+                return FeedPage(
+                    items: [VideoItem(id: "wl-page2-vid", title: "Page 2 Video", channelName: "C")],
+                    continuation: nil
+                )
+            }
+            return FeedPage(
+                items: [VideoItem(id: "wl-page1-vid", title: "Page 1 Video", channelName: "C")],
+                continuation: "wl-p2"
+            )
+        }
+
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let wlStore = appState.feedStore(for: .watchLater)
+        await wlStore.refresh(using: service)
+        await wlStore.loadMore(using: service)
+
+        #expect(appState.isVideoInWatchLater("wl-page1-vid") == true)
+        #expect(appState.isVideoInWatchLater("wl-page2-vid") == true)
+
+        // Refreshing sidebar metadata fetches WL page 1 with continuation != nil; page 2 ID must stay tracked.
+        await appState.loadSidebarMetadata()
+        #expect(appState.isVideoInWatchLater("wl-page1-vid") == true)
+        #expect(appState.isVideoInWatchLater("wl-page2-vid") == true)
+    }
+
+    @Test("Reading existing FeedStore twice triggers zero Observation notifications")
+    func feedStoreRepeatedReadEmitsNoObservationChange() throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let appState = AppState(
+            innerTube: MockInnerTubeService(),
+            playerEngine: MockPlaybackEngine(),
+            auth: MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs),
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        final class AtomicFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var flag = false
+            func set() {
+                lock.lock()
+                flag = true
+                lock.unlock()
+            }
+            var isSet: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return flag
+            }
+        }
+
+        let firstHome = appState.feedStore(for: .home)
+        let _ = appState.feedStore(for: .subscriptions)
+        let didObserveMutation = AtomicFlag()
+
+        let secondHome = withObservationTracking {
+            appState.feedStore(for: .home)
+        } onChange: {
+            didObserveMutation.set()
+        }
+
+        #expect(secondHome === firstHome)
+        #expect(didObserveMutation.isSet == false)
+    }
+
+    @Test("refreshPlaylists replaces stale playlist cover URL when server returns a new thumbnail")
+    func refreshPlaylistsUpdatesThumbnailURLFromServer() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let oldURL = URL(string: "https://example.com/old.jpg")!
+        let newURL = URL(string: "https://example.com/new.jpg")!
+        let lazyFallbackURL = URL(string: "https://example.com/pl2-lazy.jpg")!
+
+        await service.setPlaylistsHandler {
+            [
+                PlaylistSummary(id: "PL-1", title: "One", thumbnailURL: oldURL),
+                PlaylistSummary(id: "PL-2", title: "Two", thumbnailURL: lazyFallbackURL)
+            ]
+        }
+
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs),
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState.loadSidebarMetadata()
+        #expect(appState.userPlaylists.map(\.thumbnailURL) == [oldURL, lazyFallbackURL])
+
+        await service.setPlaylistsHandler {
+            [
+                PlaylistSummary(id: "PL-1", title: "One", thumbnailURL: newURL),
+                PlaylistSummary(id: "PL-2", title: "Two", thumbnailURL: nil)
+            ]
+        }
+        await appState.refreshPlaylists()
+
+        #expect(appState.userPlaylists[0].thumbnailURL == newURL)
+        #expect(appState.userPlaylists[1].thumbnailURL == lazyFallbackURL)
+    }
+}

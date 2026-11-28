@@ -59,13 +59,14 @@ public actor InnerTubeClient: InnerTubeService {
     }
 
     public func updateCredentials(_ newCredentials: AuthCredentials) {
+        let accountChanged = (self.credentials != newCredentials)
         self.credentials = newCredentials
         if let vData = newCredentials.visitorData, !vData.isEmpty {
             self.visitorData = vData
-        } else if !newCredentials.isAuthenticated {
+        } else {
             self.visitorData = nil
         }
-        if !newCredentials.isAuthenticated {
+        if accountChanged || !newCredentials.isAuthenticated {
             self.cachedTopbarPremium = nil
             self.cachedTopbarAvatarURL = nil
         }

@@ -119,15 +119,29 @@ public final class WatchStore {
     }
 
     public func reload(using client: any InnerTubeService) async {
+        let shouldReloadComments = hasTriggeredCommentsLoad
+            || isLoadingComments
+            || !comments.isEmpty
+            || commentsError != nil
+
         loadGeneration &+= 1
+        let generation = loadGeneration
         isLoadingDetails = false
+        isLoadingComments = false
+        isLoadingMoreComments = false
         hasTriggeredCommentsLoad = false
         comments = []
         commentsContinuation = nil
         commentsError = nil
         expandedReplies = [:]
         loadingRepliesFor = []
+
         await loadDetails(using: client)
+        guard loadGeneration == generation else { return }
+
+        if shouldReloadComments, commentsContinuation != nil {
+            await loadInitialCommentsIfNeeded(using: client)
+        }
     }
 
     public func loadInitialCommentsIfNeeded(using client: any InnerTubeService) async {

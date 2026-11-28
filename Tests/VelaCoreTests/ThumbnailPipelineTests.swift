@@ -224,4 +224,35 @@ struct ThumbnailPipelineTests {
         _ = await pipeline.image(for: url2, maxPixelSize: 64)
         #expect(StubURLProtocol.Registry.shared.hitCount(for: url2) == 2)
     }
+
+    @Test("Enforces disk byte quota across many short-lived pipeline instances")
+    func enforcesQuotaAcrossShortProcessLaunches() async throws {
+        let tempDir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let id = UUID().uuidString
+        let sampleData = try Self.makePNGData(width: 64, height: 64, seed: 1)
+        let maxQuota = sampleData.count * 3
+        var urls: [URL] = []
+
+        for index in 1...20 {
+            let url = URL(string: "https://thumbs.vela.test/\(id)/short-\(index).png")!
+            let payload = try Self.makePNGData(width: 64, height: 64, seed: UInt8(truncatingIfNeeded: index))
+            urls.append(url)
+            StubURLProtocol.Registry.shared.register(url: url, data: payload)
+
+            // Fresh instance on each launch with large trimWriteInterval (16):
+            // quota must still be audited on first write of each short launch.
+            let shortLivedPipeline = ThumbnailPipeline(
+                session: Self.makeStubSession(),
+                diskDirectory: tempDir,
+                maxDiskBytes: maxQuota,
+                trimWriteInterval: 16
+            )
+            _ = await shortLivedPipeline.image(for: url, maxPixelSize: 64)
+            let usage = await shortLivedPipeline.diskCacheUsage()
+            #expect(usage <= maxQuota)
+        }
+        StubURLProtocol.Registry.shared.clear(urls: urls)
+    }
 }

@@ -280,7 +280,11 @@ struct PlaybackAuthAndPaginationTests {
         await appState.refreshPlaylists()
 
         #expect(appState.userPlaylists.map(\.id) == ["PL-1", "PL-2"])
-        let persisted = await snapshots.load([PlaylistSummary].self, key: "user_playlists")
+        let persisted = await snapshots.load(
+            [PlaylistSummary].self,
+            key: "user_playlists",
+            namespace: auth.credentials.cacheNamespace
+        )
         #expect(persisted?.map(\.id) == ["PL-1", "PL-2"])
     }
 

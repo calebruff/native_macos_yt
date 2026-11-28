@@ -100,6 +100,14 @@ public struct AuthCredentials: Sendable, Equatable {
         (sapisid?.isEmpty == false) || (sapisid3p?.isEmpty == false)
     }
 
+    public var cacheNamespace: String? {
+        guard isAuthenticated else { return nil }
+        let raw = "\(sapisid ?? "")|\(sapisid3p ?? "")|\(sapisid1p ?? "")"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        let prefix = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return "acct_\(prefix)"
+    }
+
     public func cookieHeader(for url: URL, now: Date = Date()) -> String {
         guard !cookies.isEmpty else { return cookieHeader }
         let matched = Self.matchingCookies(cookies, for: url, now: now)

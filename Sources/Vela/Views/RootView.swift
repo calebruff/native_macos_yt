@@ -299,7 +299,7 @@ struct RootView: View {
                 sidebarRow(.playlists)
             }
 
-            if !appState.userPlaylists.isEmpty {
+            if appState.auth.isAuthenticated && !appState.userPlaylists.isEmpty {
                 Section("Мои плейлисты") {
                     ForEach(appState.userPlaylists) { playlist in
                         sidebarRow(.playlist(playlist))

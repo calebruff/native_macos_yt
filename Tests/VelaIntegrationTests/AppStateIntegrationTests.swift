@@ -24,6 +24,7 @@ actor MockInnerTubeService: InnerTubeService {
     var searchHandler: (@Sendable (String, String?) async throws -> FeedPage)?
     var watchDetailsHandler: (@Sendable (String) async throws -> WatchDetails)?
     var commentsHandler: (@Sendable (String) async throws -> CommentsPage)?
+    var editWatchLaterHandler: (@Sendable (String, Bool) async throws -> Void)?
 
     private(set) var fetchedHomeCount = 0
     private(set) var fetchedPlaylistsCount = 0
@@ -67,6 +68,10 @@ actor MockInnerTubeService: InnerTubeService {
 
     func setCommentsHandler(_ handler: (@Sendable (String) async throws -> CommentsPage)?) {
         commentsHandler = handler
+    }
+
+    func setEditWatchLaterHandler(_ handler: (@Sendable (String, Bool) async throws -> Void)?) {
+        editWatchLaterHandler = handler
     }
 
     func updateCredentials(_ newCredentials: AuthCredentials) async {}
@@ -160,6 +165,9 @@ actor MockInnerTubeService: InnerTubeService {
 
     func editWatchLater(videoId: String, add: Bool) async throws {
         watchLaterActions.append((videoId, add))
+        if let editWatchLaterHandler {
+            try await editWatchLaterHandler(videoId, add)
+        }
     }
 
     func setSubscription(channelId: String, subscribe: Bool) async throws {
@@ -248,7 +256,7 @@ final class MockPlaybackEngine: VideoPlaybackEngine {
     }
 }
 
-private actor AsyncGate {
+actor AsyncGate {
     private var arrivedContinuation: CheckedContinuation<Void, Never>?
     private var releaseContinuation: CheckedContinuation<Void, Never>?
     private var didArrive = false
@@ -367,7 +375,11 @@ struct AppStateIntegrationTests {
         #expect(appState.feedStore(for: .home).items.map(\.id) == ["video-b"])
         #expect(appState.isLoadingSidebarMetadata == false)
 
-        let persistedAccount = await snapshots.load(AccountInfo.self, key: "account_info")
+        let persistedAccount = await snapshots.load(
+            AccountInfo.self,
+            key: "account_info",
+            namespace: auth.credentials.cacheNamespace
+        )
         #expect(persistedAccount?.displayName == "Account B")
     }
 
@@ -414,7 +426,8 @@ struct AppStateIntegrationTests {
         #expect(auth.signOutCallCount == 1)
         #expect(player.stopCallCount >= 1)
 
-        let persistedHistory = await snapshots.load(SearchHistory.self, key: "search_history")
+        let user1Namespace = AuthCredentials(cookieHeader: "SID=user1; SAPISID=sapi1", sapisid: "sapi1").cacheNamespace
+        let persistedHistory = await snapshots.load(SearchHistory.self, key: "search_history", namespace: user1Namespace)
         #expect(persistedHistory == nil)
 
         // Fresh AppState using the same disk cache must not resurrect signed-out history.

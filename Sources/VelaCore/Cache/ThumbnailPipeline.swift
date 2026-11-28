@@ -18,6 +18,7 @@ public actor ThumbnailPipeline {
     private let maxDiskBytes: Int
     private let trimWriteInterval: Int
     private var writesSinceLastTrim = 0
+    private var estimatedDiskBytes: Int?
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
     private var inFlightDownloads: [String: Task<Data?, Never>] = [:]
 
@@ -115,6 +116,7 @@ public actor ThumbnailPipeline {
         }
         inFlightDownloads.removeAll()
         writesSinceLastTrim = 0
+        estimatedDiskBytes = 0
         try? FileManager.default.removeItem(at: diskDirectory)
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
     }
@@ -141,14 +143,16 @@ public actor ThumbnailPipeline {
         return total
     }
 
-    public func trimDiskCacheIfNeeded() {
+    @discardableResult
+    public func trimDiskCacheIfNeeded() -> Int {
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: diskDirectory,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles]
         ) else {
-            return
+            estimatedDiskBytes = 0
+            return 0
         }
 
         struct DiskEntry {
@@ -171,7 +175,10 @@ public actor ThumbnailPipeline {
             totalBytes += size
         }
 
-        guard totalBytes > maxDiskBytes else { return }
+        guard totalBytes > maxDiskBytes else {
+            estimatedDiskBytes = totalBytes
+            return totalBytes
+        }
 
         files.sort {
             if $0.modifiedAt != $1.modifiedAt {
@@ -186,6 +193,8 @@ public actor ThumbnailPipeline {
                 totalBytes -= entry.size
             }
         }
+        estimatedDiskBytes = totalBytes
+        return totalBytes
     }
 
     private func downloadOriginalData(for url: URL, diskKey: String) async -> Data? {
@@ -212,10 +221,18 @@ public actor ThumbnailPipeline {
 
     private func persistOriginalDataToDisk(_ data: Data, at diskURL: URL) {
         guard maxDiskBytes > 0, data.count <= maxDiskBytes else { return }
+        let previousSize = (try? diskURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         if (try? data.write(to: diskURL, options: .atomic)) != nil {
             Self.touchDiskFile(at: diskURL)
-            writesSinceLastTrim += 1
-            if writesSinceLastTrim >= trimWriteInterval {
+            if let currentEstimate = estimatedDiskBytes {
+                let updatedEstimate = max(0, currentEstimate - previousSize) + data.count
+                estimatedDiskBytes = updatedEstimate
+                writesSinceLastTrim += 1
+                if updatedEstimate > maxDiskBytes || writesSinceLastTrim >= trimWriteInterval {
+                    writesSinceLastTrim = 0
+                    trimDiskCacheIfNeeded()
+                }
+            } else {
                 writesSinceLastTrim = 0
                 trimDiskCacheIfNeeded()
             }

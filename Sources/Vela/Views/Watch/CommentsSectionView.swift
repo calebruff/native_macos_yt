@@ -74,10 +74,8 @@ struct CommentsSectionView: View {
                 }
             }
         }
-        .onAppear {
-            Task {
-                await store.loadInitialCommentsIfNeeded(using: client)
-            }
+        .task(id: store.commentsContinuation) {
+            await store.loadInitialCommentsIfNeeded(using: client)
         }
     }
 

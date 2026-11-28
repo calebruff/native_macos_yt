@@ -14,16 +14,18 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d "/Applications/Xcode.app/Contents/Developer"
     fi
 fi
 
-EXTRA_FLAGS=()
-if [[ -n "${SWIFT_PM_FLAGS:-}" ]]; then
-    read -r -a EXTRA_FLAGS <<< "${SWIFT_PM_FLAGS}"
-fi
-
 echo "Building Vela ($CONFIG)..."
 cd "$ROOT_DIR"
-swift build -c "$CONFIG" "${EXTRA_FLAGS[@]}" --product Vela
 
-BIN_DIR="$(swift build -c "$CONFIG" "${EXTRA_FLAGS[@]}" --show-bin-path)"
+if [[ -n "${SWIFT_PM_FLAGS:-}" ]]; then
+    read -r -a EXTRA_FLAGS <<< "${SWIFT_PM_FLAGS}"
+    swift build -c "$CONFIG" "${EXTRA_FLAGS[@]}" --product Vela
+    BIN_DIR="$(swift build -c "$CONFIG" "${EXTRA_FLAGS[@]}" --show-bin-path)"
+else
+    swift build -c "$CONFIG" --product Vela
+    BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
+fi
+
 EXECUTABLE="$BIN_DIR/Vela"
 APP_DIR="$ROOT_DIR/build/Vela.app"
 

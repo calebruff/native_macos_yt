@@ -18,22 +18,42 @@ public actor SnapshotCache {
         try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
     }
 
-    public func save<T: Codable & Sendable>(_ value: T, key: String) {
-        let sanitized = key.replacingOccurrences(of: "/", with: "_")
-        let url = directory.appendingPathComponent("\(sanitized).json")
+    public func save<T: Codable & Sendable>(_ value: T, key: String, namespace: String? = nil) {
+        let targetDir = targetDirectory(for: namespace)
+        try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let url = targetDir.appendingPathComponent("\(sanitize(key)).json")
         guard let data = try? encoder.encode(value) else { return }
         try? data.write(to: url, options: .atomic)
     }
 
-    public func load<T: Codable & Sendable>(_ type: T.Type, key: String) -> T? {
-        let sanitized = key.replacingOccurrences(of: "/", with: "_")
-        let url = directory.appendingPathComponent("\(sanitized).json")
+    public func load<T: Codable & Sendable>(_ type: T.Type, key: String, namespace: String? = nil) -> T? {
+        let targetDir = targetDirectory(for: namespace)
+        let url = targetDir.appendingPathComponent("\(sanitize(key)).json")
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? decoder.decode(T.self, from: data)
+    }
+
+    public func clear(namespace: String) {
+        guard !namespace.isEmpty else { return }
+        let targetDir = targetDirectory(for: namespace)
+        try? FileManager.default.removeItem(at: targetDir)
     }
 
     public func clearAll() {
         try? FileManager.default.removeItem(at: directory)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    private func targetDirectory(for namespace: String?) -> URL {
+        guard let namespace, !namespace.isEmpty else {
+            return directory
+        }
+        return directory.appendingPathComponent(sanitize(namespace), isDirectory: true)
+    }
+
+    private func sanitize(_ component: String) -> String {
+        component
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
     }
 }
