@@ -1,38 +1,39 @@
 # Vela
 
-Лёгкий нативный YouTube-клиент для **macOS 27** на чистом системном стеке Apple (`Swift 6.4`, `SwiftUI Liquid Glass`, `URLSession`, `ImageIO`, `CryptoKit`, `WKWebView` только для воспроизведения видео).
+Lightweight native YouTube client for **macOS 27** built on Apple system frameworks (`Swift 6.4`, `SwiftUI`, `URLSession`, `ImageIO`, `CryptoKit`, and `WKWebView` solely for video playback).
 
-## Что внутри
-- **Без лишнего:** полностью вырезаны Shorts, миксы/рекомендации плейлистов, комьюнити-посты, реклама, «Мой канал» и загрузка видео.
-- **Экраны:**
-  - **Главная** — чистая алгоритмическая лента видео.
-  - **Подписки** — верхняя горизонтальная полоса каналов с фильтром по каналу + общая лента подписок.
-  - **Библиотека** — История просмотров, Понравившиеся, «Смотреть позже», Личные плейлисты.
-  - **Поиск** — поиск только по видеороликам.
-  - **Страница просмотра** — крупный плеер, панель управления скоростью/паузой, описание с кликабельными главами/таймкодами и ленивые комментарии с ветками ответов (без боковой колонки рекомендаций).
+## Features
+- **Distraction-free feeds:** strictly filters out Shorts, mixes/recommended playlists, community posts, ads, promotional cards, and upload UI.
+- **Screens:**
+  - **Home** — clean video recommendation feed.
+  - **Subscriptions** — top horizontal channel strip for per-channel filtering plus unified subscriptions feed.
+  - **Library** — Watch History, Liked Videos, Watch Later, and personal Playlists grid with lazy latest-video covers.
+  - **Search** — collapsible search bar with up to 10 recent search queries persisted per account, scoped to video results.
+  - **Watch page** — distraction-isolated player, account actions (like, subscribe, Watch Later), description with clickable timestamps/chapters, and lazy comment threads with replies (without the recommended videos sidebar).
 
-## Сборка и запуск
+## Build and Run
 
 ```bash
-# Запустить тесты (требуется выбранный полный Xcode, а не Command Line Tools,
-# так как SwiftUIMacros отсутствуют в CLT):
+# Run unit and integration tests (requires full Xcode selected, not Command Line Tools,
+# because SwiftUIMacros are unavailable in CLT):
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 
-# Собрать .app-бандл (debug или release)
+# Build the .app bundle (debug or release)
 ./Scripts/bundle_app.sh --debug
-# или release:
+# or release:
 ./Scripts/bundle_app.sh
 
-# Открыть приложение
+# Launch the app
 open build/Vela.app
 ```
 
-Если `xcode-select -p` уже указывает на `/Applications/Xcode.app/Contents/Developer`, достаточно `swift test`. Также пакет можно открыть напрямую в **Xcode 27** (`open Package.swift`).
+If `xcode-select -p` already points to `/Applications/Xcode.app/Contents/Developer`, `swift test` runs directly. You can also open the package in **Xcode 27** (`open Package.swift`).
 
-## Горячие клавиши на странице просмотра
-- `Space` / `K` — пауза / воспроизведение
-- `J` / `L` — перемотка на −10 / +10 секунд
-- `M` — выключить / включить звук
-- `⌘1`–`⌘5` — переключение разделов
-- `⌘[` — вернуться назад к ленте
-- `⌘R` — обновить активную ленту
+## Keyboard Shortcuts
+- `Space` / `K` — play / pause (on the Watch page)
+- `J` / `L` — seek −10s / +10s (on the Watch page)
+- `M` — mute / unmute (on the Watch page)
+- `⌘1`–`⌘6` — switch sidebar sections (Home, Subscriptions, History, Liked, Watch Later, Playlists)
+- `⌘F` — activate video search
+- `⌘[` — navigate back
+- `⌘R` — refresh the active screen or feed
