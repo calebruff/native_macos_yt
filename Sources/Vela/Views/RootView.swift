@@ -1,3 +1,4 @@
+import CoreGraphics
 import SwiftUI
 import VelaCore
 
@@ -54,10 +55,13 @@ struct RootView: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
+        .toolbar(removing: .title)
         .onChange(of: appState.searchFocusRequestID) { _, _ in
             if appState.isSearchExpanded {
                 isSearchFocused = true
-                isSearchHistoryPopoverVisible = true
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isSearchHistoryPopoverVisible = true
+                }
             }
         }
         .onChange(of: appState.isSearchExpanded) { _, expanded in
@@ -96,11 +100,22 @@ struct RootView: View {
             }
         }
         .toolbar {
-            ToolbarItemGroup(placement: .automatic) {
-                if appState.auth.isAuthenticated, appState.accountInfo?.isPremium == true {
-                    premiumHeaderBadge
-                }
+            ToolbarItem(placement: .navigation) {
+                HStack(spacing: 10) {
+                    Text(appState.currentScreenTitle)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 380, alignment: .leading)
 
+                    YouTubeBrandBadge(
+                        isPremium: appState.auth.isAuthenticated && appState.accountInfo?.isPremium == true
+                    )
+                    .fixedSize()
+                }
+            }
+
+            ToolbarItemGroup(placement: .automatic) {
                 if let query = appState.submittedSearchQuery {
                     Button {
                         appState.clearSearch()
@@ -135,21 +150,6 @@ struct RootView: View {
         }
     }
 
-    private var premiumHeaderBadge: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "play.rectangle.fill")
-                .font(.caption)
-                .foregroundStyle(.red)
-            Text("YouTube Premium")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.primary)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .glassEffect(.regular, in: Capsule())
-        .help("Активна подписка YouTube Premium")
-    }
-
     @ViewBuilder
     private var collapsibleSearchControl: some View {
         if appState.isSearchExpanded {
@@ -163,6 +163,13 @@ struct RootView: View {
                     .font(.subheadline)
                     .frame(width: 200)
                     .focused($isSearchFocused)
+                    .simultaneousGesture(
+                        TapGesture().onEnded {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                isSearchHistoryPopoverVisible = true
+                            }
+                        }
+                    )
                     .onSubmit {
                         appState.submitSearch()
                         isSearchFocused = false
@@ -212,7 +219,7 @@ struct RootView: View {
         } else {
             Button {
                 withAnimation(.easeOut(duration: 0.16)) {
-                    appState.activateSearch()
+                    appState.expandSearch()
                 }
             } label: {
                 Label("Поиск", systemImage: "magnifyingglass")
@@ -226,6 +233,9 @@ struct RootView: View {
             if appState.auth.isAuthenticated {
                 if let displayName = appState.accountInfo?.displayName, !displayName.isEmpty {
                     Label(displayName, systemImage: "person.crop.circle.fill")
+                }
+                if let handle = appState.accountInfo?.handle, !handle.isEmpty {
+                    Text(handle)
                 }
                 if appState.accountInfo?.isPremium == true {
                     Label("YouTube Premium активен", systemImage: "checkmark.seal.fill")
@@ -245,11 +255,15 @@ struct RootView: View {
                 }
             }
         } label: {
-            Label(
-                appState.auth.isAuthenticated ? "Аккаунт" : "Войти",
-                systemImage: appState.auth.isAuthenticated ? "person.crop.circle.fill" : "person.crop.circle"
+            ToolbarAccountAvatarView(
+                url: appState.accountInfo?.avatarURL,
+                fallbackName: appState.accountInfo?.displayName,
+                isAuthenticated: appState.auth.isAuthenticated
             )
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help(appState.accountInfo?.displayName ?? (appState.auth.isAuthenticated ? "Аккаунт" : "Войти в Google"))
     }
 
     private var sidebar: some View {
@@ -347,6 +361,75 @@ struct RootView: View {
     }
 }
 
+private struct YouTubeBrandBadge: View {
+    let isPremium: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .fill(Color.red)
+                    .frame(width: 22, height: 15)
+                Image(systemName: "play.fill")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+
+            Text(isPremium ? "Premium" : "YouTube")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
+        }
+        .help(isPremium ? "Активна подписка YouTube Premium" : "YouTube")
+    }
+}
+
+private struct ToolbarAccountAvatarView: View {
+    let url: URL?
+    let fallbackName: String?
+    let isAuthenticated: Bool
+
+    @Environment(\.displayScale) private var displayScale
+    @State private var cgImage: CGImage?
+
+    var body: some View {
+        Group {
+            if isAuthenticated, let cgImage {
+                Image(decorative: cgImage, scale: displayScale)
+                    .renderingMode(.original)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 24, height: 24)
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
+                    )
+            } else if isAuthenticated, let fallbackName, let first = fallbackName.first {
+                ZStack {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.2))
+                    Text(String(first).uppercased())
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                }
+                .frame(width: 24, height: 24)
+            } else {
+                Image(systemName: isAuthenticated ? "person.crop.circle.fill" : "person.crop.circle")
+                    .font(.system(size: 16))
+            }
+        }
+        .task(id: url) {
+            cgImage = nil
+            guard isAuthenticated, let url else { return }
+            let targetPixels = max(64, Int(24 * max(1.0, displayScale) * 2))
+            let loaded = await ThumbnailPipeline.shared.image(for: url, maxPixelSize: targetPixels)
+            if !Task.isCancelled {
+                cgImage = loaded
+            }
+        }
+    }
+}
+
 private struct SearchHistoryPopoverView: View {
     let queries: [String]
     let hasAnyHistory: Bool
@@ -399,8 +482,15 @@ private struct SearchHistoryPopoverView: View {
             }
         }
         .frame(width: 310)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .windowBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 18, y: 6)
     }
 }
 

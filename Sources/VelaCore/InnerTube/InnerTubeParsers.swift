@@ -536,6 +536,20 @@ public enum InnerTubeParsers {
         return parseIsPremiumFromTopbar(node: root)
     }
 
+    public static func parseTopbarAvatarURL(data: Data) -> URL? {
+        guard let root = try? JSONNode.parse(data: data) else { return nil }
+        return parseTopbarAvatarURL(node: root)
+    }
+
+    private static func parseTopbarAvatarURL(node: JSONNode) -> URL? {
+        for button in node.collectAll(key: "topbarMenuButtonRenderer") {
+            if let avatarURL = button["avatar"]?.firstURL(preferringMaxWidth: 128) {
+                return avatarURL
+            }
+        }
+        return nil
+    }
+
     private static func parseIsPremiumFromTopbar(node: JSONNode) -> Bool? {
         guard let logo = node.findFirst(key: "topbarLogoRenderer") else {
             return nil
@@ -561,9 +575,11 @@ public enum InnerTubeParsers {
         var avatarURL: URL?
         var isPremium = false
 
-        if let topbarData, let topbarRoot = try? JSONNode.parse(data: topbarData),
-           parseIsPremiumFromTopbar(node: topbarRoot) == true {
-            isPremium = true
+        if let topbarData, let topbarRoot = try? JSONNode.parse(data: topbarData) {
+            if parseIsPremiumFromTopbar(node: topbarRoot) == true {
+                isPremium = true
+            }
+            avatarURL = parseTopbarAvatarURL(node: topbarRoot)
         }
 
         if let accountMenuData, let menuRoot = try? JSONNode.parse(data: accountMenuData) {
@@ -571,10 +587,17 @@ public enum InnerTubeParsers {
                 isPremium = true
             }
 
-            if let header = menuRoot.findFirst(key: "activeAccountHeaderRenderer") {
-                displayName = header["accountName"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let header = menuRoot.findFirst(key: "activeAccountHeaderRenderer")
+                ?? menuRoot.findFirst(key: "googleAccountHeaderRenderer") {
+                displayName = (header["accountName"] ?? header["name"])?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines)
                 handle = header["channelHandle"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines)
-                avatarURL = header["accountPhoto"]?.firstURL(preferringMaxWidth: 128)
+                if let headerAvatar = (header["accountPhoto"] ?? header["avatar"])?.firstURL(preferringMaxWidth: 128) {
+                    avatarURL = headerAvatar
+                }
+            }
+
+            if avatarURL == nil {
+                avatarURL = parseTopbarAvatarURL(node: menuRoot)
             }
 
             for link in menuRoot.collectAll(key: "compactLinkRenderer") {

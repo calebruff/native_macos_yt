@@ -276,6 +276,24 @@ public final class AppState {
         return selectedDestination.feedSource
     }
 
+    public var currentScreenTitle: String {
+        if let lastRoute = navigationPath.last {
+            switch lastRoute {
+            case .watch(let watchRoute):
+                return watchRoute.video.title
+            case .playlist(let playlist):
+                return playlist.title
+            }
+        }
+        if let query = submittedSearchQuery, !query.isEmpty {
+            return "Поиск: \(query)"
+        }
+        if selectedDestination == .subscriptions, let channel = selectedSubscriptionChannel {
+            return channel.title
+        }
+        return selectedDestination.title
+    }
+
     public func feedStore(for source: FeedSource) -> FeedStore {
         if let existing = feedStores[source] {
             return existing
@@ -352,6 +370,10 @@ public final class AppState {
     }
 
     // MARK: - Search & Search History
+
+    public func expandSearch() {
+        isSearchExpanded = true
+    }
 
     public func activateSearch() {
         isSearchExpanded = true

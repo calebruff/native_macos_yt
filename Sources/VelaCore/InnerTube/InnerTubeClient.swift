@@ -26,6 +26,7 @@ public actor InnerTubeClient {
     private var clientVersion: String
     private var visitorData: String?
     private var cachedTopbarPremium: Bool?
+    private var cachedTopbarAvatarURL: URL?
     private let languageCode: String
     private let regionCode: String
 
@@ -59,6 +60,7 @@ public actor InnerTubeClient {
         }
         if !newCredentials.isAuthenticated {
             self.cachedTopbarPremium = nil
+            self.cachedTopbarAvatarURL = nil
         }
     }
 
@@ -104,6 +106,9 @@ public actor InnerTubeClient {
         if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
             cachedTopbarPremium = topbarPremium
         }
+        if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: data) {
+            cachedTopbarAvatarURL = topbarAvatar
+        }
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: false)
     }
 
@@ -118,6 +123,9 @@ public actor InnerTubeClient {
         let data = try await post(path: "browse", body: payload)
         if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
             cachedTopbarPremium = topbarPremium
+        }
+        if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: data) {
+            cachedTopbarAvatarURL = topbarAvatar
         }
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
     }
@@ -202,11 +210,16 @@ public actor InnerTubeClient {
         async let menuTask = try? post(path: "account/account_menu", bodyData: menuBody)
 
         let topbarData: Data?
-        if cachedTopbarPremium == nil {
+        if cachedTopbarPremium == nil || cachedTopbarAvatarURL == nil {
             let homeBody = try serializeBody(["browseId": "FEwhat_to_watch"])
             topbarData = try? await post(path: "browse", bodyData: homeBody)
-            if let topbarData, let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: topbarData) {
-                cachedTopbarPremium = topbarPremium
+            if let topbarData {
+                if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: topbarData) {
+                    cachedTopbarPremium = topbarPremium
+                }
+                if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: topbarData) {
+                    cachedTopbarAvatarURL = topbarAvatar
+                }
             }
         } else {
             topbarData = nil
@@ -217,7 +230,7 @@ public actor InnerTubeClient {
         return AccountInfo(
             displayName: parsed.displayName,
             handle: parsed.handle,
-            avatarURL: parsed.avatarURL,
+            avatarURL: parsed.avatarURL ?? cachedTopbarAvatarURL,
             isPremium: parsed.isPremium || (cachedTopbarPremium == true)
         )
     }

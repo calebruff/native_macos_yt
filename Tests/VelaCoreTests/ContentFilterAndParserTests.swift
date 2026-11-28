@@ -786,4 +786,55 @@ struct ContentFilterAndParserTests {
         let newestThumb = try InnerTubeParsers.parsePlaylistLatestThumbnail(data: Data(newestFirstJSON.utf8))
         #expect(newestThumb?.absoluteString == "https://i.ytimg.com/vi/top_newest_vid/hqdefault.jpg")
     }
+
+    @Test("Account parser falls back to topbarMenuButtonRenderer avatar when account_menu has no photo")
+    func topbarAvatarFallback() {
+        let topbarWithAvatarJSON = """
+        {
+          "topbar": {
+            "desktopTopbarRenderer": {
+              "topbarButtons": [
+                {
+                  "topbarMenuButtonRenderer": {
+                    "avatar": {
+                      "thumbnails": [
+                        { "url": "//yt3.ggpht.com/topbar_user=s88", "width": 88, "height": 88 }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let minimalMenuJSON = """
+        {
+          "actions": [
+            {
+              "openPopupAction": {
+                "popup": {
+                  "multiPageMenuRenderer": {
+                    "header": {
+                      "activeAccountHeaderRenderer": {
+                        "accountName": { "simpleText": "Caleb Ruff" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """
+
+        let info = InnerTubeParsers.parseAccountInfo(
+            accountMenuData: Data(minimalMenuJSON.utf8),
+            topbarData: Data(topbarWithAvatarJSON.utf8)
+        )
+        #expect(info.displayName == "Caleb Ruff")
+        #expect(info.avatarURL?.absoluteString == "https://yt3.ggpht.com/topbar_user=s88")
+        #expect(InnerTubeParsers.parseTopbarAvatarURL(data: Data(topbarWithAvatarJSON.utf8))?.absoluteString == "https://yt3.ggpht.com/topbar_user=s88")
+    }
 }
