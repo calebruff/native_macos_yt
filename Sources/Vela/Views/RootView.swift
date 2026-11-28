@@ -30,10 +30,13 @@ struct RootView: View {
                     }
             }
             .overlay(alignment: .topTrailing) {
-                if appState.isSearchExpanded && isSearchHistoryPopoverVisible {
+                let filteredHistory = appState.searchHistory.filtered(by: appState.searchText)
+                if appState.isSearchExpanded,
+                   isSearchHistoryPopoverVisible,
+                   !appState.searchHistory.queries.isEmpty,
+                   !filteredHistory.isEmpty {
                     SearchHistoryPopoverView(
-                        queries: appState.searchHistory.filtered(by: appState.searchText),
-                        hasAnyHistory: !appState.searchHistory.queries.isEmpty,
+                        queries: filteredHistory,
                         onSelectQuery: { query in
                             appState.submitSearch(query: query)
                             isSearchFocused = false
@@ -44,6 +47,7 @@ struct RootView: View {
                         },
                         onClearAll: {
                             appState.clearSearchHistory()
+                            isSearchHistoryPopoverVisible = false
                         }
                     )
                     .padding(.top, 8)
@@ -94,8 +98,10 @@ struct RootView: View {
         .onChange(of: appState.searchFocusRequestID) { _, _ in
             if appState.isSearchExpanded {
                 isSearchFocused = true
-                withAnimation(.easeOut(duration: 0.14)) {
-                    isSearchHistoryPopoverVisible = true
+                if !appState.searchHistory.queries.isEmpty {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isSearchHistoryPopoverVisible = true
+                    }
                 }
             }
         }
@@ -107,8 +113,10 @@ struct RootView: View {
         }
         .onChange(of: isSearchFocused) { _, focused in
             if focused {
-                withAnimation(.easeOut(duration: 0.14)) {
-                    isSearchHistoryPopoverVisible = true
+                if !appState.searchHistory.queries.isEmpty {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isSearchHistoryPopoverVisible = true
+                    }
                 }
             } else {
                 Task { @MainActor in
@@ -162,6 +170,7 @@ struct RootView: View {
                     .focused($isSearchFocused)
                     .simultaneousGesture(
                         TapGesture().onEnded {
+                            guard !appState.searchHistory.queries.isEmpty else { return }
                             withAnimation(.easeOut(duration: 0.14)) {
                                 isSearchHistoryPopoverVisible = true
                             }
@@ -478,7 +487,6 @@ private enum ToolbarAvatarFactory {
 
 private struct SearchHistoryPopoverView: View {
     let queries: [String]
-    let hasAnyHistory: Bool
     let onSelectQuery: (String) -> Void
     let onRemoveQuery: (String) -> Void
     let onClearAll: () -> Void
@@ -490,42 +498,31 @@ private struct SearchHistoryPopoverView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if hasAnyHistory {
-                    Button("Очистить") {
-                        onClearAll()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(.tint)
+                Button("Очистить") {
+                    onClearAll()
                 }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .foregroundStyle(.tint)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
             Divider()
 
-            if queries.isEmpty {
-                Text(hasAnyHistory ? "Нет совпадений в истории" : "Последние 10 запросов появятся здесь")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(queries, id: \.self) { query in
-                            SearchHistoryRowView(
-                                query: query,
-                                onSelect: { onSelectQuery(query) },
-                                onRemove: { onRemoveQuery(query) }
-                            )
-                        }
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(queries, id: \.self) { query in
+                        SearchHistoryRowView(
+                            query: query,
+                            onSelect: { onSelectQuery(query) },
+                            onRemove: { onRemoveQuery(query) }
+                        )
                     }
-                    .padding(6)
                 }
-                .frame(maxHeight: 320)
+                .padding(6)
             }
+            .frame(maxHeight: 320)
         }
         .frame(width: 310)
         .background(
