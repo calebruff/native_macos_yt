@@ -581,4 +581,209 @@ struct ContentFilterAndParserTests {
         #expect(second.contentText == "Great breakdown!")
         #expect(second.likeCountText == "7")
     }
+
+    @Test("Account parser detects YouTube Premium from topbar logo and account menu while ignoring upsell prompts")
+    func accountPremiumDetection() {
+        let topbarPremiumJSON = """
+        {
+          "topbar": {
+            "desktopTopbarRenderer": {
+              "logo": {
+                "topbarLogoRenderer": {
+                  "iconImage": { "iconType": "YOUTUBE_PREMIUM_LOGO" },
+                  "tooltipText": { "runs": [{ "text": "YouTube Home" }] }
+                }
+              }
+            }
+          }
+        }
+        """
+
+        let menuJSON = """
+        {
+          "actions": [
+            {
+              "openPopupAction": {
+                "popup": {
+                  "multiPageMenuRenderer": {
+                    "header": {
+                      "activeAccountHeaderRenderer": {
+                        "accountName": { "simpleText": "Caleb Ruff" },
+                        "channelHandle": { "simpleText": "@calebruff" },
+                        "accountPhoto": {
+                          "thumbnails": [{ "url": "https://yt3.ggpht.com/me=s88", "width": 88, "height": 88 }]
+                        }
+                      }
+                    },
+                    "sections": [
+                      {
+                        "multiPageMenuSectionRenderer": {
+                          "items": [
+                            {
+                              "compactLinkRenderer": {
+                                "title": { "simpleText": "Your Premium benefits" },
+                                "navigationEndpoint": { "browseEndpoint": { "browseId": "SPunlimited" } }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """
+
+        let premiumInfo = InnerTubeParsers.parseAccountInfo(
+            accountMenuData: Data(menuJSON.utf8),
+            topbarData: Data(topbarPremiumJSON.utf8)
+        )
+        #expect(premiumInfo.isPremium == true)
+        #expect(premiumInfo.displayName == "Caleb Ruff")
+        #expect(premiumInfo.handle == "@calebruff")
+        #expect(premiumInfo.avatarURL?.absoluteString == "https://yt3.ggpht.com/me=s88")
+
+        let standardTopbarJSON = """
+        {
+          "topbar": {
+            "desktopTopbarRenderer": {
+              "logo": {
+                "topbarLogoRenderer": {
+                  "iconImage": { "iconType": "YOUTUBE_LOGO" }
+                }
+              }
+            }
+          }
+        }
+        """
+
+        let upsellMenuJSON = """
+        {
+          "compactLinkRenderer": {
+            "title": { "simpleText": "Get YouTube Premium" },
+            "navigationEndpoint": { "browseEndpoint": { "browseId": "SPunlimited" } }
+          }
+        }
+        """
+
+        let standardInfo = InnerTubeParsers.parseAccountInfo(
+            accountMenuData: Data(upsellMenuJSON.utf8),
+            topbarData: Data(standardTopbarJSON.utf8)
+        )
+        #expect(standardInfo.isPremium == false)
+    }
+
+    @Test("Playlist latest thumbnail picks last item in manual order and first item when sorted newest-first")
+    func playlistLatestVideoThumbnail() throws {
+        let manualOrderJSON = """
+        {
+          "contents": {
+            "twoColumnBrowseResultsRenderer": {
+              "tabs": [
+                {
+                  "tabRenderer": {
+                    "selected": true,
+                    "content": {
+                      "sectionListRenderer": {
+                        "contents": [
+                          {
+                            "itemSectionRenderer": {
+                              "contents": [
+                                {
+                                  "playlistVideoListRenderer": {
+                                    "contents": [
+                                      {
+                                        "playlistVideoRenderer": {
+                                          "videoId": "first_vid",
+                                          "title": { "simpleText": "Oldest Added" },
+                                          "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/first_vid/hqdefault.jpg", "width": 480, "height": 360 }] }
+                                        }
+                                      },
+                                      {
+                                        "playlistVideoRenderer": {
+                                          "videoId": "last_vid",
+                                          "title": { "simpleText": "Newest Added" },
+                                          "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/last_vid/hqdefault.jpg", "width": 480, "height": 360 }] }
+                                        }
+                                      }
+                                    ]
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let manualThumb = try InnerTubeParsers.parsePlaylistLatestThumbnail(data: Data(manualOrderJSON.utf8))
+        #expect(manualThumb?.absoluteString == "https://i.ytimg.com/vi/last_vid/hqdefault.jpg")
+
+        let newestFirstJSON = """
+        {
+          "sortFilterSubMenuRenderer": {
+            "subMenuItems": [
+              { "title": "Date added (newest)", "selected": true },
+              { "title": "Date added (oldest)", "selected": false }
+            ]
+          },
+          "contents": {
+            "twoColumnBrowseResultsRenderer": {
+              "tabs": [
+                {
+                  "tabRenderer": {
+                    "selected": true,
+                    "content": {
+                      "sectionListRenderer": {
+                        "contents": [
+                          {
+                            "itemSectionRenderer": {
+                              "contents": [
+                                {
+                                  "playlistVideoListRenderer": {
+                                    "contents": [
+                                      {
+                                        "playlistVideoRenderer": {
+                                          "videoId": "top_newest_vid",
+                                          "title": { "simpleText": "Newest Added" },
+                                          "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/top_newest_vid/hqdefault.jpg", "width": 480, "height": 360 }] }
+                                        }
+                                      },
+                                      {
+                                        "playlistVideoRenderer": {
+                                          "videoId": "bottom_oldest_vid",
+                                          "title": { "simpleText": "Oldest Added" },
+                                          "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/bottom_oldest_vid/hqdefault.jpg", "width": 480, "height": 360 }] }
+                                        }
+                                      }
+                                    ]
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let newestThumb = try InnerTubeParsers.parsePlaylistLatestThumbnail(data: Data(newestFirstJSON.utf8))
+        #expect(newestThumb?.absoluteString == "https://i.ytimg.com/vi/top_newest_vid/hqdefault.jpg")
+    }
 }

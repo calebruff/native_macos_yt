@@ -36,18 +36,25 @@ struct VelaApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandMenu("Навигация") {
-                Button("Главная") { appState.selectDestination(.home) }
+                Button("Главная") { appState.handleSidebarDestinationActivated(.home) }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("Подписки") { appState.selectDestination(.subscriptions) }
+                Button("Подписки") { appState.handleSidebarDestinationActivated(.subscriptions) }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("История") { appState.selectDestination(.history) }
+                Button("История") { appState.handleSidebarDestinationActivated(.history) }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("Понравившиеся") { appState.selectDestination(.liked) }
+                Button("Понравившиеся") { appState.handleSidebarDestinationActivated(.liked) }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("Смотреть позже") { appState.selectDestination(.watchLater) }
+                Button("Смотреть позже") { appState.handleSidebarDestinationActivated(.watchLater) }
                     .keyboardShortcut("5", modifiers: .command)
+                Button("Плейлисты") { appState.handleSidebarDestinationActivated(.playlists) }
+                    .keyboardShortcut("6", modifiers: .command)
 
                 Divider()
+
+                Button("Поиск видео") {
+                    appState.activateSearch()
+                }
+                .keyboardShortcut("f", modifiers: .command)
 
                 Button("Назад к ленте") {
                     appState.closeWatch()

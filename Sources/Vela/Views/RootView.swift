@@ -3,6 +3,9 @@ import VelaCore
 
 struct RootView: View {
     @Bindable var appState: AppState
+    @FocusState private var isSearchFocused: Bool
+    @State private var isSearchHistoryPopoverVisible = false
+    @State private var isHoveringSearchHistory = false
 
     var body: some View {
         NavigationSplitView {
@@ -10,35 +13,104 @@ struct RootView: View {
         } detail: {
             NavigationStack(path: $appState.navigationPath) {
                 detailContent
-                    .navigationDestination(for: WatchRoute.self) { route in
-                        WatchView(appState: appState, route: route)
+                    .navigationDestination(for: DetailRoute.self) { route in
+                        switch route {
+                        case .watch(let watchRoute):
+                            WatchView(appState: appState, route: watchRoute)
+                        case .playlist(let playlist):
+                            LibraryFeedView(
+                                appState: appState,
+                                source: .playlist(playlist),
+                                title: playlist.title,
+                                requiresAuth: true
+                            )
+                        }
                     }
+            }
+            .overlay(alignment: .topTrailing) {
+                if appState.isSearchExpanded && isSearchHistoryPopoverVisible {
+                    SearchHistoryPopoverView(
+                        queries: appState.searchHistory.filtered(by: appState.searchText),
+                        hasAnyHistory: !appState.searchHistory.queries.isEmpty,
+                        onSelectQuery: { query in
+                            appState.submitSearch(query: query)
+                            isSearchFocused = false
+                            isSearchHistoryPopoverVisible = false
+                        },
+                        onRemoveQuery: { query in
+                            appState.removeSearchHistoryItem(query)
+                        },
+                        onClearAll: {
+                            appState.clearSearchHistory()
+                        }
+                    )
+                    .padding(.top, 8)
+                    .padding(.trailing, 16)
+                    .onHover { hovering in
+                        isHoveringSearchHistory = hovering
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .searchable(text: $appState.searchText, placement: .toolbar, prompt: "Поиск видео")
-        .onSubmit(of: .search) {
-            appState.submitSearch()
+        .onChange(of: appState.searchFocusRequestID) { _, _ in
+            if appState.isSearchExpanded {
+                isSearchFocused = true
+                isSearchHistoryPopoverVisible = true
+            }
         }
-        .onChange(of: appState.searchText) { _, newValue in
-            if newValue.isEmpty && appState.submittedSearchQuery != nil {
-                appState.submittedSearchQuery = nil
+        .onChange(of: appState.isSearchExpanded) { _, expanded in
+            if !expanded {
+                isSearchFocused = false
+                isSearchHistoryPopoverVisible = false
+            }
+        }
+        .onChange(of: isSearchFocused) { _, focused in
+            if focused {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isSearchHistoryPopoverVisible = true
+                }
+            } else {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(160))
+                    if !isSearchFocused && !isHoveringSearchHistory {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            isSearchHistoryPopoverVisible = false
+                        }
+                    }
+                }
             }
         }
         .onChange(of: appState.navigationPath) { oldPath, newPath in
-            if !oldPath.isEmpty && newPath.isEmpty {
+            let hadWatch = oldPath.contains {
+                if case .watch = $0 { return true }
+                return false
+            }
+            let hasWatch = newPath.contains {
+                if case .watch = $0 { return true }
+                return false
+            }
+            if hadWatch && !hasWatch {
                 appState.playerEngine.stop()
             }
         }
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
+                if appState.auth.isAuthenticated, appState.accountInfo?.isPremium == true {
+                    premiumHeaderBadge
+                }
+
                 if let query = appState.submittedSearchQuery {
                     Button {
                         appState.clearSearch()
                     } label: {
                         Label("Сбросить поиск «\(query)»", systemImage: "xmark.circle")
                     }
+                    .help("Сбросить результаты поиска")
                 }
+
+                collapsibleSearchControl
 
                 Button {
                     Task { await appState.refreshActiveFeed() }
@@ -47,27 +119,7 @@ struct RootView: View {
                 }
                 .help("Обновить (⌘R)")
 
-                Menu {
-                    if appState.auth.isAuthenticated {
-                        Label("Аккаунт Google подключён", systemImage: "checkmark.circle.fill")
-                        Divider()
-                        Button("Сменить аккаунт…") {
-                            appState.auth.isShowingLoginSheet = true
-                        }
-                        Button("Выйти из аккаунта", role: .destructive) {
-                            Task { await appState.signOut() }
-                        }
-                    } else {
-                        Button("Войти через Google…") {
-                            appState.auth.isShowingLoginSheet = true
-                        }
-                    }
-                } label: {
-                    Label(
-                        appState.auth.isAuthenticated ? "Аккаунт" : "Войти",
-                        systemImage: appState.auth.isAuthenticated ? "person.crop.circle.fill" : "person.crop.circle"
-                    )
-                }
+                accountMenu
             }
         }
         .sheet(isPresented: Binding(
@@ -83,69 +135,166 @@ struct RootView: View {
         }
     }
 
+    private var premiumHeaderBadge: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "play.rectangle.fill")
+                .font(.caption)
+                .foregroundStyle(.red)
+            Text("YouTube Premium")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .glassEffect(.regular, in: Capsule())
+        .help("Активна подписка YouTube Premium")
+    }
+
+    @ViewBuilder
+    private var collapsibleSearchControl: some View {
+        if appState.isSearchExpanded {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                TextField("Поиск видео…", text: $appState.searchText)
+                    .textFieldStyle(.plain)
+                    .font(.subheadline)
+                    .frame(width: 200)
+                    .focused($isSearchFocused)
+                    .onSubmit {
+                        appState.submitSearch()
+                        isSearchFocused = false
+                        isSearchHistoryPopoverVisible = false
+                    }
+                    .onExitCommand {
+                        isSearchFocused = false
+                        isSearchHistoryPopoverVisible = false
+                        appState.collapseSearch()
+                    }
+
+                if !appState.searchText.isEmpty {
+                    Button {
+                        appState.clearSearch()
+                        isSearchFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Очистить запрос")
+                }
+
+                Button {
+                    isSearchFocused = false
+                    isSearchHistoryPopoverVisible = false
+                    appState.collapseSearch()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Свернуть поиск (Esc)")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(Color.secondary.opacity(0.14))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(isSearchFocused ? 0.25 : 0.1), lineWidth: 1)
+            )
+        } else {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    appState.activateSearch()
+                }
+            } label: {
+                Label("Поиск", systemImage: "magnifyingglass")
+            }
+            .help("Поиск видео (⌘F)")
+        }
+    }
+
+    private var accountMenu: some View {
+        Menu {
+            if appState.auth.isAuthenticated {
+                if let displayName = appState.accountInfo?.displayName, !displayName.isEmpty {
+                    Label(displayName, systemImage: "person.crop.circle.fill")
+                }
+                if appState.accountInfo?.isPremium == true {
+                    Label("YouTube Premium активен", systemImage: "checkmark.seal.fill")
+                } else {
+                    Label("Аккаунт Google подключён", systemImage: "checkmark.circle.fill")
+                }
+                Divider()
+                Button("Сменить аккаунт…") {
+                    appState.auth.isShowingLoginSheet = true
+                }
+                Button("Выйти из аккаунта", role: .destructive) {
+                    Task { await appState.signOut() }
+                }
+            } else {
+                Button("Войти через Google…") {
+                    appState.auth.isShowingLoginSheet = true
+                }
+            }
+        } label: {
+            Label(
+                appState.auth.isAuthenticated ? "Аккаунт" : "Войти",
+                systemImage: appState.auth.isAuthenticated ? "person.crop.circle.fill" : "person.crop.circle"
+            )
+        }
+    }
+
     private var sidebar: some View {
         List(selection: Binding(
             get: { appState.selectedDestination },
             set: { newValue in
-                if let newValue {
-                    appState.selectDestination(newValue)
+                if let newValue, newValue != appState.selectedDestination {
+                    appState.handleSidebarDestinationActivated(newValue)
                 }
             }
         )) {
             Section {
-                Label("Главная", systemImage: SidebarDestination.home.systemImage)
-                    .tag(SidebarDestination.home)
-                Label("Подписки", systemImage: SidebarDestination.subscriptions.systemImage)
-                    .tag(SidebarDestination.subscriptions)
+                sidebarRow(.home)
+                sidebarRow(.subscriptions)
             }
 
             Section("Библиотека") {
-                Label("История", systemImage: SidebarDestination.history.systemImage)
-                    .tag(SidebarDestination.history)
-                Label("Понравившиеся", systemImage: SidebarDestination.liked.systemImage)
-                    .tag(SidebarDestination.liked)
-                Label("Смотреть позже", systemImage: SidebarDestination.watchLater.systemImage)
-                    .tag(SidebarDestination.watchLater)
+                sidebarRow(.history)
+                sidebarRow(.liked)
+                sidebarRow(.watchLater)
+                sidebarRow(.playlists)
             }
 
             if !appState.userPlaylists.isEmpty {
-                Section("Плейлисты") {
+                Section("Мои плейлисты") {
                     ForEach(appState.userPlaylists) { playlist in
-                        Label(playlist.title, systemImage: "list.bullet.rectangle")
-                            .tag(SidebarDestination.playlist(playlist))
+                        sidebarRow(.playlist(playlist))
                     }
                 }
             }
         }
         .listStyle(.sidebar)
         .navigationSplitViewColumnWidth(min: 205, ideal: 230, max: 270)
-        .safeAreaInset(edge: .bottom) {
-            sidebarFooter
-        }
     }
 
-    private var sidebarFooter: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(appState.auth.isAuthenticated ? Color.green : Color.secondary.opacity(0.5))
-                .frame(width: 8, height: 8)
-
-            Text(appState.auth.isAuthenticated ? "Google подключён" : "Не выполнен вход")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Spacer()
-
-            if !appState.auth.isAuthenticated {
-                Button("Войти") {
-                    appState.auth.isShowingLoginSheet = true
+    private func sidebarRow(_ destination: SidebarDestination) -> some View {
+        Label(destination.title, systemImage: destination.systemImage)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    appState.handleSidebarDestinationActivated(destination)
                 }
-                .buttonStyle(.borderless)
-                .font(.caption.weight(.semibold))
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+            )
+            .tag(destination)
     }
 
     @ViewBuilder
@@ -184,6 +333,8 @@ struct RootView: View {
                     title: "Смотреть позже",
                     requiresAuth: true
                 )
+            case .playlists:
+                PlaylistsView(appState: appState)
             case .playlist(let playlist):
                 LibraryFeedView(
                     appState: appState,
@@ -192,6 +343,110 @@ struct RootView: View {
                     requiresAuth: true
                 )
             }
+        }
+    }
+}
+
+private struct SearchHistoryPopoverView: View {
+    let queries: [String]
+    let hasAnyHistory: Bool
+    let onSelectQuery: (String) -> Void
+    let onRemoveQuery: (String) -> Void
+    let onClearAll: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("История поиска")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if hasAnyHistory {
+                    Button("Очистить") {
+                        onClearAll()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(.tint)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if queries.isEmpty {
+                Text(hasAnyHistory ? "Нет совпадений в истории" : "Последние 10 запросов появятся здесь")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(queries, id: \.self) { query in
+                            SearchHistoryRowView(
+                                query: query,
+                                onSelect: { onSelectQuery(query) },
+                                onRemove: { onRemoveQuery(query) }
+                            )
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(maxHeight: 320)
+            }
+        }
+        .frame(width: 310)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
+    }
+}
+
+private struct SearchHistoryRowView: View {
+    let query: String
+    let onSelect: () -> Void
+    let onRemove: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onSelect) {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(query)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isHovered {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .help("Удалить из истории")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isHovered ? Color.primary.opacity(0.08) : Color.clear)
+        )
+        .onHover { hovering in
+            isHovered = hovering
         }
     }
 }

@@ -507,6 +507,107 @@ public enum InnerTubeParsers {
         return playlists
     }
 
+    // MARK: - Playlist Latest Video Thumbnail & Account Info
+
+    public static func parsePlaylistLatestThumbnail(data: Data) throws -> URL? {
+        let root = try JSONNode.parse(data: data)
+
+        var isNewestFirst = false
+        for sortMenu in root.collectAll(key: "sortFilterSubMenuRenderer") {
+            for item in sortMenu["subMenuItems"]?.array ?? [] where item["selected"]?.bool == true {
+                let title = (item["title"]?.textValue() ?? "").lowercased()
+                if title.contains("newest") || title.contains("recent")
+                    || title.contains("новые") || title.contains("недавн") {
+                    isNewestFirst = true
+                    break
+                }
+            }
+        }
+
+        let page = try parseFeed(data: data, allowShelfSections: true)
+        if isNewestFirst {
+            return page.items.first?.thumbnailURL
+        }
+        return page.items.last?.thumbnailURL ?? page.items.first?.thumbnailURL
+    }
+
+    public static func parseIsPremiumFromTopbar(data: Data) -> Bool? {
+        guard let root = try? JSONNode.parse(data: data) else { return nil }
+        return parseIsPremiumFromTopbar(node: root)
+    }
+
+    private static func parseIsPremiumFromTopbar(node: JSONNode) -> Bool? {
+        guard let logo = node.findFirst(key: "topbarLogoRenderer") else {
+            return nil
+        }
+        let iconType = logo["iconImage"]?["iconType"]?.string
+            ?? logo["icon"]?["iconType"]?.string
+        if iconType == "YOUTUBE_PREMIUM_LOGO" {
+            return true
+        }
+        if let tooltip = (logo["tooltipText"] ?? logo["accessibilityText"])?.textValue(),
+           tooltip.localizedCaseInsensitiveContains("premium") {
+            return true
+        }
+        if iconType != nil {
+            return false
+        }
+        return nil
+    }
+
+    public static func parseAccountInfo(accountMenuData: Data?, topbarData: Data?) -> AccountInfo {
+        var displayName: String?
+        var handle: String?
+        var avatarURL: URL?
+        var isPremium = false
+
+        if let topbarData, let topbarRoot = try? JSONNode.parse(data: topbarData),
+           parseIsPremiumFromTopbar(node: topbarRoot) == true {
+            isPremium = true
+        }
+
+        if let accountMenuData, let menuRoot = try? JSONNode.parse(data: accountMenuData) {
+            if parseIsPremiumFromTopbar(node: menuRoot) == true {
+                isPremium = true
+            }
+
+            if let header = menuRoot.findFirst(key: "activeAccountHeaderRenderer") {
+                displayName = header["accountName"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines)
+                handle = header["channelHandle"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines)
+                avatarURL = header["accountPhoto"]?.firstURL(preferringMaxWidth: 128)
+            }
+
+            for link in menuRoot.collectAll(key: "compactLinkRenderer") {
+                let iconType = link["icon"]?["iconType"]?.string
+                if iconType == "YOUTUBE_PREMIUM_LOGO" {
+                    isPremium = true
+                    break
+                }
+
+                let browseId = link["navigationEndpoint"]?["browseEndpoint"]?["browseId"]?.string
+                let url = link["navigationEndpoint"]?["commandMetadata"]?["webCommandMetadata"]?["url"]?.string ?? ""
+                if browseId == "SPunlimited" || url.contains("/paid_memberships") {
+                    let title = (link["title"]?.textValue() ?? "").lowercased()
+                    let isUpsell = title.contains("get ") || title.contains("try ")
+                        || title.contains("оформить") || title.contains("попробовать") || title.contains("купить")
+                    let isBenefits = title.contains("benefits") || title.contains("преимуществ")
+                        || title.contains("your premium") || title.contains("подписка")
+                    if isBenefits && !isUpsell {
+                        isPremium = true
+                        break
+                    }
+                }
+            }
+        }
+
+        return AccountInfo(
+            displayName: displayName,
+            handle: handle,
+            avatarURL: avatarURL,
+            isPremium: isPremium
+        )
+    }
+
     // MARK: - Watch Details (Minimal: Title, Channel, Actions, Description, Chapters, Comments Continuation)
 
     public static func parseWatchDetails(videoId: String, data: Data) throws -> WatchDetails {

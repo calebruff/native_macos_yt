@@ -25,6 +25,7 @@ public actor InnerTubeClient {
     private var credentials: AuthCredentials
     private var clientVersion: String
     private var visitorData: String?
+    private var cachedTopbarPremium: Bool?
     private let languageCode: String
     private let regionCode: String
 
@@ -55,6 +56,9 @@ public actor InnerTubeClient {
             self.visitorData = vData
         } else if !newCredentials.isAuthenticated {
             self.visitorData = nil
+        }
+        if !newCredentials.isAuthenticated {
+            self.cachedTopbarPremium = nil
         }
     }
 
@@ -97,6 +101,9 @@ public actor InnerTubeClient {
             payload["browseId"] = "FEwhat_to_watch"
         }
         let data = try await post(path: "browse", body: payload)
+        if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
+            cachedTopbarPremium = topbarPremium
+        }
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: false)
     }
 
@@ -109,6 +116,9 @@ public actor InnerTubeClient {
             payload["browseId"] = "FEsubscriptions"
         }
         let data = try await post(path: "browse", body: payload)
+        if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
+            cachedTopbarPremium = topbarPremium
+        }
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
     }
 
@@ -175,6 +185,41 @@ public actor InnerTubeClient {
 
         let (browseData, guideData) = await (browseTask, guideTask)
         return InnerTubeParsers.parseUserPlaylists(browseData: browseData, guideData: guideData)
+    }
+
+    public func fetchPlaylistLatestThumbnail(playlistId: String) async throws -> URL? {
+        let browseId = playlistId.hasPrefix("VL") ? playlistId : "VL\(playlistId)"
+        let data = try await post(path: "browse", body: [
+            "context": makeContext(),
+            "browseId": browseId
+        ])
+        return try InnerTubeParsers.parsePlaylistLatestThumbnail(data: data)
+    }
+
+    public func fetchAccountInfo() async throws -> AccountInfo {
+        try requireAuth()
+        let menuBody = try serializeBody()
+        async let menuTask = try? post(path: "account/account_menu", bodyData: menuBody)
+
+        let topbarData: Data?
+        if cachedTopbarPremium == nil {
+            let homeBody = try serializeBody(["browseId": "FEwhat_to_watch"])
+            topbarData = try? await post(path: "browse", bodyData: homeBody)
+            if let topbarData, let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: topbarData) {
+                cachedTopbarPremium = topbarPremium
+            }
+        } else {
+            topbarData = nil
+        }
+
+        let menuData = await menuTask
+        let parsed = InnerTubeParsers.parseAccountInfo(accountMenuData: menuData, topbarData: topbarData)
+        return AccountInfo(
+            displayName: parsed.displayName,
+            handle: parsed.handle,
+            avatarURL: parsed.avatarURL,
+            isPremium: parsed.isPremium || (cachedTopbarPremium == true)
+        )
     }
 
     public func searchVideos(query: String, continuation: String? = nil) async throws -> FeedPage {

@@ -26,8 +26,6 @@ public final class PlayerContainerNSView: NSView {
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
     }
 
     @available(*, unavailable)
@@ -35,19 +33,23 @@ public final class PlayerContainerNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func attach(webView: WKWebView) {
-        guard hostedWebView !== webView || webView.superview !== self else {
-            return
+    public override func layout() {
+        super.layout()
+        if let hostedWebView, hostedWebView.frame != bounds {
+            hostedWebView.frame = bounds
         }
-        hostedWebView = webView
-        webView.removeFromSuperview()
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(webView)
-        NSLayoutConstraint.activate([
-            webView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            webView.topAnchor.constraint(equalTo: topAnchor),
-            webView.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
+    }
+
+    func attach(webView: WKWebView) {
+        if hostedWebView !== webView || webView.superview !== self {
+            hostedWebView = webView
+            webView.removeFromSuperview()
+            webView.translatesAutoresizingMaskIntoConstraints = true
+            webView.autoresizingMask = [.width, .height]
+            webView.frame = bounds
+            addSubview(webView)
+        } else if webView.frame != bounds {
+            webView.frame = bounds
+        }
     }
 }

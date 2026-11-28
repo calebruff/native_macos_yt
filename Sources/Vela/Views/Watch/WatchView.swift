@@ -10,8 +10,6 @@ struct WatchView: View {
     @State private var store: WatchStore
     @State private var keyMonitor: Any?
 
-    private static let playbackRates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
-
     init(appState: AppState, route: WatchRoute) {
         self.appState = appState
         self.route = route
@@ -80,112 +78,25 @@ struct WatchView: View {
     }
 
     private var playerSection: some View {
-        VStack(spacing: 10) {
-            ZStack {
-                VelaPlayerView(engine: appState.playerEngine)
+        ZStack {
+            VelaPlayerView(engine: appState.playerEngine)
 
-                if case .error(let message) = appState.playerEngine.state {
-                    VStack(spacing: 10) {
-                        Text(message)
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                        Button("Открыть в веб-плеере") {
-                            appState.playerEngine.switchToMinimalFallback()
-                        }
-                        .buttonStyle(.borderedProminent)
+            if case .error(let message) = appState.playerEngine.state {
+                VStack(spacing: 10) {
+                    Text(message)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Button("Перезагрузить плеер") {
+                        appState.playerEngine.switchToMinimalFallback()
                     }
-                    .padding(20)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .buttonStyle(.borderedProminent)
                 }
-            }
-            .aspectRatio(16.0 / 9.0, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
-
-            compactControlsBar
-        }
-    }
-
-    private var compactControlsBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                appState.playerEngine.togglePlayPause()
-            } label: {
-                Image(systemName: appState.playerEngine.state == .playing ? "pause.fill" : "play.fill")
-                    .frame(width: 22)
-            }
-            .buttonStyle(.borderless)
-            .help("Воспроизведение / Пауза (Space / K)")
-
-            Button {
-                appState.playerEngine.seekBy(-10)
-            } label: {
-                Image(systemName: "gobackward.10")
-            }
-            .buttonStyle(.borderless)
-            .help("Назад на 10 сек (J)")
-
-            Button {
-                appState.playerEngine.seekBy(10)
-            } label: {
-                Image(systemName: "goforward.10")
-            }
-            .buttonStyle(.borderless)
-            .help("Вперёд на 10 сек (L)")
-
-            Button {
-                appState.playerEngine.toggleMute()
-            } label: {
-                Image(systemName: appState.playerEngine.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-            }
-            .buttonStyle(.borderless)
-            .help("Звук (M)")
-
-            if appState.playerEngine.duration > 0 {
-                Text("\(formatTime(appState.playerEngine.currentTime)) / \(formatTime(appState.playerEngine.duration))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Menu {
-                ForEach(Self.playbackRates, id: \.self) { rate in
-                    Button {
-                        appState.playerEngine.setPlaybackRate(rate)
-                    } label: {
-                        HStack {
-                            Text("\(rate.formatted())×")
-                            if abs(appState.playerEngine.playbackRate - rate) < 0.01 {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Text("\(appState.playerEngine.playbackRate.formatted())×")
-                    .font(.caption.monospacedDigit().weight(.medium))
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-
-            if appState.playerEngine.mode == .embed {
-                Button("Совместимый плеер") {
-                    appState.playerEngine.switchToMinimalFallback()
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .help("Переключить на прямой плеер, если видео ограничивает встраивание")
+                .padding(20)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .glassEffect(.regular, in: Capsule())
+        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+        .frame(maxWidth: .infinity)
     }
 
     private var headerAndActionsSection: some View {
@@ -267,36 +178,35 @@ struct WatchView: View {
                     }
                     .buttonStyle(.bordered)
 
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(route.video.watchURL.absoluteString, forType: .string)
+                    Menu {
+                        Button("Перезагрузить плеер", systemImage: "arrow.clockwise") {
+                            appState.playerEngine.switchToMinimalFallback()
+                        }
+                        if appState.playerEngine.mode == .minimalFallback {
+                            Button("Режим embed", systemImage: "rectangle.inset.filled") {
+                                appState.playerEngine.switchToEmbedMode()
+                            }
+                        } else {
+                            Button("Основной плеер", systemImage: "play.tv") {
+                                appState.playerEngine.switchToMinimalFallback()
+                            }
+                        }
+                        Divider()
+                        Button("Скопировать ссылку", systemImage: "link") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(route.video.watchURL.absoluteString, forType: .string)
+                        }
+                        Button("Открыть в браузере", systemImage: "safari") {
+                            NSWorkspace.shared.open(route.video.watchURL)
+                        }
                     } label: {
-                        Image(systemName: "link")
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .buttonStyle(.bordered)
-                    .help("Скопировать ссылку")
-
-                    Button {
-                        NSWorkspace.shared.open(route.video.watchURL)
-                    } label: {
-                        Image(systemName: "safari")
-                    }
-                    .buttonStyle(.bordered)
-                    .help("Открыть в браузере")
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                 }
             }
         }
-    }
-
-    private func formatTime(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds))
-        let h = total / 3600
-        let m = (total % 3600) / 60
-        let s = total % 60
-        if h > 0 {
-            return String(format: "%d:%02d:%02d", h, m, s)
-        }
-        return String(format: "%d:%02d", m, s)
     }
 
     private func installKeyboardMonitor() {

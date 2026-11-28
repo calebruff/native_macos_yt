@@ -90,6 +90,29 @@ public struct PlaylistSummary: Sendable, Identifiable, Hashable, Codable {
         self.videoCountText = videoCountText
         self.thumbnailURL = thumbnailURL
     }
+
+    public func withThumbnailURL(_ url: URL?) -> PlaylistSummary {
+        PlaylistSummary(id: id, title: title, videoCountText: videoCountText, thumbnailURL: url)
+    }
+}
+
+public struct AccountInfo: Sendable, Equatable, Codable {
+    public let displayName: String?
+    public let handle: String?
+    public let avatarURL: URL?
+    public let isPremium: Bool
+
+    public init(
+        displayName: String? = nil,
+        handle: String? = nil,
+        avatarURL: URL? = nil,
+        isPremium: Bool = false
+    ) {
+        self.displayName = displayName
+        self.handle = handle
+        self.avatarURL = avatarURL
+        self.isPremium = isPremium
+    }
 }
 
 public struct FeedPage: Sendable, Equatable, Codable {
