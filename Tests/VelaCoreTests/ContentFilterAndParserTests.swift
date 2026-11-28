@@ -837,4 +837,188 @@ struct ContentFilterAndParserTests {
         #expect(info.avatarURL?.absoluteString == "https://yt3.ggpht.com/topbar_user=s88")
         #expect(InnerTubeParsers.parseTopbarAvatarURL(data: Data(topbarWithAvatarJSON.utf8))?.absoluteString == "https://yt3.ggpht.com/topbar_user=s88")
     }
+
+    @Test("Chapter timestamps clamp invalid or overflowing values without trapping")
+    func chapterTimestampBoundsSafety() throws {
+        #expect(InnerTubeParsers.parseTimestampSeconds("120:00") == 7_200)
+        #expect(InnerTubeParsers.parseTimestampSeconds("01:02:03") == 3_723)
+        #expect(InnerTubeParsers.parseTimestampSeconds("-5:10") == nil)
+        #expect(InnerTubeParsers.parseTimestampSeconds("05:65") == nil)
+        #expect(InnerTubeParsers.parseTimestampSeconds("\(Int.max):00") == nil)
+
+        let huge = 1e30
+        let jsonObject: [String: Any] = [
+            "contents": [
+                "twoColumnWatchNextResults": [
+                    "results": [
+                        "results": [
+                            "contents": [
+                                [
+                                    "videoPrimaryInfoRenderer": [
+                                        "title": ["simpleText": "Chapter Bounds"]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "engagementPanels": [
+                [
+                    "engagementPanelSectionListRenderer": [
+                        "content": [
+                            "macroMarkersListRenderer": [
+                                "contents": [
+                                    [
+                                        "macroMarkersListItemRenderer": [
+                                            "title": ["simpleText": "Huge Start Fallback"],
+                                            "timeDescription": ["simpleText": "1:20"],
+                                            "onTap": ["watchEndpoint": ["startTimeSeconds": huge]]
+                                        ]
+                                    ],
+                                    [
+                                        "macroMarkersListItemRenderer": [
+                                            "title": ["simpleText": "Negative Start Fallback"],
+                                            "timeDescription": ["simpleText": "02:15"],
+                                            "onTap": ["watchEndpoint": ["startTimeSeconds": -42]]
+                                        ]
+                                    ],
+                                    [
+                                        "macroMarkersListItemRenderer": [
+                                            "title": ["simpleText": "Unbounded Skipped"],
+                                            "timeDescription": ["simpleText": "999999999999999999:00"],
+                                            "onTap": ["watchEndpoint": ["startTimeSeconds": huge]]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let data = try JSONSerialization.data(withJSONObject: jsonObject)
+        let details = try InnerTubeParsers.parseWatchDetails(videoId: "chap_test", data: data)
+
+        #expect(details.chapters.count == 2)
+        #expect(details.chapters[0].id == "0_80")
+        #expect(details.chapters[0].startSeconds == 80)
+        #expect(details.chapters[1].id == "1_135")
+        #expect(details.chapters[1].startSeconds == 135)
+    }
+
+    @Test("Watch details extracts Watch Later saved state from entity mutations and WL toggles")
+    func watchDetailsParsesWatchLaterStatus() throws {
+        let mutationJSON = """
+        {
+          "contents": {
+            "twoColumnWatchNextResults": {
+              "results": { "results": { "contents": [] } }
+            }
+          },
+          "frameworkUpdates": {
+            "entityBatchUpdate": {
+              "mutations": [
+                {
+                  "entityKey": "wl_state",
+                  "payload": {
+                    "watchLaterStatusEntity": { "isSaved": true }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+        let mutationDetails = try InnerTubeParsers.parseWatchDetails(
+            videoId: "wl_1",
+            data: Data(mutationJSON.utf8)
+        )
+        #expect(mutationDetails.isSavedToWatchLater == true)
+
+        let toggleJSON = """
+        {
+          "contents": {
+            "twoColumnWatchNextResults": {
+              "results": {
+                "results": {
+                  "contents": [
+                    {
+                      "videoPrimaryInfoRenderer": {
+                        "title": { "simpleText": "Saved Clip" },
+                        "videoActions": {
+                          "menuRenderer": {
+                            "flexibleItems": [
+                              {
+                                "menuFlexibleItemRenderer": {
+                                  "topLevelButton": {
+                                    "toggleButtonRenderer": {
+                                      "defaultIcon": { "iconType": "WATCH_LATER" },
+                                      "isToggled": true
+                                    }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+        """
+        let toggleDetails = try InnerTubeParsers.parseWatchDetails(
+            videoId: "wl_2",
+            data: Data(toggleJSON.utf8)
+        )
+        #expect(toggleDetails.isSavedToWatchLater == true)
+
+        let addMenuJSON = """
+        {
+          "contents": {
+            "twoColumnWatchNextResults": {
+              "results": {
+                "results": {
+                  "contents": [
+                    {
+                      "videoPrimaryInfoRenderer": {
+                        "title": { "simpleText": "Unsaved Clip" },
+                        "videoActions": {
+                          "menuRenderer": {
+                            "items": [
+                              {
+                                "menuServiceItemRenderer": {
+                                  "serviceEndpoint": {
+                                    "playlistEditEndpoint": {
+                                      "playlistId": "WL",
+                                      "actions": [
+                                        { "action": "ACTION_ADD_VIDEO", "addedVideoId": "wl_3" }
+                                      ]
+                                    }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+        """
+        let addDetails = try InnerTubeParsers.parseWatchDetails(
+            videoId: "wl_3",
+            data: Data(addMenuJSON.utf8)
+        )
+        #expect(addDetails.isSavedToWatchLater == false)
+    }
 }

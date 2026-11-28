@@ -644,6 +644,7 @@ public enum InnerTubeParsers {
         var publishedText: String?
         var likeCountText: String?
         var isLiked = false
+        var isSavedToWatchLater: Bool? = nil
 
         var channelName = ""
         var channelId: String?
@@ -655,7 +656,7 @@ public enum InnerTubeParsers {
         var commentsCountText: String?
         var commentsContinuation: String?
 
-        // Check entity mutations for live like/subscribe states
+        // Check entity mutations for live like/subscribe/watch-later states
         let mutations = root["frameworkUpdates"]?["entityBatchUpdate"]?["mutations"]?.array ?? []
         for mutation in mutations {
             if let likeStatus = mutation["payload"]?["likeStatusEntity"]?["likeStatus"]?.string {
@@ -663,6 +664,9 @@ public enum InnerTubeParsers {
             }
             if let subState = mutation["payload"]?["subscriptionStateEntity"]?["subscribed"]?.bool {
                 isSubscribed = subState
+            }
+            if let savedWL = mutation["payload"]?["watchLaterStatusEntity"]?["isSaved"]?.bool {
+                isSavedToWatchLater = savedWL
             }
         }
 
@@ -675,8 +679,12 @@ public enum InnerTubeParsers {
                     ?? primary["viewCount"]?.textValue()
                 publishedText = primary["dateText"]?.textValue() ?? primary["relativeDateText"]?.textValue()
 
-                if let buttons = primary["videoActions"]?["menuRenderer"]?["topLevelButtons"]?.array {
-                    for button in buttons {
+                if let menuRenderer = primary["videoActions"]?["menuRenderer"] {
+                    let topButtons = menuRenderer["topLevelButtons"]?.array ?? []
+                    let flexItems = menuRenderer["flexibleItems"]?.array ?? []
+                    let menuItems = menuRenderer["items"]?.array ?? []
+
+                    for button in topButtons {
                         if let segVM = button["segmentedLikeDislikeButtonViewModel"] {
                             let toggleVM = segVM["likeButtonViewModel"]?["likeButtonViewModel"]?["toggleButtonViewModel"]?["toggleButtonViewModel"]
                             let count = toggleVM?["defaultButtonViewModel"]?["buttonViewModel"]?["title"]?.string
@@ -693,6 +701,12 @@ public enum InnerTubeParsers {
                             if let toggled = toggle?["isToggled"]?.bool {
                                 isLiked = toggled
                             }
+                        }
+                    }
+
+                    for node in topButtons + flexItems + menuItems {
+                        if let parsedWL = parseWatchLaterState(from: node) {
+                            isSavedToWatchLater = parsedWL
                         }
                     }
                 }
@@ -765,10 +779,64 @@ public enum InnerTubeParsers {
             isSubscribed: isSubscribed,
             likeCountText: likeCountText,
             isLiked: isLiked,
+            isSavedToWatchLater: isSavedToWatchLater,
             chapters: chapters,
             commentsCountText: commentsCountText,
             commentsContinuation: commentsContinuation
         )
+    }
+
+    private static let maxTimestampSeconds: TimeInterval = 31_536_000
+
+    private static func validatedSecondsInt(_ value: TimeInterval) -> Int? {
+        guard value.isFinite, value >= 0, value <= maxTimestampSeconds else {
+            return nil
+        }
+        return Int(value.rounded(.down))
+    }
+
+    private static func parseWatchLaterState(from node: JSONNode) -> Bool? {
+        if let toggle = node["toggleButtonRenderer"]
+            ?? node["menuFlexibleItemRenderer"]?["topLevelButton"]?["toggleButtonRenderer"] {
+            let iconType = toggle["defaultIcon"]?["iconType"]?.string
+            let defaultPlaylistID = toggle["defaultServiceEndpoint"]?["playlistEditEndpoint"]?["playlistId"]?.string
+            let toggledPlaylistID = toggle["toggledServiceEndpoint"]?["playlistEditEndpoint"]?["playlistId"]?.string
+            let isWatchLaterToggle = iconType == "WATCH_LATER"
+                || iconType == "WATCH_LATER_FILLED"
+                || defaultPlaylistID == "WL"
+                || toggledPlaylistID == "WL"
+            if isWatchLaterToggle {
+                if let isToggled = toggle["isToggled"]?.bool {
+                    return isToggled
+                }
+                if let actions = toggle["defaultServiceEndpoint"]?["playlistEditEndpoint"]?["actions"]?.array {
+                    for action in actions {
+                        let type = action["action"]?.string
+                        if type == "ACTION_REMOVE_VIDEO_BY_VIDEO_ID" || type == "ACTION_REMOVE_VIDEO" {
+                            return true
+                        }
+                        if type == "ACTION_ADD_VIDEO" {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+
+        for endpoint in node.collectAll(key: "playlistEditEndpoint") {
+            guard endpoint["playlistId"]?.string == "WL" else { continue }
+            for action in endpoint["actions"]?.array ?? [] {
+                let type = action["action"]?.string
+                if type == "ACTION_REMOVE_VIDEO_BY_VIDEO_ID" || type == "ACTION_REMOVE_VIDEO" {
+                    return true
+                }
+                if type == "ACTION_ADD_VIDEO" {
+                    return false
+                }
+            }
+        }
+
+        return nil
     }
 
     private static func parseEngagementChapters(from root: JSONNode) -> [VideoChapter] {
@@ -784,17 +852,22 @@ public enum InnerTubeParsers {
                 }
                 let timeText = item["timeDescription"]?.textValue() ?? "0:00"
                 let startSeconds: TimeInterval
-                if let explicit = item["onTap"]?["watchEndpoint"]?["startTimeSeconds"]?.double {
+                let safeIDSeconds: Int
+                if let explicit = item["onTap"]?["watchEndpoint"]?["startTimeSeconds"]?.double,
+                   let explicitInt = validatedSecondsInt(explicit) {
                     startSeconds = explicit
-                } else if let parsed = parseTimestampSeconds(timeText) {
+                    safeIDSeconds = explicitInt
+                } else if let parsed = parseTimestampSeconds(timeText),
+                          let parsedInt = validatedSecondsInt(parsed) {
                     startSeconds = parsed
+                    safeIDSeconds = parsedInt
                 } else {
                     continue
                 }
 
                 chapters.append(
                     VideoChapter(
-                        id: "\(index)_\(Int(startSeconds))",
+                        id: "\(index)_\(safeIDSeconds)",
                         title: title,
                         startSeconds: startSeconds,
                         timeText: timeText,
@@ -858,17 +931,51 @@ public enum InnerTubeParsers {
     }
 
     public static func parseTimestampSeconds(_ text: String) -> TimeInterval? {
-        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(separator: ":")
-            .compactMap { Int($0) }
-        switch parts.count {
-        case 2:
-            return TimeInterval(parts[0] * 60 + parts[1])
-        case 3:
-            return TimeInterval(parts[0] * 3600 + parts[1] * 60 + parts[2])
-        default:
+        let rawParts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        guard rawParts.count == 2 || rawParts.count == 3 else {
             return nil
         }
+
+        var parts: [Int] = []
+        parts.reserveCapacity(rawParts.count)
+        for part in rawParts {
+            guard !part.isEmpty,
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let value = Int(part),
+                  value >= 0 else {
+                return nil
+            }
+            parts.append(value)
+        }
+
+        let totalSeconds: Int
+        if parts.count == 2 {
+            let minutes = parts[0]
+            let seconds = parts[1]
+            guard seconds < 60 else { return nil }
+            let mul = minutes.multipliedReportingOverflow(by: 60)
+            guard !mul.overflow else { return nil }
+            let sum = mul.partialValue.addingReportingOverflow(seconds)
+            guard !sum.overflow else { return nil }
+            totalSeconds = sum.partialValue
+        } else {
+            let hours = parts[0]
+            let minutes = parts[1]
+            let seconds = parts[2]
+            guard minutes < 60, seconds < 60 else { return nil }
+            let hMul = hours.multipliedReportingOverflow(by: 3600)
+            let mMul = minutes.multipliedReportingOverflow(by: 60)
+            guard !hMul.overflow, !mMul.overflow else { return nil }
+            let hm = hMul.partialValue.addingReportingOverflow(mMul.partialValue)
+            guard !hm.overflow else { return nil }
+            let sum = hm.partialValue.addingReportingOverflow(seconds)
+            guard !sum.overflow else { return nil }
+            totalSeconds = sum.partialValue
+        }
+
+        let interval = TimeInterval(totalSeconds)
+        guard interval <= maxTimestampSeconds else { return nil }
+        return interval
     }
 
     // MARK: - Comments (2025/2026 Entity Mutations + Legacy CommentRenderer)

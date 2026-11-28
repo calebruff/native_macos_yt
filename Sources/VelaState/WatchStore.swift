@@ -6,6 +6,10 @@ import VelaCore
 @Observable
 public final class WatchStore {
     public let video: VideoItem
+    public private(set) var activeVideoId: String
+    public private(set) var activeVideoTitle: String
+    public private(set) var activeChannelName: String
+
     public private(set) var details: WatchDetails?
     public private(set) var isLoadingDetails = false
     public private(set) var detailsError: String?
@@ -25,31 +29,98 @@ public final class WatchStore {
     public private(set) var expandedReplies: [String: [CommentItem]] = [:]
     public private(set) var loadingRepliesFor: Set<String> = []
 
-    private var hasTriggeredCommentsLoad = false
+    public var currentWatchURL: URL {
+        URL(string: "https://www.youtube.com/watch?v=\(activeVideoId)") ?? video.watchURL
+    }
 
-    public init(video: VideoItem) {
+    private let watchLaterLookup: (@MainActor (String) -> Bool)?
+    private let onWatchLaterChanged: (@MainActor (String, Bool) -> Void)?
+    private var hasTriggeredCommentsLoad = false
+    private var loadGeneration: UInt64 = 0
+
+    public init(
+        video: VideoItem,
+        initialSavedToWatchLater: Bool = false,
+        watchLaterLookup: (@MainActor (String) -> Bool)? = nil,
+        onWatchLaterChanged: (@MainActor (String, Bool) -> Void)? = nil
+    ) {
         self.video = video
+        self.activeVideoId = video.id
+        self.activeVideoTitle = video.title
+        self.activeChannelName = video.channelName
+        self.isSavedToWatchLater = initialSavedToWatchLater || (watchLaterLookup?(video.id) ?? false)
+        self.watchLaterLookup = watchLaterLookup
+        self.onWatchLaterChanged = onWatchLaterChanged
+    }
+
+    public func syncToVideo(videoId: String, using client: any InnerTubeService) async {
+        let cleanID = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty, cleanID != activeVideoId else { return }
+
+        loadGeneration &+= 1
+        activeVideoId = cleanID
+        activeVideoTitle = ""
+        activeChannelName = ""
+        details = nil
+        detailsError = nil
+        isLoadingDetails = false
+        isLiked = false
+        likeCountText = nil
+        isSubscribed = false
+        isSavedToWatchLater = watchLaterLookup?(cleanID) ?? false
+        actionMessage = nil
+        hasTriggeredCommentsLoad = false
+        comments = []
+        commentsContinuation = nil
+        isLoadingComments = false
+        isLoadingMoreComments = false
+        commentsError = nil
+        expandedReplies = [:]
+        loadingRepliesFor = []
+
+        await loadDetails(using: client)
     }
 
     public func loadDetails(using client: any InnerTubeService) async {
         guard !isLoadingDetails else { return }
+        let targetVideoId = activeVideoId
+        let generation = loadGeneration
         isLoadingDetails = true
         detailsError = nil
-        defer { isLoadingDetails = false }
+        defer {
+            if loadGeneration == generation, activeVideoId == targetVideoId {
+                isLoadingDetails = false
+            }
+        }
 
         do {
-            let loaded = try await client.fetchWatchDetails(videoId: video.id)
+            let loaded = try await client.fetchWatchDetails(videoId: targetVideoId)
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             details = loaded
+            if !loaded.title.isEmpty {
+                activeVideoTitle = loaded.title
+            }
+            if !loaded.channelName.isEmpty {
+                activeChannelName = loaded.channelName
+            }
             isLiked = loaded.isLiked
             likeCountText = loaded.likeCountText
             isSubscribed = loaded.isSubscribed
+            if let parsedSaved = loaded.isSavedToWatchLater {
+                isSavedToWatchLater = parsedSaved
+            } else if let lookupSaved = watchLaterLookup?(targetVideoId) {
+                isSavedToWatchLater = lookupSaved
+            }
             commentsContinuation = loaded.commentsContinuation
         } catch {
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             detailsError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
 
     public func reload(using client: any InnerTubeService) async {
+        loadGeneration &+= 1
+        isLoadingDetails = false
         hasTriggeredCommentsLoad = false
         comments = []
         commentsContinuation = nil
@@ -61,32 +132,48 @@ public final class WatchStore {
 
     public func loadInitialCommentsIfNeeded(using client: any InnerTubeService) async {
         guard !hasTriggeredCommentsLoad, !isLoadingComments, let token = commentsContinuation else { return }
+        let targetVideoId = activeVideoId
+        let generation = loadGeneration
         isLoadingComments = true
         commentsError = nil
-        defer { isLoadingComments = false }
+        defer {
+            if loadGeneration == generation, activeVideoId == targetVideoId {
+                isLoadingComments = false
+            }
+        }
 
         do {
             let page = try await client.fetchComments(continuation: token)
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             hasTriggeredCommentsLoad = true
             comments = page.items
             commentsContinuation = page.continuation
         } catch {
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             commentsError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
 
     public func loadMoreComments(using client: any InnerTubeService) async {
         guard let token = commentsContinuation, !isLoadingMoreComments, !isLoadingComments else { return }
+        let targetVideoId = activeVideoId
+        let generation = loadGeneration
         isLoadingMoreComments = true
-        defer { isLoadingMoreComments = false }
+        defer {
+            if loadGeneration == generation, activeVideoId == targetVideoId {
+                isLoadingMoreComments = false
+            }
+        }
 
         do {
             let page = try await client.fetchComments(continuation: token)
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             let existingIDs = Set(comments.map(\.id))
             let newItems = page.items.filter { !existingIDs.contains($0.id) }
             comments.append(contentsOf: newItems)
             commentsContinuation = page.continuation
         } catch {
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             commentsError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
@@ -99,47 +186,67 @@ public final class WatchStore {
         guard let token = comment.repliesContinuation, !loadingRepliesFor.contains(comment.id) else {
             return
         }
+        let targetVideoId = activeVideoId
+        let generation = loadGeneration
         loadingRepliesFor.insert(comment.id)
-        defer { loadingRepliesFor.remove(comment.id) }
+        defer {
+            if loadGeneration == generation, activeVideoId == targetVideoId {
+                loadingRepliesFor.remove(comment.id)
+            }
+        }
 
         do {
             let page = try await client.fetchComments(continuation: token)
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             expandedReplies[comment.id] = page.items
         } catch {
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             actionMessage = "Не удалось загрузить ответы"
         }
     }
 
     public func toggleLike(using client: any InnerTubeService) async {
+        let targetVideoId = activeVideoId
+        let generation = loadGeneration
         let target = !isLiked
         isLiked = target
         do {
-            try await client.setLikeStatus(videoId: video.id, liked: target)
+            try await client.setLikeStatus(videoId: targetVideoId, liked: target)
         } catch {
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             isLiked = !target
             actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы оценить видео"
         }
     }
 
     public func toggleWatchLater(using client: any InnerTubeService) async {
+        let targetVideoId = activeVideoId
+        let generation = loadGeneration
         let target = !isSavedToWatchLater
         isSavedToWatchLater = target
         do {
-            try await client.editWatchLater(videoId: video.id, add: target)
+            try await client.editWatchLater(videoId: targetVideoId, add: target)
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
+            onWatchLaterChanged?(targetVideoId, target)
             actionMessage = target ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
         } catch {
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             isSavedToWatchLater = !target
             actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт для сохранения"
         }
     }
 
     public func toggleSubscribe(using client: any InnerTubeService) async {
-        guard let channelId = details?.channelId ?? video.channelId else { return }
+        let fallbackChannelId = (activeVideoId == video.id) ? video.channelId : nil
+        guard let channelId = details?.channelId ?? fallbackChannelId else { return }
+        let targetVideoId = activeVideoId
+        let generation = loadGeneration
         let target = !isSubscribed
         isSubscribed = target
         do {
             try await client.setSubscription(channelId: channelId, subscribe: target)
         } catch {
+            guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             isSubscribed = !target
             actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы подписаться"
         }

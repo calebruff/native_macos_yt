@@ -18,7 +18,7 @@ struct VideoGridView: View {
 
     var body: some View {
         ScrollView {
-            if store.isLoading && store.items.isEmpty {
+            if (store.isLoading || store.isLoadingMore) && store.items.isEmpty {
                 skeletonGrid
             } else if let error = store.errorMessage, store.items.isEmpty {
                 VStack(spacing: 14) {
@@ -35,11 +35,19 @@ struct VideoGridView: View {
                 .frame(maxWidth: .infinity, minHeight: 360)
                 .padding()
             } else if store.items.isEmpty {
-                ContentUnavailableView(
-                    emptyTitle,
-                    systemImage: emptySystemImage,
-                    description: Text(emptyDescription)
-                )
+                VStack(spacing: 14) {
+                    ContentUnavailableView(
+                        emptyTitle,
+                        systemImage: emptySystemImage,
+                        description: Text(emptyDescription)
+                    )
+                    if store.continuation != nil {
+                        Button("Загрузить ещё") {
+                            Task { await store.loadMore(using: client) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
                 .frame(maxWidth: .infinity, minHeight: 360)
                 .padding()
             } else {
@@ -64,6 +72,13 @@ struct VideoGridView: View {
                     ProgressView()
                         .controlSize(.small)
                         .padding(.bottom, 24)
+                } else if store.continuation != nil {
+                    Button("Загрузить ещё") {
+                        Task { await store.loadMore(using: client) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .padding(.bottom, 24)
                 }
             }
         }

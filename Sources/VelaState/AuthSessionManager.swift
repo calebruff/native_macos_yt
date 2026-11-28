@@ -66,30 +66,44 @@ public final class AuthSessionManager: AuthSessionProviding {
         await thumbnailPipeline.clearAll()
     }
 
-    public static func extractCredentials(from cookies: [HTTPCookie]) -> AuthCredentials {
-        var byName: [String: HTTPCookie] = [:]
+    public static func extractCredentials(
+        from cookies: [HTTPCookie],
+        for targetURL: URL = AuthCredentials.defaultInnerTubeURL,
+        now: Date = Date()
+    ) -> AuthCredentials {
+        var authCookies: [AuthCookie] = []
+        authCookies.reserveCapacity(cookies.count)
+
         for cookie in cookies {
-            let domain = cookie.domain.lowercased()
-            guard domain == "youtube.com" || domain.hasSuffix(".youtube.com") else {
+            let authCookie = AuthCookie(
+                name: cookie.name,
+                value: cookie.value,
+                domain: cookie.domain,
+                path: cookie.path,
+                isSecure: cookie.isSecure,
+                expiresDate: cookie.expiresDate,
+                isHostOnly: !cookie.domain.hasPrefix(".")
+            )
+            if let expiry = authCookie.expiresDate, expiry <= now {
                 continue
             }
-            if let expiry = cookie.expiresDate, expiry < Date() {
-                continue
+            if let host = targetURL.host, authCookie.matchesDomain(host: host) {
+                authCookies.append(authCookie)
             }
-            byName[cookie.name] = cookie
         }
 
-        let cookieHeader = byName
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key)=\($0.value.value)" }
+        let matched = AuthCredentials.matchingCookies(authCookies, for: targetURL, now: now)
+        let cookieHeader = matched
+            .map { "\($0.name)=\($0.value)" }
             .joined(separator: "; ")
 
         return AuthCredentials(
             cookieHeader: cookieHeader,
-            sapisid: byName["SAPISID"]?.value,
-            sapisid1p: byName["__Secure-1PAPISID"]?.value,
-            sapisid3p: byName["__Secure-3PAPISID"]?.value,
-            visitorData: byName["VISITOR_INFO1_LIVE"]?.value
+            sapisid: matched.first(where: { $0.name == "SAPISID" })?.value,
+            sapisid1p: matched.first(where: { $0.name == "__Secure-1PAPISID" })?.value,
+            sapisid3p: matched.first(where: { $0.name == "__Secure-3PAPISID" })?.value,
+            visitorData: matched.first(where: { $0.name == "VISITOR_INFO1_LIVE" })?.value,
+            cookies: authCookies
         )
     }
 }

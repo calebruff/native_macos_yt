@@ -13,7 +13,7 @@ private enum MockFailure: Error, LocalizedError {
     }
 }
 
-private actor MockInnerTubeService: InnerTubeService {
+actor MockInnerTubeService: InnerTubeService {
     var homeHandler: (@Sendable (String?) async throws -> FeedPage)?
     var subscriptionsHandler: (@Sendable (String?) async throws -> FeedPage)?
     var channelsHandler: (@Sendable () async throws -> [ChannelSummary])?
@@ -29,6 +29,9 @@ private actor MockInnerTubeService: InnerTubeService {
     private(set) var fetchedPlaylistsCount = 0
     private(set) var fetchedPlaylistFeedIDs: [String] = []
     private(set) var fetchedPlaylistThumbnailIDs: [String] = []
+    private(set) var likedActions: [(videoId: String, liked: Bool)] = []
+    private(set) var watchLaterActions: [(videoId: String, add: Bool)] = []
+    private(set) var subscriptionActions: [(channelId: String, subscribe: Bool)] = []
 
     func setHomeHandler(_ handler: (@Sendable (String?) async throws -> FeedPage)?) {
         homeHandler = handler
@@ -151,14 +154,22 @@ private actor MockInnerTubeService: InnerTubeService {
         return CommentsPage(items: [])
     }
 
-    func setLikeStatus(videoId: String, liked: Bool) async throws {}
-    func editWatchLater(videoId: String, add: Bool) async throws {}
-    func setSubscription(channelId: String, subscribe: Bool) async throws {}
+    func setLikeStatus(videoId: String, liked: Bool) async throws {
+        likedActions.append((videoId, liked))
+    }
+
+    func editWatchLater(videoId: String, add: Bool) async throws {
+        watchLaterActions.append((videoId, add))
+    }
+
+    func setSubscription(channelId: String, subscribe: Bool) async throws {
+        subscriptionActions.append((channelId, subscribe))
+    }
 }
 
 @MainActor
 @Observable
-private final class MockAuthSession: AuthSessionProviding {
+final class MockAuthSession: AuthSessionProviding {
     var credentials: AuthCredentials
     var isCheckingSession = false
     var isShowingLoginSheet = false
@@ -192,7 +203,8 @@ private final class MockAuthSession: AuthSessionProviding {
 }
 
 @MainActor
-private final class MockPlaybackEngine: VideoPlaybackEngine {
+@Observable
+final class MockPlaybackEngine: VideoPlaybackEngine {
     var state: PlaybackState = .idle
     var mode: PlaybackMode = .minimalFallback
     var currentVideoId: String?
@@ -203,11 +215,21 @@ private final class MockPlaybackEngine: VideoPlaybackEngine {
 
     private(set) var loadCallCount = 0
     private(set) var stopCallCount = 0
+    private(set) var metadataUpdateCount = 0
+    private(set) var lastUpdatedTitle: String?
+    private(set) var lastUpdatedChannelName: String?
 
     func load(videoId: String, title: String, channelName: String, startSeconds: TimeInterval) {
         loadCallCount += 1
         currentVideoId = videoId
         state = .playing
+    }
+
+    func updateNowPlayingMetadata(videoId: String, title: String, channelName: String) {
+        guard currentVideoId == videoId else { return }
+        metadataUpdateCount += 1
+        lastUpdatedTitle = title
+        lastUpdatedChannelName = channelName
     }
 
     func play() { state = .playing }

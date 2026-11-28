@@ -160,6 +160,7 @@ public struct WatchDetails: Sendable, Equatable, Codable {
     public let isSubscribed: Bool
     public let likeCountText: String?
     public let isLiked: Bool
+    public let isSavedToWatchLater: Bool?
     public let chapters: [VideoChapter]
     public let commentsCountText: String?
     public let commentsContinuation: String?
@@ -177,6 +178,7 @@ public struct WatchDetails: Sendable, Equatable, Codable {
         isSubscribed: Bool = false,
         likeCountText: String? = nil,
         isLiked: Bool = false,
+        isSavedToWatchLater: Bool? = nil,
         chapters: [VideoChapter] = [],
         commentsCountText: String? = nil,
         commentsContinuation: String? = nil
@@ -193,6 +195,7 @@ public struct WatchDetails: Sendable, Equatable, Codable {
         self.isSubscribed = isSubscribed
         self.likeCountText = likeCountText
         self.isLiked = isLiked
+        self.isSavedToWatchLater = isSavedToWatchLater
         self.chapters = chapters
         self.commentsCountText = commentsCountText
         self.commentsContinuation = commentsContinuation

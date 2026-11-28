@@ -14,7 +14,12 @@ struct WatchView: View {
     init(appState: AppState, route: WatchRoute) {
         self.appState = appState
         self.route = route
-        self._store = State(initialValue: WatchStore(video: route.video))
+        self._store = State(initialValue: WatchStore(
+            video: route.video,
+            initialSavedToWatchLater: appState.isVideoInWatchLater(route.video.id),
+            watchLaterLookup: { appState.isVideoInWatchLater($0) },
+            onWatchLaterChanged: { appState.updateWatchLaterStatus(videoId: $0, saved: $1) }
+        ))
     }
 
     var body: some View {
@@ -67,9 +72,14 @@ struct WatchView: View {
             .padding(.vertical, 18)
             .frame(maxWidth: .infinity)
         }
-        .navigationTitle(store.details?.title ?? route.video.title)
+        .navigationTitle(store.details?.title ?? (store.activeVideoTitle.isEmpty ? route.video.title : store.activeVideoTitle))
         .task(id: route.video.id) {
-            store = WatchStore(video: route.video)
+            store = WatchStore(
+                video: route.video,
+                initialSavedToWatchLater: appState.isVideoInWatchLater(route.video.id),
+                watchLaterLookup: { appState.isVideoInWatchLater($0) },
+                onWatchLaterChanged: { appState.updateWatchLaterStatus(videoId: $0, saved: $1) }
+            )
             appState.playerEngine.load(
                 videoId: route.video.id,
                 title: route.video.title,
@@ -78,15 +88,32 @@ struct WatchView: View {
             )
             await store.loadDetails(using: appState.innerTube)
         }
+        .onChange(of: appState.playerEngine.currentVideoId) { _, newVideoId in
+            guard let newVideoId, !newVideoId.isEmpty, newVideoId != store.activeVideoId else {
+                return
+            }
+            Task {
+                await store.syncToVideo(videoId: newVideoId, using: appState.innerTube)
+            }
+        }
+        .onChange(of: store.details) { _, details in
+            guard let details else { return }
+            appState.playerEngine.updateNowPlayingMetadata(
+                videoId: details.videoId,
+                title: details.title,
+                channelName: details.channelName
+            )
+        }
         .onChange(of: appState.watchRefreshID) { _, _ in
             Task {
                 await store.reload(using: appState.innerTube)
                 if case .error = appState.playerEngine.state {
+                    let isInitialVideo = (store.activeVideoId == route.video.id)
                     appState.playerEngine.load(
-                        videoId: route.video.id,
-                        title: route.video.title,
-                        channelName: route.video.channelName,
-                        startSeconds: route.startSeconds
+                        videoId: store.activeVideoId,
+                        title: store.activeVideoTitle,
+                        channelName: store.activeChannelName,
+                        startSeconds: isInitialVideo ? route.startSeconds : 0
                     )
                 }
             }
@@ -126,10 +153,13 @@ struct WatchView: View {
     }
 
     private var headerAndActionsSection: some View {
-        let title = (store.details?.title.isEmpty == false ? store.details?.title : nil) ?? route.video.title
-        let channelName = (store.details?.channelName.isEmpty == false ? store.details?.channelName : nil) ?? route.video.channelName
-        let channelId = store.details?.channelId ?? route.video.channelId
-        let avatarURL = store.details?.channelAvatarURL ?? route.video.channelAvatarURL
+        let isInitialVideo = (store.activeVideoId == route.video.id)
+        let title = (store.details?.title.isEmpty == false ? store.details?.title : nil)
+            ?? (store.activeVideoTitle.isEmpty ? (isInitialVideo ? route.video.title : "Загрузка…") : store.activeVideoTitle)
+        let channelName = (store.details?.channelName.isEmpty == false ? store.details?.channelName : nil)
+            ?? (store.activeChannelName.isEmpty ? (isInitialVideo ? route.video.channelName : "") : store.activeChannelName)
+        let channelId = store.details?.channelId ?? (isInitialVideo ? route.video.channelId : nil)
+        let avatarURL = store.details?.channelAvatarURL ?? (isInitialVideo ? route.video.channelAvatarURL : nil)
 
         return VStack(alignment: .leading, spacing: 12) {
             Text(title)
@@ -220,10 +250,10 @@ struct WatchView: View {
                         Divider()
                         Button("Скопировать ссылку", systemImage: "link") {
                             NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(route.video.watchURL.absoluteString, forType: .string)
+                            NSPasteboard.general.setString(store.currentWatchURL.absoluteString, forType: .string)
                         }
                         Button("Открыть в браузере", systemImage: "safari") {
-                            NSWorkspace.shared.open(route.video.watchURL)
+                            NSWorkspace.shared.open(store.currentWatchURL)
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")

@@ -19,15 +19,21 @@ public final class FeedStore {
 
     private let snapshotCache: SnapshotCache
     private let thumbnailPipeline: ThumbnailPipeline
+    private let maxConsecutiveEmptyFilteredPages: Int
+    private let onItemsLoaded: (@MainActor ([VideoItem]) -> Void)?
 
     public init(
         source: FeedSource,
         snapshotCache: SnapshotCache = .shared,
-        thumbnailPipeline: ThumbnailPipeline = .shared
+        thumbnailPipeline: ThumbnailPipeline = .shared,
+        maxConsecutiveEmptyFilteredPages: Int = 4,
+        onItemsLoaded: (@MainActor ([VideoItem]) -> Void)? = nil
     ) {
         self.source = source
         self.snapshotCache = snapshotCache
         self.thumbnailPipeline = thumbnailPipeline
+        self.maxConsecutiveEmptyFilteredPages = max(0, maxConsecutiveEmptyFilteredPages)
+        self.onItemsLoaded = onItemsLoaded
     }
 
     public func loadIfNeeded(using client: any InnerTubeService) async {
@@ -40,6 +46,7 @@ public final class FeedStore {
            !cached.items.isEmpty {
             items = ContentFilter.filterVideos(cached.items)
             continuation = cached.continuation
+            onItemsLoaded?(items)
         }
         guard generation == requestGeneration, !Task.isCancelled else { return }
         await refresh(using: client)
@@ -51,12 +58,6 @@ public final class FeedStore {
         isLoading = true
         errorMessage = nil
 
-        let source = self.source
-        let task = Task<FeedPage, Error> {
-            try await Self.fetchPage(source: source, continuation: nil, using: client)
-        }
-        activeRefreshTask = task
-
         defer {
             if requestGeneration == generation {
                 activeRefreshTask = nil
@@ -65,15 +66,31 @@ public final class FeedStore {
         }
 
         do {
-            let page = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                task.cancel()
-            }
+            let firstPage = try await runRefreshStep(continuation: nil, using: client)
             guard requestGeneration == generation, !Task.isCancelled else { return }
-            items = ContentFilter.filterVideos(page.items)
-            continuation = page.continuation
+
+            var filtered = ContentFilter.filterVideos(firstPage.items)
+            var nextToken = firstPage.continuation
+            var visitedTokens: Set<String> = []
+            var extraPages = 0
+
+            while filtered.isEmpty,
+                  let token = nextToken,
+                  !token.isEmpty,
+                  extraPages < maxConsecutiveEmptyFilteredPages,
+                  visitedTokens.insert(token).inserted {
+                guard requestGeneration == generation, !Task.isCancelled else { return }
+                extraPages += 1
+                let nextPage = try await runRefreshStep(continuation: token, using: client)
+                guard requestGeneration == generation, !Task.isCancelled else { return }
+                filtered = ContentFilter.filterVideos(nextPage.items)
+                nextToken = nextPage.continuation
+            }
+
+            items = filtered
+            continuation = nextToken
             hasLoadedOnce = true
+            onItemsLoaded?(items)
 
             if let snapshotKey {
                 await snapshotCache.save(
@@ -102,14 +119,17 @@ public final class FeedStore {
             return
         }
 
+        await loadMore(using: client)
+    }
+
+    public func loadMore(using client: any InnerTubeService) async {
+        guard let initialToken = continuation, !initialToken.isEmpty,
+              !isLoading, !isLoadingMore else {
+            return
+        }
+
         let generation = requestGeneration
         isLoadingMore = true
-
-        let source = self.source
-        let task = Task<FeedPage, Error> {
-            try await Self.fetchPage(source: source, continuation: token, using: client)
-        }
-        activeLoadMoreTask = task
 
         defer {
             if requestGeneration == generation {
@@ -119,16 +139,34 @@ public final class FeedStore {
         }
 
         do {
-            let nextPage = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                task.cancel()
+            var accumulated = items
+            let initialCount = accumulated.count
+            var nextToken: String? = initialToken
+            var visitedTokens: Set<String> = []
+            var pagesFetched = 0
+            var newlyFetchedItems: [VideoItem] = []
+
+            while let token = nextToken,
+                  !token.isEmpty,
+                  pagesFetched <= maxConsecutiveEmptyFilteredPages,
+                  visitedTokens.insert(token).inserted {
+                guard requestGeneration == generation, !Task.isCancelled else { return }
+                let nextPage = try await runLoadMoreStep(continuation: token, using: client)
+                guard requestGeneration == generation, !Task.isCancelled else { return }
+                pagesFetched += 1
+                newlyFetchedItems.append(contentsOf: nextPage.items)
+                accumulated = ContentFilter.filterVideos(accumulated + nextPage.items)
+                nextToken = nextPage.continuation
+                if accumulated.count > initialCount {
+                    break
+                }
             }
+
             guard requestGeneration == generation, !Task.isCancelled else { return }
-            let merged = ContentFilter.filterVideos(items + nextPage.items)
-            items = merged
-            continuation = nextPage.continuation
-            prefetchThumbnails(for: nextPage.items.prefix(10))
+            items = accumulated
+            continuation = nextToken
+            onItemsLoaded?(items)
+            prefetchThumbnails(for: newlyFetchedItems.prefix(10))
         } catch {
             // Keep existing items; user can scroll or retry refresh.
         }
@@ -146,6 +184,32 @@ public final class FeedStore {
         continuation = nil
         errorMessage = nil
         hasLoadedOnce = false
+    }
+
+    private func runRefreshStep(continuation: String?, using client: any InnerTubeService) async throws -> FeedPage {
+        let source = self.source
+        let task = Task<FeedPage, Error> {
+            try await Self.fetchPage(source: source, continuation: continuation, using: client)
+        }
+        activeRefreshTask = task
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func runLoadMoreStep(continuation: String, using client: any InnerTubeService) async throws -> FeedPage {
+        let source = self.source
+        let task = Task<FeedPage, Error> {
+            try await Self.fetchPage(source: source, continuation: continuation, using: client)
+        }
+        activeLoadMoreTask = task
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private nonisolated static func fetchPage(

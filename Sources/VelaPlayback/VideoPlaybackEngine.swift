@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 public enum PlaybackState: Equatable, Sendable {
     case idle
@@ -16,7 +17,7 @@ public enum PlaybackMode: Equatable, Sendable {
 }
 
 @MainActor
-public protocol VideoPlaybackEngine: AnyObject {
+public protocol VideoPlaybackEngine: AnyObject, Observable {
     var state: PlaybackState { get }
     var mode: PlaybackMode { get }
     var currentVideoId: String? { get }
@@ -26,6 +27,7 @@ public protocol VideoPlaybackEngine: AnyObject {
     var isMuted: Bool { get }
 
     func load(videoId: String, title: String, channelName: String, startSeconds: TimeInterval)
+    func updateNowPlayingMetadata(videoId: String, title: String, channelName: String)
     func play()
     func pause()
     func togglePlayPause()

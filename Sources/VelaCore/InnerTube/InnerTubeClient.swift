@@ -33,15 +33,22 @@ public actor InnerTubeClient: InnerTubeService {
     private static let baseEndpoint = URL(string: "https://www.youtube.com/youtubei/v1/")!
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15"
 
-    public init(credentials: AuthCredentials = AuthCredentials(cookieHeader: "")) {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpMaximumConnectionsPerHost = 6
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.httpShouldSetCookies = false
+    public init(
+        credentials: AuthCredentials = AuthCredentials(cookieHeader: ""),
+        session: URLSession? = nil
+    ) {
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.httpMaximumConnectionsPerHost = 6
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 30
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.httpShouldSetCookies = false
+            self.session = URLSession(configuration: config)
+        }
 
-        self.session = URLSession(configuration: config)
         self.credentials = credentials
         self.clientVersion = "2.20261101.00.00"
         self.visitorData = credentials.visitorData
@@ -69,8 +76,9 @@ public actor InnerTubeClient: InnerTubeService {
         guard let url = URL(string: "https://www.youtube.com/sw.js_data") else { return }
         var request = URLRequest(url: url)
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        if !credentials.cookieHeader.isEmpty {
-            request.setValue(credentials.cookieHeader, forHTTPHeaderField: "Cookie")
+        let cookieHeader = credentials.cookieHeader(for: url)
+        if !cookieHeader.isEmpty {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
 
         do {
@@ -188,10 +196,23 @@ public actor InnerTubeClient: InnerTubeService {
 
         let browseBody = try serializeBody(["browseId": "FEplaylist_aggregation"])
         let guideBody = try serializeBody()
-        async let browseTask = try? post(path: "browse", bodyData: browseBody)
-        async let guideTask = try? post(path: "guide", bodyData: guideBody)
+        async let browseResult = postResult(path: "browse", bodyData: browseBody)
+        async let guideResult = postResult(path: "guide", bodyData: guideBody)
 
-        let (browseData, guideData) = await (browseTask, guideTask)
+        let (browseRes, guideRes) = await (browseResult, guideResult)
+        let browseData = try? browseRes.get()
+        let guideData = try? guideRes.get()
+
+        if browseData == nil && guideData == nil {
+            if case .failure(let error) = browseRes {
+                throw error
+            }
+            if case .failure(let error) = guideRes {
+                throw error
+            }
+            throw InnerTubeError.invalidResponse
+        }
+
         return InnerTubeParsers.parseUserPlaylists(browseData: browseData, guideData: guideData)
     }
 
@@ -207,25 +228,38 @@ public actor InnerTubeClient: InnerTubeService {
     public func fetchAccountInfo() async throws -> AccountInfo {
         try requireAuth()
         let menuBody = try serializeBody()
-        async let menuTask = try? post(path: "account/account_menu", bodyData: menuBody)
+        async let menuResult = postResult(path: "account/account_menu", bodyData: menuBody)
 
-        let topbarData: Data?
+        var topbarData: Data?
+        var topbarError: Error?
         if cachedTopbarPremium == nil || cachedTopbarAvatarURL == nil {
             let homeBody = try serializeBody(["browseId": "FEwhat_to_watch"])
-            topbarData = try? await post(path: "browse", bodyData: homeBody)
-            if let topbarData {
-                if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: topbarData) {
+            switch await postResult(path: "browse", bodyData: homeBody) {
+            case .success(let data):
+                topbarData = data
+                if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
                     cachedTopbarPremium = topbarPremium
                 }
-                if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: topbarData) {
+                if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: data) {
                     cachedTopbarAvatarURL = topbarAvatar
                 }
+            case .failure(let error):
+                topbarError = error
             }
-        } else {
-            topbarData = nil
         }
 
-        let menuData = await menuTask
+        let menuRes = await menuResult
+        let menuData = try? menuRes.get()
+        if menuData == nil && topbarData == nil && cachedTopbarPremium == nil && cachedTopbarAvatarURL == nil {
+            if case .failure(let error) = menuRes {
+                throw error
+            }
+            if let topbarError {
+                throw topbarError
+            }
+            throw InnerTubeError.invalidResponse
+        }
+
         let parsed = InnerTubeParsers.parseAccountInfo(accountMenuData: menuData, topbarData: topbarData)
         return AccountInfo(
             displayName: parsed.displayName,
@@ -335,6 +369,14 @@ public actor InnerTubeClient: InnerTubeService {
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
+    private func postResult(path: String, bodyData: Data) async -> Result<Data, Error> {
+        do {
+            return .success(try await post(path: path, bodyData: bodyData))
+        } catch {
+            return .failure(error)
+        }
+    }
+
     private func post(path: String, body: [String: Any]) async throws -> Data {
         let bodyData = try JSONSerialization.data(withJSONObject: body, options: [])
         return try await post(path: path, bodyData: bodyData)
@@ -363,8 +405,9 @@ public actor InnerTubeClient: InnerTubeService {
         request.setValue(clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
 
-        if !credentials.cookieHeader.isEmpty {
-            request.setValue(credentials.cookieHeader, forHTTPHeaderField: "Cookie")
+        let cookieHeader = credentials.cookieHeader(for: url)
+        if !cookieHeader.isEmpty {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         if let authHeader = SAPISIDHasher.authorizationHeader(credentials: credentials) {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")

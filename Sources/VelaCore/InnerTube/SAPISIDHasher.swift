@@ -1,8 +1,80 @@
 import CryptoKit
 import Foundation
 
+public struct AuthCookie: Sendable, Equatable {
+    public let name: String
+    public let value: String
+    public let domain: String
+    public let path: String
+    public let isSecure: Bool
+    public let expiresDate: Date?
+    public let isHostOnly: Bool
+
+    public init(
+        name: String,
+        value: String,
+        domain: String,
+        path: String = "/",
+        isSecure: Bool = true,
+        expiresDate: Date? = nil,
+        isHostOnly: Bool = false
+    ) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.isSecure = isSecure
+        self.expiresDate = expiresDate
+        self.isHostOnly = isHostOnly
+    }
+
+    public var normalizedDomain: String {
+        let lower = domain.lowercased()
+        return lower.hasPrefix(".") ? String(lower.dropFirst()) : lower
+    }
+
+    public func matchesDomain(host targetHost: String) -> Bool {
+        let host = targetHost.lowercased()
+        let cookieDomain = normalizedDomain
+        guard !host.isEmpty, !cookieDomain.isEmpty else { return false }
+        if isHostOnly {
+            return host == cookieDomain
+        }
+        return host == cookieDomain || host.hasSuffix(".\(cookieDomain)")
+    }
+
+    public func matches(url: URL, now: Date = Date()) -> Bool {
+        if let expiresDate, expiresDate <= now {
+            return false
+        }
+
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "https" || scheme == "http" else { return false }
+        if isSecure && scheme != "https" {
+            return false
+        }
+
+        guard let targetHost = url.host, matchesDomain(host: targetHost) else {
+            return false
+        }
+
+        let targetPath = url.path.isEmpty ? "/" : url.path
+        let cookiePath = path.isEmpty ? "/" : path
+        if targetPath == cookiePath {
+            return true
+        }
+        guard targetPath.hasPrefix(cookiePath) else {
+            return false
+        }
+        return cookiePath.hasSuffix("/") || targetPath.dropFirst(cookiePath.count).first == "/"
+    }
+}
+
 public struct AuthCredentials: Sendable, Equatable {
+    public static let defaultInnerTubeURL = URL(string: "https://www.youtube.com/youtubei/v1/")!
+
     public let cookieHeader: String
+    public let cookies: [AuthCookie]
     public let sapisid: String?
     public let sapisid1p: String?
     public let sapisid3p: String?
@@ -13,9 +85,11 @@ public struct AuthCredentials: Sendable, Equatable {
         sapisid: String? = nil,
         sapisid1p: String? = nil,
         sapisid3p: String? = nil,
-        visitorData: String? = nil
+        visitorData: String? = nil,
+        cookies: [AuthCookie] = []
     ) {
         self.cookieHeader = cookieHeader
+        self.cookies = cookies
         self.sapisid = sapisid
         self.sapisid1p = sapisid1p
         self.sapisid3p = sapisid3p
@@ -24,6 +98,42 @@ public struct AuthCredentials: Sendable, Equatable {
 
     public var isAuthenticated: Bool {
         (sapisid?.isEmpty == false) || (sapisid3p?.isEmpty == false)
+    }
+
+    public func cookieHeader(for url: URL, now: Date = Date()) -> String {
+        guard !cookies.isEmpty else { return cookieHeader }
+        let matched = Self.matchingCookies(cookies, for: url, now: now)
+        return matched
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
+    }
+
+    public static func matchingCookies(
+        _ cookies: [AuthCookie],
+        for url: URL,
+        now: Date = Date()
+    ) -> [AuthCookie] {
+        cookies
+            .filter { $0.matches(url: url, now: now) }
+            .sorted { lhs, rhs in
+                let lhsPathLen = lhs.path.isEmpty ? 1 : lhs.path.count
+                let rhsPathLen = rhs.path.isEmpty ? 1 : rhs.path.count
+                if lhsPathLen != rhsPathLen {
+                    return lhsPathLen > rhsPathLen
+                }
+                if lhs.isHostOnly != rhs.isHostOnly {
+                    return lhs.isHostOnly && !rhs.isHostOnly
+                }
+                let lhsDomLen = lhs.normalizedDomain.count
+                let rhsDomLen = rhs.normalizedDomain.count
+                if lhsDomLen != rhsDomLen {
+                    return lhsDomLen > rhsDomLen
+                }
+                if lhs.name != rhs.name {
+                    return lhs.name < rhs.name
+                }
+                return lhs.value < rhs.value
+            }
     }
 }
 
