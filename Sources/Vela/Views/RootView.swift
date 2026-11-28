@@ -213,6 +213,9 @@ struct RootView: View {
                 Capsule()
                     .strokeBorder(Color.primary.opacity(isSearchFocused ? 0.25 : 0.1), lineWidth: 1)
             )
+            .padding(.leading, 10)
+            .padding(.trailing, 4)
+            .padding(.vertical, 2)
         } else {
             Button {
                 withAnimation(.easeOut(duration: 0.16)) {
