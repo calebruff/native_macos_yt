@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import SwiftUI
 import VelaCore
@@ -53,9 +54,43 @@ struct RootView: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    YouTubeBrandBadge(
+                        isPremium: appState.auth.isAuthenticated && appState.accountInfo?.isPremium == true
+                    )
+                }
+                .sharedBackgroundVisibility(.hidden)
+
+                ToolbarSpacer(.flexible)
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let query = appState.submittedSearchQuery {
+                        Button {
+                            appState.clearSearch()
+                        } label: {
+                            Label("Сбросить поиск «\(query)»", systemImage: "xmark.circle")
+                        }
+                        .help("Сбросить результаты поиска")
+                    }
+
+                    collapsibleSearchControl
+
+                    Button {
+                        Task { await appState.refreshActiveFeed() }
+                    } label: {
+                        Label("Обновить", systemImage: "arrow.clockwise")
+                    }
+                    .help("Обновить (⌘R)")
+                }
+
+                ToolbarItem(placement: .primaryAction) {
+                    accountMenu
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
         }
         .navigationSplitViewStyle(.balanced)
-        .toolbar(removing: .title)
         .onChange(of: appState.searchFocusRequestID) { _, _ in
             if appState.isSearchExpanded {
                 isSearchFocused = true
@@ -97,44 +132,6 @@ struct RootView: View {
             }
             if hadWatch && !hasWatch {
                 appState.playerEngine.stop()
-            }
-        }
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                HStack(spacing: 10) {
-                    Text(appState.currentScreenTitle)
-                        .font(.headline)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 380, alignment: .leading)
-
-                    YouTubeBrandBadge(
-                        isPremium: appState.auth.isAuthenticated && appState.accountInfo?.isPremium == true
-                    )
-                    .fixedSize()
-                }
-            }
-
-            ToolbarItemGroup(placement: .automatic) {
-                if let query = appState.submittedSearchQuery {
-                    Button {
-                        appState.clearSearch()
-                    } label: {
-                        Label("Сбросить поиск «\(query)»", systemImage: "xmark.circle")
-                    }
-                    .help("Сбросить результаты поиска")
-                }
-
-                collapsibleSearchControl
-
-                Button {
-                    Task { await appState.refreshActiveFeed() }
-                } label: {
-                    Label("Обновить", systemImage: "arrow.clockwise")
-                }
-                .help("Обновить (⌘R)")
-
-                accountMenu
             }
         }
         .sheet(isPresented: Binding(
@@ -255,15 +252,26 @@ struct RootView: View {
                 }
             }
         } label: {
-            ToolbarAccountAvatarView(
-                url: appState.accountInfo?.avatarURL,
-                fallbackName: appState.accountInfo?.displayName,
-                isAuthenticated: appState.auth.isAuthenticated
-            )
+            accountMenuLabel
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .help(appState.accountInfo?.displayName ?? (appState.auth.isAuthenticated ? "Аккаунт" : "Войти в Google"))
+    }
+
+    @ViewBuilder
+    private var accountMenuLabel: some View {
+        if let avatarImage = ToolbarAvatarFactory.makeImage(
+            cgImage: appState.accountAvatarImage,
+            fallbackName: appState.accountInfo?.displayName,
+            isAuthenticated: appState.auth.isAuthenticated
+        ) {
+            Image(nsImage: avatarImage)
+                .renderingMode(.original)
+        } else {
+            Image(systemName: appState.auth.isAuthenticated ? "person.crop.circle.fill" : "person.crop.circle")
+                .font(.system(size: 16))
+        }
     }
 
     private var sidebar: some View {
@@ -365,7 +373,7 @@ private struct YouTubeBrandBadge: View {
     let isPremium: Bool
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             ZStack {
                 RoundedRectangle(cornerRadius: 4.5, style: .continuous)
                     .fill(Color.red)
@@ -379,54 +387,89 @@ private struct YouTubeBrandBadge: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.primary)
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            Capsule()
+                .fill(Color.primary.opacity(0.08))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+        )
+        .fixedSize()
         .help(isPremium ? "Активна подписка YouTube Premium" : "YouTube")
     }
 }
 
-private struct ToolbarAccountAvatarView: View {
-    let url: URL?
-    let fallbackName: String?
-    let isAuthenticated: Bool
+private enum ToolbarAvatarFactory {
+    @MainActor
+    static func makeImage(cgImage: CGImage?, fallbackName: String?, isAuthenticated: Bool) -> NSImage? {
+        guard isAuthenticated else { return nil }
 
-    @Environment(\.displayScale) private var displayScale
-    @State private var cgImage: CGImage?
+        let size = NSSize(width: 26, height: 26)
 
-    var body: some View {
-        Group {
-            if isAuthenticated, let cgImage {
-                Image(decorative: cgImage, scale: displayScale)
-                    .renderingMode(.original)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 24, height: 24)
-                    .clipShape(Circle())
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
-                    )
-            } else if isAuthenticated, let fallbackName, let first = fallbackName.first {
-                ZStack {
-                    Circle()
-                        .fill(Color.accentColor.opacity(0.2))
-                    Text(String(first).uppercased())
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.primary)
-                }
-                .frame(width: 24, height: 24)
-            } else {
-                Image(systemName: isAuthenticated ? "person.crop.circle.fill" : "person.crop.circle")
-                    .font(.system(size: 16))
+        if let cgImage {
+            let image = NSImage(size: size, flipped: false) { rect in
+                guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+                let insetRect = rect.insetBy(dx: 1, dy: 1)
+                let clipPath = CGPath(ellipseIn: insetRect, transform: nil)
+                ctx.saveGState()
+                ctx.addPath(clipPath)
+                ctx.clip()
+
+                let imgW = CGFloat(cgImage.width)
+                let imgH = CGFloat(cgImage.height)
+                let scale = max(insetRect.width / max(1, imgW), insetRect.height / max(1, imgH))
+                let drawW = imgW * scale
+                let drawH = imgH * scale
+                let drawRect = CGRect(
+                    x: insetRect.midX - drawW * 0.5,
+                    y: insetRect.midY - drawH * 0.5,
+                    width: drawW,
+                    height: drawH
+                )
+                ctx.draw(cgImage, in: drawRect)
+                ctx.restoreGState()
+
+                ctx.setStrokeColor(CGColor(gray: 0.5, alpha: 0.38))
+                ctx.setLineWidth(0.75)
+                ctx.strokeEllipse(in: insetRect)
+                return true
             }
+            image.isTemplate = false
+            return image
         }
-        .task(id: url) {
-            cgImage = nil
-            guard isAuthenticated, let url else { return }
-            let targetPixels = max(64, Int(24 * max(1.0, displayScale) * 2))
-            let loaded = await ThumbnailPipeline.shared.image(for: url, maxPixelSize: targetPixels)
-            if !Task.isCancelled {
-                cgImage = loaded
+
+        if let firstChar = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines).first {
+            let initial = String(firstChar).uppercased()
+            let image = NSImage(size: size, flipped: false) { rect in
+                guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+                let insetRect = rect.insetBy(dx: 1, dy: 1)
+                ctx.setFillColor(CGColor(red: 0.38, green: 0.42, blue: 0.48, alpha: 0.38))
+                ctx.fillEllipse(in: insetRect)
+                ctx.setStrokeColor(CGColor(gray: 0.5, alpha: 0.35))
+                ctx.setLineWidth(0.75)
+                ctx.strokeEllipse(in: insetRect)
+
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                    .foregroundColor: NSColor.labelColor
+                ]
+                let str = NSAttributedString(string: initial, attributes: attrs)
+                let strSize = str.size()
+                let textPoint = NSPoint(
+                    x: insetRect.midX - strSize.width * 0.5,
+                    y: insetRect.midY - strSize.height * 0.5
+                )
+                str.draw(at: textPoint)
+                return true
             }
+            image.isTemplate = false
+            return image
         }
+
+        return nil
     }
 }
 

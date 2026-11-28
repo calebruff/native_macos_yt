@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Observation
 import VelaCore
@@ -96,6 +97,7 @@ public final class AppState {
 
     public private(set) var searchHistory = SearchHistory()
     public private(set) var accountInfo: AccountInfo?
+    public private(set) var accountAvatarImage: CGImage?
     public private(set) var subscribedChannels: [ChannelSummary] = []
     public private(set) var userPlaylists: [PlaylistSummary] = []
     public private(set) var isLoadingSidebarMetadata = false
@@ -103,6 +105,7 @@ public final class AppState {
 
     private var feedStores: [FeedSource: FeedStore] = [:]
     private var isEnrichingPlaylistThumbnails = false
+    private var avatarLoadTask: Task<Void, Never>?
     private var lastActivatedDestination: SidebarDestination?
     private var lastActivatedAt: Date = .distantPast
 
@@ -122,6 +125,7 @@ public final class AppState {
         }
         if let cachedAccount = await SnapshotCache.shared.load(AccountInfo.self, key: "account_info") {
             accountInfo = cachedAccount
+            loadAccountAvatar(for: cachedAccount)
         }
         if let cachedHistory = await SnapshotCache.shared.load(SearchHistory.self, key: "search_history") {
             searchHistory = cachedHistory
@@ -154,6 +158,9 @@ public final class AppState {
         submittedSearchQuery = nil
         isSearchExpanded = false
         accountInfo = nil
+        accountAvatarImage = nil
+        avatarLoadTask?.cancel()
+        avatarLoadTask = nil
         subscribedChannels = []
         userPlaylists = []
         resetAllFeeds()
@@ -181,7 +188,21 @@ public final class AppState {
         }
         if let account {
             accountInfo = account
+            loadAccountAvatar(for: account)
             await SnapshotCache.shared.save(account, key: "account_info")
+        }
+    }
+
+    private func loadAccountAvatar(for account: AccountInfo?) {
+        avatarLoadTask?.cancel()
+        guard let url = account?.avatarURL else {
+            accountAvatarImage = nil
+            return
+        }
+        avatarLoadTask = Task { [weak self] in
+            let image = await ThumbnailPipeline.shared.image(for: url, maxPixelSize: 96)
+            guard !Task.isCancelled else { return }
+            self?.accountAvatarImage = image
         }
     }
 
