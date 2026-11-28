@@ -14,8 +14,9 @@
 ## Сборка и запуск
 
 ```bash
-# Запустить модульные тесты парсера и подписи запросов
-swift test
+# Запустить тесты (требуется выбранный полный Xcode, а не Command Line Tools,
+# так как SwiftUIMacros отсутствуют в CLT):
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 
 # Собрать .app-бандл (debug или release)
 ./Scripts/bundle_app.sh --debug
@@ -26,7 +27,7 @@ swift test
 open build/Vela.app
 ```
 
-Также пакет можно открыть напрямую в **Xcode 27** (`open Package.swift`).
+Если `xcode-select -p` уже указывает на `/Applications/Xcode.app/Contents/Developer`, достаточно `swift test`. Также пакет можно открыть напрямую в **Xcode 27** (`open Package.swift`).
 
 ## Горячие клавиши на странице просмотра
 - `Space` / `K` — пауза / воспроизведение

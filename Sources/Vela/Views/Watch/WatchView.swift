@@ -14,12 +14,7 @@ struct WatchView: View {
     init(appState: AppState, route: WatchRoute) {
         self.appState = appState
         self.route = route
-        self._store = State(initialValue: WatchStore(
-            video: route.video,
-            initialSavedToWatchLater: appState.isVideoInWatchLater(route.video.id),
-            watchLaterLookup: { appState.isVideoInWatchLater($0) },
-            onWatchLaterChanged: { appState.updateWatchLaterStatus(videoId: $0, saved: $1) }
-        ))
+        self._store = State(initialValue: appState.makeWatchStore(for: route.video))
     }
 
     var body: some View {
@@ -74,12 +69,7 @@ struct WatchView: View {
         }
         .navigationTitle(store.details?.title ?? (store.activeVideoTitle.isEmpty ? route.video.title : store.activeVideoTitle))
         .task(id: route.video.id) {
-            store = WatchStore(
-                video: route.video,
-                initialSavedToWatchLater: appState.isVideoInWatchLater(route.video.id),
-                watchLaterLookup: { appState.isVideoInWatchLater($0) },
-                onWatchLaterChanged: { appState.updateWatchLaterStatus(videoId: $0, saved: $1) }
-            )
+            store = appState.makeWatchStore(for: route.video)
             appState.playerEngine.load(
                 videoId: route.video.id,
                 title: route.video.title,

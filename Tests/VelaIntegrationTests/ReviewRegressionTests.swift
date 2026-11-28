@@ -370,4 +370,197 @@ struct ReviewRegressionTests {
         #expect(appState.userPlaylists[0].thumbnailURL == newURL)
         #expect(appState.userPlaylists[1].thumbnailURL == lazyFallbackURL)
     }
+
+    @Test("Home refresh started before or during signOut cookie deletion does not repopulate guest feed or disk cache")
+    func signOutDiscardsFeedRefreshStartedDuringCookieDeletion() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let homeGate = AsyncGate()
+        let cookieDeleteGate = AsyncGate()
+
+        await service.setHomeHandler { _ in
+            await homeGate.arriveAndWaitForRelease()
+            return FeedPage(items: [VideoItem(id: "private-a-1", title: "Private A", channelName: "ChA")])
+        }
+
+        let credsA = AuthCredentials(cookieHeader: "SAPISID=sapiA", sapisid: "sapiA")
+        let auth = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        auth.signOutBeforeClearHandler = {
+            await cookieDeleteGate.arriveAndWaitForRelease()
+        }
+
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let preSignOutStore = appState.feedStore(for: .home)
+        let preSignOutRefresh = Task {
+            await preSignOutStore.refresh(using: service)
+        }
+        await homeGate.waitUntilArrived()
+
+        let signOutTask = Task {
+            await appState.signOut()
+        }
+        await cookieDeleteGate.waitUntilArrived()
+
+        // While signOut is deleting cookies, also attempt a refresh on current guest home store.
+        let duringSignOutRefresh = Task {
+            await appState.feedStore(for: .home).refresh(using: service)
+        }
+        await Task.yield()
+
+        await cookieDeleteGate.release()
+        await signOutTask.value
+        await homeGate.release()
+        await preSignOutRefresh.value
+        await duringSignOutRefresh.value
+        await Task.yield()
+
+        #expect(appState.feedStore(for: .home).items.isEmpty)
+        #expect(preSignOutStore.items.isEmpty)
+        let savedSnapshot = await snapshots.load(FeedPage.self, key: "feed_home", namespace: credsA.cacheNamespace)
+        #expect(savedSnapshot == nil)
+    }
+
+    @Test("WatchView Watch Later action started in Account A does not mutate Account B cache on late completion")
+    func watchStoreWatchLaterStartedInAccountADoesNotMutateAccountB() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let wlGate = AsyncGate()
+        await service.setEditWatchLaterHandler { _, _ in
+            await wlGate.arriveAndWaitForRelease()
+        }
+
+        let credsA = AuthCredentials(cookieHeader: "SAPISID=sapiA", sapisid: "sapiA")
+        let credsB = AuthCredentials(cookieHeader: "SAPISID=sapiB", sapisid: "sapiB")
+        let auth = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let videoA = VideoItem(id: "vid-wl-late-a", title: "Video A", channelName: "ChA")
+        let watchStoreA = appState.makeWatchStore(for: videoA)
+
+        let toggleTask = Task {
+            await watchStoreA.toggleWatchLater(using: service)
+        }
+        await wlGate.waitUntilArrived()
+
+        // Switch to Account B before Account A's editWatchLater completes.
+        auth.credentials = credsB
+        await appState.onAuthenticated()
+
+        await wlGate.release()
+        await toggleTask.value
+        await Task.yield()
+
+        #expect(appState.isVideoInWatchLater("vid-wl-late-a") == false)
+        let accountBCache = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: credsB.cacheNamespace)
+        #expect(accountBCache?.contains("vid-wl-late-a") != true)
+    }
+
+    @Test("Switching accounts or signing out resets personal sidebar playlist destination back to Home")
+    func sessionChangeResetsSidebarPlaylistDestinationToHome() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let playlistA = PlaylistSummary(id: "PL-SECRET-A", title: "Secret List A")
+        let playlistB = PlaylistSummary(id: "PL-SECRET-B", title: "Secret List B")
+
+        let credsA = AuthCredentials(cookieHeader: "SAPISID=sapiA", sapisid: "sapiA")
+        let credsB = AuthCredentials(cookieHeader: "SAPISID=sapiB", sapisid: "sapiB")
+        let auth = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        appState.handleSidebarDestinationActivated(.playlist(playlistA))
+        #expect(appState.selectedDestination == .playlist(playlistA))
+        #expect(appState.currentScreenTitle == "Secret List A")
+
+        auth.credentials = credsB
+        await appState.onAuthenticated()
+
+        #expect(appState.selectedDestination == .home)
+        #expect(appState.currentScreenTitle == "Главная")
+        let requestedPlaylistsAfterSwitch = await service.fetchedPlaylistFeedIDs
+        #expect(!requestedPlaylistsAfterSwitch.contains("PL-SECRET-A"))
+
+        appState.handleSidebarDestinationActivated(.playlist(playlistB))
+        #expect(appState.currentScreenTitle == "Secret List B")
+
+        await appState.signOut()
+        #expect(appState.selectedDestination == .home)
+        #expect(appState.currentScreenTitle == "Главная")
+    }
+
+    @Test("Home FeedStore created before bootstrap restores Account A offline snapshot after session restore")
+    func homeFeedStoreCreatedBeforeBootstrapRestoresOfflineSnapshotAfterAuth() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let credsA = AuthCredentials(cookieHeader: "SAPISID=sapiA", sapisid: "sapiA")
+        let cachedPage = FeedPage(
+            items: [VideoItem(id: "offline-home-1", title: "Offline Home Video", channelName: "ChA")],
+            continuation: "tok-offline"
+        )
+        await snapshots.save(cachedPage, key: "feed_home", namespace: credsA.cacheNamespace)
+
+        let service = MockInnerTubeService()
+        await service.setHomeHandler { _ in
+            throw InnerTubeError.networkError("offline")
+        }
+
+        // Start signed out (just before bootstrap restores cookies) and pre-read Home FeedStore as HomeView does.
+        let auth = MockAuthSession(credentials: AuthCredentials(cookieHeader: ""), snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        auth.restoreSessionHandler = {
+            auth.credentials = credsA
+        }
+
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let preBootstrapStore = appState.feedStore(for: .home)
+        #expect(preBootstrapStore.cacheNamespace == nil)
+
+        await appState.bootstrap()
+
+        let postBootstrapStore = appState.feedStore(for: .home)
+        #expect(postBootstrapStore !== preBootstrapStore)
+        #expect(postBootstrapStore.cacheNamespace == credsA.cacheNamespace)
+        #expect(postBootstrapStore.items.map(\.id) == ["offline-home-1"])
+
+        // When network returns, refresh updates the namespaced offline snapshot on disk.
+        await service.setHomeHandler { _ in
+            FeedPage(items: [VideoItem(id: "online-home-2", title: "Fresh Home", channelName: "ChA")])
+        }
+        await postBootstrapStore.refresh(using: service)
+        #expect(postBootstrapStore.items.map(\.id) == ["online-home-2"])
+
+        let updatedSnapshot = await snapshots.load(FeedPage.self, key: "feed_home", namespace: credsA.cacheNamespace)
+        #expect(updatedSnapshot?.items.map(\.id) == ["online-home-2"])
+    }
 }

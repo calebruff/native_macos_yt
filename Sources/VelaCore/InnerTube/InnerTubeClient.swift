@@ -23,6 +23,7 @@ public enum InnerTubeError: Error, LocalizedError, Sendable {
 public actor InnerTubeClient: InnerTubeService {
     private let session: URLSession
     private var credentials: AuthCredentials
+    private var credentialGeneration: UInt64 = 0
     private var clientVersion: String
     private var visitorData: String?
     private var cachedTopbarPremium: Bool?
@@ -67,6 +68,7 @@ public actor InnerTubeClient: InnerTubeService {
             self.visitorData = nil
         }
         if accountChanged || !newCredentials.isAuthenticated {
+            credentialGeneration &+= 1
             self.cachedTopbarPremium = nil
             self.cachedTopbarAvatarURL = nil
         }
@@ -75,6 +77,7 @@ public actor InnerTubeClient: InnerTubeService {
     /// Refreshes clientVersion and visitorData from YouTube's lightweight bootstrap response when online.
     public func bootstrapClientContext() async {
         guard let url = URL(string: "https://www.youtube.com/sw.js_data") else { return }
+        let generation = credentialGeneration
         var request = URLRequest(url: url)
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         let cookieHeader = credentials.cookieHeader(for: url)
@@ -84,6 +87,7 @@ public actor InnerTubeClient: InnerTubeService {
 
         do {
             let (data, response) = try await session.data(for: request)
+            guard generation == credentialGeneration else { return }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let rawText = String(data: data, encoding: .utf8) else {
                 return
@@ -105,6 +109,7 @@ public actor InnerTubeClient: InnerTubeService {
     // MARK: - Feeds
 
     public func fetchHome(continuation: String? = nil) async throws -> FeedPage {
+        let generation = credentialGeneration
         var payload: [String: Any] = ["context": makeContext()]
         if let continuation {
             payload["continuation"] = continuation
@@ -112,17 +117,20 @@ public actor InnerTubeClient: InnerTubeService {
             payload["browseId"] = "FEwhat_to_watch"
         }
         let data = try await post(path: "browse", body: payload)
-        if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
-            cachedTopbarPremium = topbarPremium
-        }
-        if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: data) {
-            cachedTopbarAvatarURL = topbarAvatar
+        if generation == credentialGeneration {
+            if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
+                cachedTopbarPremium = topbarPremium
+            }
+            if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: data) {
+                cachedTopbarAvatarURL = topbarAvatar
+            }
         }
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: false)
     }
 
     public func fetchSubscriptionsFeed(continuation: String? = nil) async throws -> FeedPage {
         try requireAuth()
+        let generation = credentialGeneration
         var payload: [String: Any] = ["context": makeContext()]
         if let continuation {
             payload["continuation"] = continuation
@@ -130,11 +138,13 @@ public actor InnerTubeClient: InnerTubeService {
             payload["browseId"] = "FEsubscriptions"
         }
         let data = try await post(path: "browse", body: payload)
-        if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
-            cachedTopbarPremium = topbarPremium
-        }
-        if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: data) {
-            cachedTopbarAvatarURL = topbarAvatar
+        if generation == credentialGeneration {
+            if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
+                cachedTopbarPremium = topbarPremium
+            }
+            if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: data) {
+                cachedTopbarAvatarURL = topbarAvatar
+            }
         }
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
     }
@@ -228,6 +238,7 @@ public actor InnerTubeClient: InnerTubeService {
 
     public func fetchAccountInfo() async throws -> AccountInfo {
         try requireAuth()
+        let generation = credentialGeneration
         let menuBody = try serializeBody()
         async let menuResult = postResult(path: "account/account_menu", bodyData: menuBody)
 
@@ -238,11 +249,13 @@ public actor InnerTubeClient: InnerTubeService {
             switch await postResult(path: "browse", bodyData: homeBody) {
             case .success(let data):
                 topbarData = data
-                if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
-                    cachedTopbarPremium = topbarPremium
-                }
-                if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: data) {
-                    cachedTopbarAvatarURL = topbarAvatar
+                if generation == credentialGeneration {
+                    if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
+                        cachedTopbarPremium = topbarPremium
+                    }
+                    if let topbarAvatar = InnerTubeParsers.parseTopbarAvatarURL(data: data) {
+                        cachedTopbarAvatarURL = topbarAvatar
+                    }
                 }
             case .failure(let error):
                 topbarError = error
@@ -251,7 +264,10 @@ public actor InnerTubeClient: InnerTubeService {
 
         let menuRes = await menuResult
         let menuData = try? menuRes.get()
-        if menuData == nil && topbarData == nil && cachedTopbarPremium == nil && cachedTopbarAvatarURL == nil {
+        let fallbackAvatar = (generation == credentialGeneration) ? cachedTopbarAvatarURL : nil
+        let fallbackPremium = (generation == credentialGeneration) && (cachedTopbarPremium == true)
+
+        if menuData == nil && topbarData == nil && fallbackPremium == false && fallbackAvatar == nil {
             if case .failure(let error) = menuRes {
                 throw error
             }
@@ -265,8 +281,8 @@ public actor InnerTubeClient: InnerTubeService {
         return AccountInfo(
             displayName: parsed.displayName,
             handle: parsed.handle,
-            avatarURL: parsed.avatarURL ?? cachedTopbarAvatarURL,
-            isPremium: parsed.isPremium || (cachedTopbarPremium == true)
+            avatarURL: parsed.avatarURL ?? fallbackAvatar,
+            isPremium: parsed.isPremium || fallbackPremium
         )
     }
 

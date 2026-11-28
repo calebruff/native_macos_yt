@@ -7,12 +7,22 @@ private final class StubInnerTubeURLProtocol: URLProtocol {
         static let shared = Registry()
         private let lock = NSLock()
         private var handler: ((URLRequest) -> (statusCode: Int, data: Data))?
+        private var asyncHandler: (@Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?
         private var recordedRequests: [URLRequest] = []
 
         func configure(_ handler: @escaping (URLRequest) -> (statusCode: Int, data: Data)) {
             lock.lock()
             defer { lock.unlock() }
             self.handler = handler
+            self.asyncHandler = nil
+            self.recordedRequests = []
+        }
+
+        func configureAsync(_ handler: @escaping @Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void) {
+            lock.lock()
+            defer { lock.unlock() }
+            self.handler = nil
+            self.asyncHandler = handler
             self.recordedRequests = []
         }
 
@@ -20,14 +30,18 @@ private final class StubInnerTubeURLProtocol: URLProtocol {
             lock.lock()
             defer { lock.unlock() }
             self.handler = nil
+            self.asyncHandler = nil
             self.recordedRequests = []
         }
 
-        func handle(_ request: URLRequest) -> (statusCode: Int, data: Data)? {
+        func recordAndTakeHandler(_ request: URLRequest) -> (
+            sync: ((URLRequest) -> (statusCode: Int, data: Data))?,
+            async: (@Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?
+        ) {
             lock.lock()
             defer { lock.unlock() }
             recordedRequests.append(request)
-            return handler?(request)
+            return (handler, asyncHandler)
         }
 
         func requests() -> [URLRequest] {
@@ -36,6 +50,42 @@ private final class StubInnerTubeURLProtocol: URLProtocol {
             return recordedRequests
         }
     }
+
+    private final class DeliveryBox: @unchecked Sendable {
+        let proto: StubInnerTubeURLProtocol
+        let url: URL
+        private let lock = NSLock()
+        private var cancelled = false
+
+        init(proto: StubInnerTubeURLProtocol, url: URL) {
+            self.proto = proto
+            self.url = url
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+
+        func deliver(statusCode: Int, data: Data) {
+            lock.lock()
+            let isCancelled = cancelled
+            lock.unlock()
+            guard !isCancelled, let client = proto.client else { return }
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client.urlProtocol(proto, didLoad: data)
+            client.urlProtocolDidFinishLoading(proto)
+        }
+    }
+
+    private var activeDelivery: DeliveryBox?
 
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "www.youtube.com"
@@ -46,7 +96,24 @@ private final class StubInnerTubeURLProtocol: URLProtocol {
     }
 
     override func startLoading() {
-        guard let url = request.url, let result = Registry.shared.handle(request) else {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        let handlers = Registry.shared.recordAndTakeHandler(request)
+        if let asyncHandler = handlers.async {
+            let box = DeliveryBox(proto: self, url: url)
+            activeDelivery = box
+            let req = request
+            DispatchQueue.global().async {
+                asyncHandler(req) { statusCode, data in
+                    box.deliver(statusCode: statusCode, data: data)
+                }
+            }
+            return
+        }
+
+        guard let result = handlers.sync?(request) else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }
@@ -62,7 +129,10 @@ private final class StubInnerTubeURLProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        activeDelivery?.cancel()
+        activeDelivery = nil
+    }
 }
 
 @Suite("InnerTubeClient", .serialized)
@@ -262,5 +332,146 @@ struct InnerTubeClientTests {
         let infoB = try await client.fetchAccountInfo()
         #expect(infoB.isPremium == false)
         #expect(infoB.avatarURL == nil)
+    }
+
+    @Test("Late fetchHome response from previous account cannot overwrite next account topbar metadata")
+    func lateFetchHomeCannotOverwriteNextAccountTopbarMetadata() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let accountATopbarJSON = """
+        {
+          "topbar": {
+            "desktopTopbarRenderer": {
+              "logo": {
+                "topbarLogoRenderer": {
+                  "iconImage": { "iconType": "YOUTUBE_PREMIUM_LOGO" }
+                }
+              },
+              "topbarButtons": [
+                {
+                  "topbarMenuButtonRenderer": {
+                    "avatar": {
+                      "thumbnails": [{ "url": "https://yt3.ggpht.com/avatar_A.jpg", "width": 88, "height": 88 }]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let accountBTopbarJSON = """
+        {
+          "topbar": {
+            "desktopTopbarRenderer": {
+              "logo": {
+                "topbarLogoRenderer": {
+                  "iconImage": { "iconType": "YOUTUBE_LOGO" }
+                }
+              },
+              "topbarButtons": [
+                {
+                  "topbarMenuButtonRenderer": {
+                    "avatar": {
+                      "thumbnails": [{ "url": "https://yt3.ggpht.com/avatar_B.jpg", "width": 88, "height": 88 }]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let accountBMenuJSON = """
+        {
+          "actions": [
+            {
+              "openPopupAction": {
+                "popup": {
+                  "multiPageMenuRenderer": {
+                    "header": {
+                      "activeAccountHeaderRenderer": {
+                        "accountName": { "simpleText": "User B" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """
+
+        final class PendingHomeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var respondA: (@Sendable (Int, Data) -> Void)?
+            private var arrivedCont: CheckedContinuation<Void, Never>?
+            private var didArrive = false
+
+            func suspendFirstHome(_ respond: @escaping @Sendable (Int, Data) -> Void) {
+                lock.lock()
+                respondA = respond
+                didArrive = true
+                let cont = arrivedCont
+                arrivedCont = nil
+                lock.unlock()
+                cont?.resume()
+            }
+
+            func waitUntilFirstHomeArrives() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    if didArrive {
+                        lock.unlock()
+                        cont.resume()
+                    } else {
+                        arrivedCont = cont
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func releaseFirstHome(data: Data) {
+                lock.lock()
+                let fn = respondA
+                respondA = nil
+                lock.unlock()
+                fn?(200, data)
+            }
+        }
+
+        let box = PendingHomeBox()
+        StubInnerTubeURLProtocol.Registry.shared.configureAsync { request, respond in
+            if request.url?.path.contains("account_menu") == true {
+                respond(200, Data(accountBMenuJSON.utf8))
+                return
+            }
+            if request.value(forHTTPHeaderField: "Cookie")?.contains("SAPISID=secretA") == true {
+                box.suspendFirstHome(respond)
+                return
+            }
+            respond(200, Data(accountBTopbarJSON.utf8))
+        }
+
+        let accountA = AuthCredentials(cookieHeader: "SAPISID=secretA", sapisid: "secretA")
+        let accountB = AuthCredentials(cookieHeader: "SAPISID=secretB", sapisid: "secretB")
+        let client = InnerTubeClient(credentials: accountA, session: Self.makeStubSession())
+
+        let homeATask = Task {
+            try await client.fetchHome()
+        }
+        await box.waitUntilFirstHomeArrives()
+
+        // Switch credentials BEFORE Account A's fetchHome completes, then release Account A's Premium+avatar response.
+        await client.updateCredentials(accountB)
+        box.releaseFirstHome(data: Data(accountATopbarJSON.utf8))
+        _ = try await homeATask.value
+
+        let infoB = try await client.fetchAccountInfo()
+        #expect(infoB.displayName == "User B")
+        #expect(infoB.isPremium == false)
+        #expect(infoB.avatarURL?.absoluteString == "https://yt3.ggpht.com/avatar_B.jpg")
     }
 }

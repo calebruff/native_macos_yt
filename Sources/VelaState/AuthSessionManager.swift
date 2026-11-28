@@ -50,6 +50,10 @@ public final class AuthSessionManager: AuthSessionProviding {
     }
 
     public func signOut() async {
+        let empty = AuthCredentials(cookieHeader: "")
+        self.credentials = empty
+        await innerTube.updateCredentials(empty)
+
         let store = WKWebsiteDataStore.default().httpCookieStore
         let allCookies = await store.allCookies()
         for cookie in allCookies {
@@ -59,9 +63,6 @@ public final class AuthSessionManager: AuthSessionProviding {
             }
         }
 
-        let empty = AuthCredentials(cookieHeader: "")
-        self.credentials = empty
-        await innerTube.updateCredentials(empty)
         await snapshotCache.clearAll()
         await thumbnailPipeline.clearAll()
     }

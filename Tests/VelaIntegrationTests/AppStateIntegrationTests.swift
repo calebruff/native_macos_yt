@@ -181,6 +181,8 @@ final class MockAuthSession: AuthSessionProviding {
     var credentials: AuthCredentials
     var isCheckingSession = false
     var isShowingLoginSheet = false
+    var restoreSessionHandler: (@MainActor () async -> Void)?
+    var signOutBeforeClearHandler: (@MainActor () async -> Void)?
     private(set) var signOutCallCount = 0
 
     var isAuthenticated: Bool {
@@ -200,10 +202,13 @@ final class MockAuthSession: AuthSessionProviding {
         self.thumbnailPipeline = thumbnailPipeline
     }
 
-    func restoreSession() async {}
+    func restoreSession() async {
+        await restoreSessionHandler?()
+    }
 
     func signOut() async {
         signOutCallCount += 1
+        await signOutBeforeClearHandler?()
         credentials = AuthCredentials(cookieHeader: "")
         await snapshotCache.clearAll()
         await thumbnailPipeline.clearAll()

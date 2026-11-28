@@ -6,6 +6,7 @@ import VelaCore
 @Observable
 public final class FeedStore {
     public let source: FeedSource
+    public let cacheNamespace: String?
     public private(set) var items: [VideoItem] = []
     public private(set) var continuation: String?
     public private(set) var isLoading = false
@@ -19,9 +20,9 @@ public final class FeedStore {
 
     @ObservationIgnored private let snapshotCache: SnapshotCache
     @ObservationIgnored private let thumbnailPipeline: ThumbnailPipeline
-    @ObservationIgnored private let cacheNamespace: String?
     @ObservationIgnored private let maxConsecutiveEmptyFilteredPages: Int
     @ObservationIgnored private let onItemsLoaded: (@MainActor ([VideoItem]) -> Void)?
+    @ObservationIgnored private let isSessionActive: (@MainActor () -> Bool)?
 
     public init(
         source: FeedSource,
@@ -29,7 +30,8 @@ public final class FeedStore {
         thumbnailPipeline: ThumbnailPipeline = .shared,
         cacheNamespace: String? = nil,
         maxConsecutiveEmptyFilteredPages: Int = 4,
-        onItemsLoaded: (@MainActor ([VideoItem]) -> Void)? = nil
+        onItemsLoaded: (@MainActor ([VideoItem]) -> Void)? = nil,
+        isSessionActive: (@MainActor () -> Bool)? = nil
     ) {
         self.source = source
         self.snapshotCache = snapshotCache
@@ -37,27 +39,29 @@ public final class FeedStore {
         self.cacheNamespace = cacheNamespace
         self.maxConsecutiveEmptyFilteredPages = max(0, maxConsecutiveEmptyFilteredPages)
         self.onItemsLoaded = onItemsLoaded
+        self.isSessionActive = isSessionActive
     }
 
     public func loadIfNeeded(using client: any InnerTubeService) async {
-        guard !hasLoadedOnce else { return }
+        guard !hasLoadedOnce, isSessionStillActive() else { return }
         let generation = requestGeneration
         if let snapshotKey,
            let cacheNamespace,
            let cached = await snapshotCache.load(FeedPage.self, key: snapshotKey, namespace: cacheNamespace),
            generation == requestGeneration,
            !Task.isCancelled,
+           isSessionStillActive(),
            !cached.items.isEmpty {
             items = ContentFilter.filterVideos(cached.items)
             continuation = cached.continuation
             onItemsLoaded?(items)
         }
-        guard generation == requestGeneration, !Task.isCancelled else { return }
+        guard generation == requestGeneration, !Task.isCancelled, isSessionStillActive() else { return }
         await refresh(using: client)
     }
 
     public func refresh(using client: any InnerTubeService) async {
-        guard !isLoading else { return }
+        guard !isLoading, isSessionStillActive() else { return }
         requestGeneration &+= 1
         let generation = requestGeneration
         activeLoadMoreTask?.cancel()
@@ -75,7 +79,7 @@ public final class FeedStore {
 
         do {
             let firstPage = try await runRefreshStep(continuation: nil, using: client)
-            guard requestGeneration == generation, !Task.isCancelled else { return }
+            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
 
             var filtered = ContentFilter.filterVideos(firstPage.items)
             var nextToken = firstPage.continuation
@@ -87,10 +91,10 @@ public final class FeedStore {
                   !token.isEmpty,
                   extraPages < maxConsecutiveEmptyFilteredPages,
                   visitedTokens.insert(token).inserted {
-                guard requestGeneration == generation, !Task.isCancelled else { return }
+                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
                 extraPages += 1
                 let nextPage = try await runRefreshStep(continuation: token, using: client)
-                guard requestGeneration == generation, !Task.isCancelled else { return }
+                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
                 filtered = ContentFilter.filterVideos(nextPage.items)
                 nextToken = nextPage.continuation
             }
@@ -100,17 +104,17 @@ public final class FeedStore {
             hasLoadedOnce = true
             onItemsLoaded?(items)
 
-            if let snapshotKey, let cacheNamespace {
+            if let snapshotKey, let cacheNamespace, isSessionStillActive() {
                 await snapshotCache.save(
                     FeedPage(items: Array(items.prefix(40)), continuation: continuation),
                     key: snapshotKey,
                     namespace: cacheNamespace
                 )
             }
-            guard requestGeneration == generation, !Task.isCancelled else { return }
+            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
             prefetchThumbnails(for: items.prefix(12))
         } catch {
-            guard requestGeneration == generation, !Task.isCancelled else { return }
+            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
             if items.isEmpty {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
@@ -119,7 +123,7 @@ public final class FeedStore {
 
     public func loadMoreIfNeeded(currentItem: VideoItem, using client: any InnerTubeService) async {
         guard let token = continuation, !token.isEmpty,
-              !isLoading, !isLoadingMore else {
+              !isLoading, !isLoadingMore, isSessionStillActive() else {
             return
         }
         let thresholdIndex = max(0, items.count - 5)
@@ -133,7 +137,7 @@ public final class FeedStore {
 
     public func loadMore(using client: any InnerTubeService) async {
         guard let initialToken = continuation, !initialToken.isEmpty,
-              !isLoading, !isLoadingMore else {
+              !isLoading, !isLoadingMore, isSessionStillActive() else {
             return
         }
 
@@ -159,9 +163,9 @@ public final class FeedStore {
                   !token.isEmpty,
                   pagesFetched <= maxConsecutiveEmptyFilteredPages,
                   visitedTokens.insert(token).inserted {
-                guard requestGeneration == generation, !Task.isCancelled else { return }
+                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
                 let nextPage = try await runLoadMoreStep(continuation: token, using: client)
-                guard requestGeneration == generation, !Task.isCancelled else { return }
+                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
                 pagesFetched += 1
                 newlyFetchedItems.append(contentsOf: nextPage.items)
                 accumulated = ContentFilter.filterVideos(accumulated + nextPage.items)
@@ -171,7 +175,7 @@ public final class FeedStore {
                 }
             }
 
-            guard requestGeneration == generation, !Task.isCancelled else { return }
+            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
             items = accumulated
             continuation = nextToken
             onItemsLoaded?(items)
@@ -193,6 +197,10 @@ public final class FeedStore {
         continuation = nil
         errorMessage = nil
         hasLoadedOnce = false
+    }
+
+    private func isSessionStillActive() -> Bool {
+        isSessionActive?() ?? true
     }
 
     private func runRefreshStep(continuation: String?, using client: any InnerTubeService) async throws -> FeedPage {
