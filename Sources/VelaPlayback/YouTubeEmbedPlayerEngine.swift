@@ -37,7 +37,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     private var didAutoFallbackForCurrentVideo = false
 
     @ObservationIgnored
-    private var _webView: WKWebView?
+    private var _webView: PlayerWKWebView?
 
     @ObservationIgnored
     private var remoteTargetsConfigured = false
@@ -46,6 +46,10 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     private lazy var pipController = PictureInPictureWindowController()
 
     public var webView: WKWebView {
+        playerWebView
+    }
+
+    private var playerWebView: PlayerWKWebView {
         if let existing = _webView {
             return existing
         }
@@ -58,7 +62,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         super.init()
     }
 
-    private func createReusableWebView() -> WKWebView {
+    private func createReusableWebView() -> PlayerWKWebView {
         let contentController = WKUserContentController()
         let weakHandler = WeakScriptMessageHandler(delegate: self)
         contentController.add(weakHandler, name: "velaPlayer")
@@ -86,7 +90,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         config.preferences.isElementFullscreenEnabled = true
         config.applicationNameForUserAgent = "Version/27.0 Safari/605.1.15"
 
-        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 540), configuration: config)
+        let wv = PlayerWKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 540), configuration: config)
         wv.navigationDelegate = self
         wv.allowsMagnification = false
         wv.underPageBackgroundColor = .black
@@ -294,13 +298,15 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         }
 
         isPictureInPictureActive = true
-        pipController.show(webView: webView, title: currentTitle)
+        playerWebView.isInPictureInPicture = true
+        pipController.show(webView: playerWebView, title: currentTitle)
         dispatchDelayedResize()
     }
 
     public func exitPictureInPicture() {
         guard isPictureInPictureActive else { return }
         isPictureInPictureActive = false
+        _webView?.isInPictureInPicture = false
         pipController.hide()
         dispatchDelayedResize()
     }
@@ -316,6 +322,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     public func stop() {
         if isPictureInPictureActive {
             isPictureInPictureActive = false
+            _webView?.isInPictureInPicture = false
             pipController.hide()
         }
         currentVideoId = nil

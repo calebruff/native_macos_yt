@@ -1,6 +1,8 @@
+import AppKit
 import Foundation
 import Observation
 import Testing
+import WebKit
 @testable import VelaCore
 @testable import VelaPlayback
 @testable import VelaState
@@ -1071,5 +1073,40 @@ struct ReviewRegressionTests {
         await appState.signOut()
         #expect(player.isPictureInPictureActive == false)
         #expect(player.state == .idle)
+    }
+
+    @Test("PlayerWKWebView forwards scrollWheel events to enclosing NSScrollView inline and enables first-mouse in PiP")
+    func playerWebViewForwardsScrollEventsInlineAndEnablesFirstMouseInPiP() throws {
+        @MainActor
+        final class SpyScrollView: NSScrollView {
+            private(set) var forwardedScrollCount = 0
+
+            override func scrollWheel(with event: NSEvent) {
+                forwardedScrollCount += 1
+            }
+        }
+
+        let scrollView = SpyScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
+        let container = PlayerContainerNSView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        let webView = PlayerWKWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 360), configuration: WKWebViewConfiguration())
+        scrollView.documentView = container
+        container.addSubview(webView)
+
+        #expect(webView.findEnclosingScrollView() === scrollView)
+        #expect(webView.isInPictureInPicture == false)
+
+        let cgScroll = try #require(
+            CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -12, wheel2: 0, wheel3: 0)
+        )
+        let scrollEvent = try #require(NSEvent(cgEvent: cgScroll))
+
+        webView.scrollWheel(with: scrollEvent)
+        #expect(scrollView.forwardedScrollCount == 1)
+
+        webView.isInPictureInPicture = true
+        #expect(webView.acceptsFirstMouse(for: nil) == true)
+
+        webView.scrollWheel(with: scrollEvent)
+        #expect(scrollView.forwardedScrollCount == 1)
     }
 }

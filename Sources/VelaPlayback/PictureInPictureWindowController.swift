@@ -8,7 +8,7 @@ final class PictureInPictureWindowController: NSObject, NSWindowDelegate {
     var onCloseRequested: (@MainActor () -> Void)?
     var onDidResize: (@MainActor () -> Void)?
 
-    private var panel: NSPanel?
+    private var panel: PiPPanel?
     private var rootView: PiPContentNSView?
 
     func show(webView: WKWebView, title: String) {
@@ -36,7 +36,7 @@ final class PictureInPictureWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func ensurePanel() -> NSPanel {
+    private func ensurePanel() -> PiPPanel {
         if let panel {
             return panel
         }
@@ -50,9 +50,9 @@ final class PictureInPictureWindowController: NSObject, NSWindowDelegate {
         )
         let initialRect = NSRect(origin: origin, size: initialSize)
 
-        let created = NSPanel(
+        let created = PiPPanel(
             contentRect: initialRect,
-            styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
+            styleMask: [.borderless, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -60,17 +60,14 @@ final class PictureInPictureWindowController: NSObject, NSWindowDelegate {
         created.level = .floating
         created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         created.hidesOnDeactivate = false
-        created.titleVisibility = .hidden
-        created.titlebarAppearsTransparent = true
+        created.isOpaque = false
+        created.backgroundColor = .clear
+        created.hasShadow = true
         created.isMovableByWindowBackground = true
         created.isReleasedWhenClosed = false
-        created.backgroundColor = .black
         created.minSize = NSSize(width: 320, height: 180)
         created.maxSize = NSSize(width: 960, height: 540)
         created.contentAspectRatio = NSSize(width: 16, height: 9)
-        created.standardWindowButton(.closeButton)?.isHidden = true
-        created.standardWindowButton(.miniaturizeButton)?.isHidden = true
-        created.standardWindowButton(.zoomButton)?.isHidden = true
         created.delegate = self
 
         let content = PiPContentNSView(frame: NSRect(origin: .zero, size: initialSize))
@@ -90,12 +87,26 @@ final class PictureInPictureWindowController: NSObject, NSWindowDelegate {
     // MARK: - NSWindowDelegate
 
     func windowDidResize(_ notification: Notification) {
+        panel?.invalidateShadow()
         onDidResize?()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         onCloseRequested?()
         return false
+    }
+}
+
+@MainActor
+private final class PiPPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+private final class FirstMouseButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 }
 
@@ -112,6 +123,10 @@ private final class PiPContentNSView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
 
         playerContainer.translatesAutoresizingMaskIntoConstraints = false
         hoverBar.translatesAutoresizingMaskIntoConstraints = false
@@ -192,10 +207,19 @@ private final class PiPHoverBarNSView: NSView {
     var onClose: (@MainActor () -> Void)?
 
     private let gradientLayer = CAGradientLayer()
-    private let restoreButton = NSButton()
-    private let closeButton = NSButton()
+    private let gripView = NSView()
+    private let restoreButton = FirstMouseButton()
+    private let closeButton = FirstMouseButton()
 
     override var mouseDownCanMoveWindow: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -207,6 +231,11 @@ private final class PiPHoverBarNSView: NSView {
         gradientLayer.startPoint = CGPoint(x: 0.5, y: 1)
         gradientLayer.endPoint = CGPoint(x: 0.5, y: 0)
         layer?.addSublayer(gradientLayer)
+
+        gripView.translatesAutoresizingMaskIntoConstraints = false
+        gripView.wantsLayer = true
+        gripView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.45).cgColor
+        gripView.layer?.cornerRadius = 2
 
         configureActionButton(
             restoreButton,
@@ -221,10 +250,16 @@ private final class PiPHoverBarNSView: NSView {
             action: #selector(didTapClose)
         )
 
+        addSubview(gripView)
         addSubview(restoreButton)
         addSubview(closeButton)
 
         NSLayoutConstraint.activate([
+            gripView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            gripView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            gripView.widthAnchor.constraint(equalToConstant: 36),
+            gripView.heightAnchor.constraint(equalToConstant: 4),
+
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 6),
             closeButton.widthAnchor.constraint(equalToConstant: 24),
