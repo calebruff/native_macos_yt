@@ -474,4 +474,67 @@ struct InnerTubeClientTests {
         #expect(infoB.isPremium == false)
         #expect(infoB.avatarURL?.absoluteString == "https://yt3.ggpht.com/avatar_B.jpg")
     }
+
+    @Test("editWatchLater calls browse/edit_playlist with WL actions and validates response status")
+    func editWatchLaterUsesBrowseEditPlaylistEndpoint() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let account = AuthCredentials(cookieHeader: "SAPISID=sapiWL", sapisid: "sapiWL")
+        let client = InnerTubeClient(credentials: account, session: Self.makeStubSession())
+
+        StubInnerTubeURLProtocol.Registry.shared.configure { request in
+            #expect(request.url?.path == "/youtubei/v1/browse/edit_playlist")
+            return (200, Data(#"{"status":"STATUS_SUCCEEDED"}"#.utf8))
+        }
+
+        try await client.editWatchLater(videoId: "vid-add-1", add: true)
+        try await client.editWatchLater(videoId: "vid-rem-2", add: false)
+
+        let requests = StubInnerTubeURLProtocol.Registry.shared.requests()
+        #expect(requests.count == 2)
+
+        func bodyJSON(from request: URLRequest) throws -> [String: Any] {
+            let data: Data
+            if let direct = request.httpBody {
+                data = direct
+            } else if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                var collected = Data()
+                while stream.hasBytesAvailable {
+                    let read = stream.read(&buffer, maxLength: buffer.count)
+                    if read > 0 {
+                        collected.append(buffer, count: read)
+                    } else {
+                        break
+                    }
+                }
+                data = collected
+            } else {
+                Issue.record("Missing HTTP body")
+                return [:]
+            }
+            return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        }
+
+        let addBody = try bodyJSON(from: requests[0])
+        #expect(addBody["playlistId"] as? String == "WL")
+        let addActions = addBody["actions"] as? [[String: Any]]
+        #expect(addActions?.first?["action"] as? String == "ACTION_ADD_VIDEO")
+        #expect(addActions?.first?["addedVideoId"] as? String == "vid-add-1")
+
+        let removeBody = try bodyJSON(from: requests[1])
+        #expect(removeBody["playlistId"] as? String == "WL")
+        let removeActions = removeBody["actions"] as? [[String: Any]]
+        #expect(removeActions?.first?["action"] as? String == "ACTION_REMOVE_VIDEO_BY_VIDEO_ID")
+        #expect(removeActions?.first?["removedVideoId"] as? String == "vid-rem-2")
+
+        StubInnerTubeURLProtocol.Registry.shared.configure { _ in
+            (200, Data(#"{"status":"STATUS_FAILED"}"#.utf8))
+        }
+        await #expect(throws: InnerTubeError.self) {
+            try await client.editWatchLater(videoId: "vid-fail", add: true)
+        }
+    }
 }

@@ -21,10 +21,13 @@ public protocol VideoPlaybackEngine: AnyObject, Observable {
     var state: PlaybackState { get }
     var mode: PlaybackMode { get }
     var currentVideoId: String? { get }
+    var currentTitle: String { get }
+    var currentChannelName: String { get }
     var currentTime: TimeInterval { get }
     var duration: TimeInterval { get }
     var playbackRate: Double { get }
     var isMuted: Bool { get }
+    var isPictureInPictureActive: Bool { get }
 
     func load(videoId: String, title: String, channelName: String, startSeconds: TimeInterval)
     func updateNowPlayingMetadata(videoId: String, title: String, channelName: String)
@@ -35,6 +38,9 @@ public protocol VideoPlaybackEngine: AnyObject, Observable {
     func seekBy(_ delta: TimeInterval)
     func setPlaybackRate(_ rate: Double)
     func toggleMute()
+    func enterPictureInPicture()
+    func exitPictureInPicture()
+    func togglePictureInPicture()
     func switchToEmbedMode()
     func switchToMinimalFallback()
     func stop()

@@ -36,6 +36,8 @@ public final class WatchStore {
     private let watchLaterLookup: (@MainActor (String) -> Bool)?
     private let onWatchLaterChanged: (@MainActor (String, Bool) -> Void)?
     private var hasTriggeredCommentsLoad = false
+    private var isUpdatingWatchLater = false
+    private var hasUserEditedWatchLater = false
     private var loadGeneration: UInt64 = 0
 
     public init(
@@ -70,6 +72,8 @@ public final class WatchStore {
         isSavedToWatchLater = watchLaterLookup?(cleanID) ?? false
         actionMessage = nil
         hasTriggeredCommentsLoad = false
+        isUpdatingWatchLater = false
+        hasUserEditedWatchLater = false
         comments = []
         commentsContinuation = nil
         isLoadingComments = false
@@ -106,10 +110,12 @@ public final class WatchStore {
             isLiked = loaded.isLiked
             likeCountText = loaded.likeCountText
             isSubscribed = loaded.isSubscribed
-            if let parsedSaved = loaded.isSavedToWatchLater {
-                isSavedToWatchLater = parsedSaved
-            } else if let lookupSaved = watchLaterLookup?(targetVideoId) {
-                isSavedToWatchLater = lookupSaved
+            if !hasUserEditedWatchLater {
+                if let parsedSaved = loaded.isSavedToWatchLater {
+                    isSavedToWatchLater = parsedSaved
+                } else if let lookupSaved = watchLaterLookup?(targetVideoId) {
+                    isSavedToWatchLater = lookupSaved
+                }
             }
             commentsContinuation = loaded.commentsContinuation
         } catch {
@@ -130,6 +136,8 @@ public final class WatchStore {
         isLoadingComments = false
         isLoadingMoreComments = false
         hasTriggeredCommentsLoad = false
+        isUpdatingWatchLater = false
+        hasUserEditedWatchLater = false
         comments = []
         commentsContinuation = nil
         commentsError = nil
@@ -234,13 +242,21 @@ public final class WatchStore {
     }
 
     public func toggleWatchLater(using client: any InnerTubeService) async {
+        guard !isUpdatingWatchLater else { return }
         let targetVideoId = activeVideoId
         let generation = loadGeneration
         let target = !isSavedToWatchLater
+        isUpdatingWatchLater = true
         isSavedToWatchLater = target
+        defer {
+            if loadGeneration == generation, activeVideoId == targetVideoId {
+                isUpdatingWatchLater = false
+            }
+        }
         do {
             try await client.editWatchLater(videoId: targetVideoId, add: target)
             guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
+            hasUserEditedWatchLater = true
             onWatchLaterChanged?(targetVideoId, target)
             actionMessage = target ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
         } catch {

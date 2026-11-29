@@ -28,7 +28,7 @@ struct DescriptionSectionView: View {
                     }
                     .buttonStyle(.plain)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(.primary)
                 }
             }
             .font(.subheadline)
@@ -44,20 +44,21 @@ struct DescriptionSectionView: View {
                                 HStack(spacing: 6) {
                                     Text(chapter.timeText)
                                         .font(.caption.monospacedDigit().weight(.semibold))
-                                        .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
+                                        .foregroundStyle(isCurrent ? Color.primary : .secondary)
                                     Text(chapter.title)
                                         .font(.caption.weight(isCurrent ? .semibold : .regular))
+                                        .foregroundStyle(isCurrent ? Color.primary : .secondary)
                                         .lineLimit(1)
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .background(
                                     Capsule()
-                                        .fill(isCurrent ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.12))
+                                        .fill(isCurrent ? Color.primary.opacity(0.2) : Color.secondary.opacity(0.12))
                                 )
                                 .overlay(
                                     Capsule()
-                                        .strokeBorder(isCurrent ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1)
+                                        .strokeBorder(isCurrent ? Color.primary.opacity(0.6) : .clear, lineWidth: 1)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -71,6 +72,7 @@ struct DescriptionSectionView: View {
                     .font(.subheadline)
                     .lineSpacing(3)
                     .lineLimit(isExpanded ? nil : 4)
+                    .tint(.primary)
                     .textSelection(.enabled)
                     .environment(\.openURL, OpenURLAction { url in
                         if url.scheme == "vela-seek",
@@ -116,7 +118,8 @@ struct DescriptionSectionView: View {
                    let range = Range(match.range, in: raw),
                    let attrRange = Range(range, in: result) {
                     result[attrRange].link = url
-                    result[attrRange].foregroundColor = .accentColor
+                    result[attrRange].foregroundColor = .primary
+                    result[attrRange].underlineStyle = .single
                 }
             }
         }
@@ -133,7 +136,8 @@ struct DescriptionSectionView: View {
                 if let seconds = InnerTubeParsers.parseTimestampSeconds(matchedText),
                    let seekURL = URL(string: "vela-seek://\(Int(seconds))") {
                     result[attrRange].link = seekURL
-                    result[attrRange].foregroundColor = .accentColor
+                    result[attrRange].foregroundColor = .primary
+                    result[attrRange].underlineStyle = .single
                 }
             }
         }

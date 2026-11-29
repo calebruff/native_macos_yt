@@ -133,6 +133,7 @@ public final class AppState {
 
     @ObservationIgnored private var lastActivatedDestination: SidebarDestination?
     @ObservationIgnored private var lastActivatedAt: Date = .distantPast
+    @ObservationIgnored private var pictureInPictureRoute: WatchRoute?
 
     public var retainedFeedSources: [FeedSource] {
         feedStoreOrder
@@ -180,6 +181,14 @@ public final class AppState {
         self.watchLaterOwnerNamespace = initialNamespace
         self.playlistsOwnerNamespace = initialNamespace
         self.searchHistoryOwnerNamespace = initialNamespace
+        if let embed = self.embedPlayerEngine {
+            embed.onRestoreFromPictureInPicture = { [weak self] in
+                self?.restoreFromPictureInPicture()
+            }
+            embed.onPictureInPictureClosed = { [weak self] in
+                self?.handlePictureInPictureClosed()
+            }
+        }
     }
 
     public func bootstrap() async {
@@ -688,13 +697,17 @@ public final class AppState {
     }
 
     public func openPlaylist(_ playlist: PlaylistSummary) {
-        if containsWatchRoute(in: navigationPath) {
+        if containsWatchRoute(in: navigationPath), !playerEngine.isPictureInPictureActive {
             playerEngine.stop()
         }
         navigationPath = [.playlist(playlist)]
     }
 
     public func openVideo(_ video: VideoItem, startSeconds: TimeInterval = 0) {
+        if playerEngine.isPictureInPictureActive {
+            pictureInPictureRoute = nil
+            playerEngine.exitPictureInPicture()
+        }
         let route = WatchRoute(video: video, startSeconds: startSeconds)
         var next = navigationPath.filter {
             if case .watch = $0 { return false }
@@ -707,7 +720,7 @@ public final class AppState {
     public func navigateBack() {
         guard !navigationPath.isEmpty else { return }
         let removed = navigationPath.removeLast()
-        if case .watch = removed {
+        if case .watch = removed, !playerEngine.isPictureInPictureActive {
             playerEngine.stop()
         }
     }
@@ -718,12 +731,80 @@ public final class AppState {
             next.removeLast()
         }
         navigationPath = next
-        playerEngine.stop()
+        if !playerEngine.isPictureInPictureActive {
+            playerEngine.stop()
+        }
     }
 
     public func closeDetailStack() {
         navigationPath.removeAll()
-        playerEngine.stop()
+        if !playerEngine.isPictureInPictureActive {
+            playerEngine.stop()
+        }
+    }
+
+    public func togglePictureInPicture() {
+        if playerEngine.isPictureInPictureActive {
+            restoreFromPictureInPicture()
+            return
+        }
+        for case .watch(let route) in navigationPath.reversed() {
+            pictureInPictureRoute = route
+            break
+        }
+        playerEngine.enterPictureInPicture()
+    }
+
+    public func restoreFromPictureInPicture() {
+        guard playerEngine.isPictureInPictureActive else { return }
+        let activeVideoId = playerEngine.currentVideoId
+        let targetRoute: WatchRoute?
+        if let activeVideoId, !activeVideoId.isEmpty {
+            if let saved = pictureInPictureRoute, saved.video.id == activeVideoId {
+                targetRoute = saved
+            } else {
+                targetRoute = WatchRoute(
+                    video: VideoItem(
+                        id: activeVideoId,
+                        title: playerEngine.currentTitle,
+                        channelName: playerEngine.currentChannelName
+                    ),
+                    startSeconds: 0
+                )
+            }
+        } else {
+            targetRoute = pictureInPictureRoute
+        }
+        pictureInPictureRoute = nil
+
+        if let targetRoute {
+            let alreadyShowing: Bool
+            if case .watch(let current) = navigationPath.last {
+                alreadyShowing = (current.video.id == targetRoute.video.id)
+            } else {
+                alreadyShowing = false
+            }
+            if !alreadyShowing {
+                var next = navigationPath.filter {
+                    if case .watch = $0 { return false }
+                    return true
+                }
+                next.append(.watch(targetRoute))
+                navigationPath = next
+            }
+        }
+
+        playerEngine.exitPictureInPicture()
+    }
+
+    public func handlePictureInPictureClosed() {
+        pictureInPictureRoute = nil
+        if containsWatchRoute(in: navigationPath) {
+            playerEngine.pause()
+            playerEngine.exitPictureInPicture()
+        } else {
+            playerEngine.stop()
+        }
     }
 
     public func openChannel(_ channel: ChannelSummary) {
@@ -1018,6 +1099,7 @@ public final class AppState {
         lastActivatedDestination = nil
         lastActivatedAt = .distantPast
         navigationPath.removeAll()
+        pictureInPictureRoute = nil
         selectedSubscriptionChannel = nil
         searchText = ""
         submittedSearchQuery = nil

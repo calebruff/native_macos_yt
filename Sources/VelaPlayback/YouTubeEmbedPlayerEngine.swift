@@ -22,13 +22,17 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     public private(set) var state: PlaybackState = .idle
     public private(set) var mode: PlaybackMode = .minimalFallback
     public private(set) var currentVideoId: String?
+    public private(set) var currentTitle: String = ""
+    public private(set) var currentChannelName: String = ""
     public private(set) var currentTime: TimeInterval = 0
     public private(set) var duration: TimeInterval = 0
     public private(set) var playbackRate: Double = 1.0
     public private(set) var isMuted: Bool = false
+    public private(set) var isPictureInPictureActive = false
 
-    private var currentTitle: String = ""
-    private var currentChannelName: String = ""
+    public var onRestoreFromPictureInPicture: (@MainActor () -> Void)?
+    public var onPictureInPictureClosed: (@MainActor () -> Void)?
+
     private var pendingStartSeconds: TimeInterval = 0
     private var didAutoFallbackForCurrentVideo = false
 
@@ -37,6 +41,9 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     @ObservationIgnored
     private var remoteTargetsConfigured = false
+
+    @ObservationIgnored
+    private lazy var pipController = PictureInPictureWindowController()
 
     public var webView: WKWebView {
         if let existing = _webView {
@@ -91,7 +98,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     public func load(videoId: String, title: String, channelName: String, startSeconds: TimeInterval = 0) {
         configureRemoteCommandCenterIfNeeded()
 
-        if currentVideoId == videoId, state == .playing || state == .paused || state == .buffering {
+        if currentVideoId == videoId, state == .playing || state == .paused || state == .buffering || state == .loading {
             if startSeconds > 0 {
                 seek(to: startSeconds)
             }
@@ -169,6 +176,9 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         }
         if !channelName.isEmpty {
             currentChannelName = channelName
+        }
+        if isPictureInPictureActive {
+            pipController.updateTitle(currentTitle)
         }
         updateNowPlayingInfo()
     }
@@ -260,7 +270,54 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         runJS("window.velaToggleMute && window.velaToggleMute();")
     }
 
+    public func enterPictureInPicture() {
+        guard currentVideoId != nil, !isPictureInPictureActive else { return }
+        pipController.onRestoreRequested = { [weak self] in
+            guard let self else { return }
+            self.pipController.activateMainAppWindow()
+            if let handler = self.onRestoreFromPictureInPicture {
+                handler()
+            } else {
+                self.exitPictureInPicture()
+            }
+        }
+        pipController.onCloseRequested = { [weak self] in
+            guard let self else { return }
+            if let handler = self.onPictureInPictureClosed {
+                handler()
+            } else {
+                self.exitPictureInPicture()
+            }
+        }
+        pipController.onDidResize = { [weak self] in
+            self?.runJS("window.dispatchEvent(new Event('resize'));")
+        }
+
+        isPictureInPictureActive = true
+        pipController.show(webView: webView, title: currentTitle)
+        dispatchDelayedResize()
+    }
+
+    public func exitPictureInPicture() {
+        guard isPictureInPictureActive else { return }
+        isPictureInPictureActive = false
+        pipController.hide()
+        dispatchDelayedResize()
+    }
+
+    public func togglePictureInPicture() {
+        if isPictureInPictureActive {
+            exitPictureInPicture()
+        } else {
+            enterPictureInPicture()
+        }
+    }
+
     public func stop() {
+        if isPictureInPictureActive {
+            isPictureInPictureActive = false
+            pipController.hide()
+        }
         currentVideoId = nil
         currentTitle = ""
         currentChannelName = ""
@@ -278,6 +335,14 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     private func runJS(_ script: String) {
         _webView?.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    private func dispatchDelayedResize() {
+        runJS("window.dispatchEvent(new Event('resize'));")
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            self?.runJS("window.dispatchEvent(new Event('resize'));")
+        }
     }
 
     // MARK: - WKScriptMessageHandler
@@ -373,6 +438,9 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
         switch type {
         case "videoChanged", "ready", "timeUpdate":
+            if isPictureInPictureActive {
+                pipController.updateTitle(currentTitle)
+            }
             updateNowPlayingInfo()
 
         case "state":

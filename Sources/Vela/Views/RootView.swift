@@ -130,7 +130,7 @@ struct RootView: View {
                 if case .watch = $0 { return true }
                 return false
             }
-            if hadWatch && !hasWatch {
+            if hadWatch && !hasWatch && !appState.playerEngine.isPictureInPictureActive {
                 appState.playerEngine.stop()
             }
         }
@@ -505,7 +505,7 @@ private struct SearchHistoryPopoverView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.caption)
-                .foregroundStyle(.tint)
+                .foregroundStyle(.primary)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

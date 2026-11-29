@@ -38,7 +38,8 @@ struct GoogleSignInSheet: View {
                     Button("Готово") {
                         Task { await verifyAndComplete() }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
                 }
             }
             .padding(.horizontal, 16)

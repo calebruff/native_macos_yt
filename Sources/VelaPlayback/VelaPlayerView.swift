@@ -11,12 +11,18 @@ public struct VelaPlayerView: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> PlayerContainerNSView {
         let container = PlayerContainerNSView()
-        container.attach(webView: engine.webView)
+        if !engine.isPictureInPictureActive {
+            container.attach(webView: engine.webView)
+        }
         return container
     }
 
     public func updateNSView(_ nsView: PlayerContainerNSView, context: Context) {
-        nsView.attach(webView: engine.webView)
+        if engine.isPictureInPictureActive {
+            nsView.detach()
+        } else {
+            nsView.attach(webView: engine.webView)
+        }
     }
 
     public static func dismantleNSView(_ nsView: PlayerContainerNSView, coordinator: ()) {

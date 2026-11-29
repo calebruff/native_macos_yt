@@ -224,13 +224,18 @@ final class MockPlaybackEngine: VideoPlaybackEngine {
     var state: PlaybackState = .idle
     var mode: PlaybackMode = .minimalFallback
     var currentVideoId: String?
+    var currentTitle: String = ""
+    var currentChannelName: String = ""
     var currentTime: TimeInterval = 0
     var duration: TimeInterval = 0
     var playbackRate: Double = 1.0
     var isMuted: Bool = false
+    var isPictureInPictureActive = false
 
     private(set) var loadCallCount = 0
     private(set) var stopCallCount = 0
+    private(set) var enterPictureInPictureCallCount = 0
+    private(set) var exitPictureInPictureCallCount = 0
     private(set) var metadataUpdateCount = 0
     private(set) var lastUpdatedTitle: String?
     private(set) var lastUpdatedChannelName: String?
@@ -238,12 +243,16 @@ final class MockPlaybackEngine: VideoPlaybackEngine {
     func load(videoId: String, title: String, channelName: String, startSeconds: TimeInterval) {
         loadCallCount += 1
         currentVideoId = videoId
+        currentTitle = title
+        currentChannelName = channelName
         state = .playing
     }
 
     func updateNowPlayingMetadata(videoId: String, title: String, channelName: String) {
         guard currentVideoId == videoId else { return }
         metadataUpdateCount += 1
+        currentTitle = title
+        currentChannelName = channelName
         lastUpdatedTitle = title
         lastUpdatedChannelName = channelName
     }
@@ -255,11 +264,33 @@ final class MockPlaybackEngine: VideoPlaybackEngine {
     func seekBy(_ delta: TimeInterval) { currentTime += delta }
     func setPlaybackRate(_ rate: Double) { playbackRate = rate }
     func toggleMute() { isMuted.toggle() }
+    func enterPictureInPicture() {
+        guard currentVideoId != nil, !isPictureInPictureActive else { return }
+        enterPictureInPictureCallCount += 1
+        isPictureInPictureActive = true
+    }
+    func exitPictureInPicture() {
+        guard isPictureInPictureActive else { return }
+        exitPictureInPictureCallCount += 1
+        isPictureInPictureActive = false
+    }
+    func togglePictureInPicture() {
+        if isPictureInPictureActive {
+            exitPictureInPicture()
+        } else {
+            enterPictureInPicture()
+        }
+    }
     func switchToEmbedMode() { mode = .embed }
     func switchToMinimalFallback() { mode = .minimalFallback }
     func stop() {
+        if isPictureInPictureActive {
+            exitPictureInPicture()
+        }
         stopCallCount += 1
         currentVideoId = nil
+        currentTitle = ""
+        currentChannelName = ""
         state = .idle
     }
 }

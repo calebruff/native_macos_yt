@@ -165,7 +165,7 @@ private struct CommentBodyRow<RepliesFooter: View, NestedReplies: View>: View {
                         .padding(.vertical, comment.authorIsCreator ? 2 : 0)
                         .background {
                             if comment.authorIsCreator {
-                                Capsule().fill(Color.accentColor.opacity(0.18))
+                                Capsule().fill(Color.primary.opacity(0.18))
                             }
                         }
 

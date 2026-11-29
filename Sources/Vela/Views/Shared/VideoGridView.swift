@@ -38,7 +38,8 @@ struct VideoGridView: View {
                     Button("Повторить") {
                         Task { await store.refresh(using: client) }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
                 }
                 .frame(maxWidth: .infinity, minHeight: 360)
                 .padding()
@@ -53,7 +54,8 @@ struct VideoGridView: View {
                         Button("Загрузить ещё") {
                             Task { await store.loadMore(using: client) }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
+                        .tint(.primary)
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: 360)

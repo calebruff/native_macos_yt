@@ -65,9 +65,15 @@ struct SignInCalloutView: View {
                     .frame(maxWidth: 460)
             }
 
-            Button("Войти через Google", action: onSignIn)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+            Button(action: onSignIn) {
+                Text("Войти через Google")
+                    .font(.headline)
+                    .foregroundStyle(Color(nsColor: .windowBackgroundColor))
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 9)
+                    .background(Capsule().fill(Color.primary))
+            }
+            .buttonStyle(.plain)
         }
         .padding(32)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))

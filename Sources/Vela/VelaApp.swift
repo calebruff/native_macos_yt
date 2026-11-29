@@ -63,6 +63,12 @@ struct VelaApp: App {
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(appState.navigationPath.isEmpty)
 
+                Button("Картинка в картинке") {
+                    appState.togglePictureInPicture()
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(appState.playerEngine.currentVideoId == nil)
+
                 Button("Обновить") {
                     Task { await appState.refreshActiveFeed() }
                 }

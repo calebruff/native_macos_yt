@@ -948,4 +948,128 @@ struct ReviewRegressionTests {
         #expect(await service.fetchedHomeCount == 1)
         #expect(appState.isBootstrapping == false)
     }
+
+    @Test("WatchStore.toggleWatchLater during in-flight loadDetails is not reverted when loadDetails completes")
+    func watchLaterToggleDuringInFlightLoadDetailsPreserved() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let detailsGate = AsyncGate()
+        let service = MockInnerTubeService()
+        await service.setWatchDetailsHandler { videoId in
+            await detailsGate.arriveAndWaitForRelease()
+            return WatchDetails(
+                videoId: videoId,
+                title: "Video 1",
+                channelName: "Chan 1",
+                isSavedToWatchLater: false
+            )
+        }
+
+        let creds = AuthCredentials(cookieHeader: "SID=wlUser; SAPISID=sapiWL", sapisid: "sapiWL")
+        let auth = MockAuthSession(credentials: creds, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let video = VideoItem(id: "vid-race-wl", title: "Video 1", channelName: "Chan 1")
+        let watchStore = appState.makeWatchStore(for: video)
+        let loadTask = Task {
+            await watchStore.loadDetails(using: service)
+        }
+        await detailsGate.waitUntilArrived()
+
+        await watchStore.toggleWatchLater(using: service)
+        #expect(watchStore.isSavedToWatchLater == true)
+        #expect(appState.isVideoInWatchLater("vid-race-wl") == true)
+
+        await detailsGate.release()
+        await loadTask.value
+
+        #expect(watchStore.isSavedToWatchLater == true)
+        #expect(appState.isVideoInWatchLater("vid-race-wl") == true)
+    }
+
+    @Test("Picture-in-Picture preserves playback across navigation, restores watch route, and closes cleanly")
+    func pictureInPictureNavigationAndSessionLifecycle() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let credsA = AuthCredentials(cookieHeader: "SID=pipA; SAPISID=sapiPipA", sapisid: "sapiPipA")
+        let credsB = AuthCredentials(cookieHeader: "SID=pipB; SAPISID=sapiPipB", sapisid: "sapiPipB")
+        let auth = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let player = MockPlaybackEngine()
+        let service = MockInnerTubeService()
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: player,
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let video1 = VideoItem(id: "pip-v1", title: "PiP Video 1", channelName: "Ch1")
+        appState.openVideo(video1)
+        player.load(videoId: video1.id, title: video1.title, channelName: video1.channelName, startSeconds: 0)
+
+        appState.togglePictureInPicture()
+        #expect(player.isPictureInPictureActive == true)
+        #expect(player.enterPictureInPictureCallCount == 1)
+
+        // Browsing back while PiP is active must keep playback alive instead of stopping the engine.
+        appState.navigateBack()
+        #expect(appState.navigationPath.isEmpty)
+        #expect(player.isPictureInPictureActive == true)
+        #expect(player.stopCallCount == 0)
+        #expect(player.state == .playing)
+
+        // Restoring PiP brings the watch route back and exits PiP cleanly.
+        appState.restoreFromPictureInPicture()
+        #expect(player.isPictureInPictureActive == false)
+        #expect(player.exitPictureInPictureCallCount == 1)
+        #expect(appState.navigationPath == [.watch(WatchRoute(video: video1, startSeconds: 0))])
+
+        // Closing PiP while watch route IS open pauses and exits PiP without tearing down state.
+        appState.togglePictureInPicture()
+        #expect(player.isPictureInPictureActive == true)
+        appState.handlePictureInPictureClosed()
+        #expect(player.isPictureInPictureActive == false)
+        #expect(player.state == .paused)
+
+        // Closing PiP while watch route is NOT open stops playback completely.
+        player.play()
+        appState.togglePictureInPicture()
+        appState.navigateBack()
+        appState.handlePictureInPictureClosed()
+        #expect(player.isPictureInPictureActive == false)
+        #expect(player.state == .idle)
+        #expect(player.stopCallCount == 1)
+
+        // Opening another video while PiP is active exits PiP before switching.
+        let video2 = VideoItem(id: "pip-v2", title: "PiP Video 2", channelName: "Ch2")
+        appState.openVideo(video1)
+        player.load(videoId: video1.id, title: video1.title, channelName: video1.channelName, startSeconds: 0)
+        appState.togglePictureInPicture()
+        appState.openVideo(video2)
+        #expect(player.isPictureInPictureActive == false)
+
+        // Account switch and sign-out always exit PiP and stop playback.
+        player.load(videoId: video2.id, title: video2.title, channelName: video2.channelName, startSeconds: 0)
+        appState.togglePictureInPicture()
+        auth.credentials = credsB
+        await appState.onAuthenticated()
+        #expect(player.isPictureInPictureActive == false)
+        #expect(player.state == .idle)
+
+        appState.openVideo(video2)
+        player.load(videoId: video2.id, title: video2.title, channelName: video2.channelName, startSeconds: 0)
+        appState.togglePictureInPicture()
+        await appState.signOut()
+        #expect(player.isPictureInPictureActive == false)
+        #expect(player.state == .idle)
+    }
 }

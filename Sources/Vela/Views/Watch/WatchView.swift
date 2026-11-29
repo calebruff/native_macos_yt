@@ -118,13 +118,38 @@ struct WatchView: View {
 
     private var playerSection: some View {
         ZStack {
-            if let embedEngine = appState.embedPlayerEngine {
+            if appState.playerEngine.isPictureInPictureActive {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.black.opacity(0.92))
+                    .overlay(
+                        VStack(spacing: 12) {
+                            Image(systemName: "pip.fill")
+                                .font(.system(size: 32, weight: .light))
+                                .foregroundStyle(.white.opacity(0.9))
+                            Text("Воспроизводится в «Картинке в картинке»")
+                                .font(.headline)
+                                .foregroundStyle(.white.opacity(0.9))
+                            Button {
+                                appState.restoreFromPictureInPicture()
+                            } label: {
+                                Text("Вернуть в окно")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 7)
+                                    .background(Capsule().fill(Color.white))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    )
+            } else if let embedEngine = appState.embedPlayerEngine {
                 VelaPlayerView(engine: embedEngine)
             } else {
                 Color.black
             }
 
-            if case .error(let message) = appState.playerEngine.state {
+            if !appState.playerEngine.isPictureInPictureActive,
+               case .error(let message) = appState.playerEngine.state {
                 VStack(spacing: 10) {
                     Text(message)
                         .font(.headline)
@@ -132,7 +157,8 @@ struct WatchView: View {
                     Button("Перезагрузить плеер") {
                         appState.playerEngine.switchToMinimalFallback()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
                 }
                 .padding(20)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
@@ -191,12 +217,17 @@ struct WatchView: View {
                         Task { await store.toggleSubscribe(using: appState.innerTube) }
                     } label: {
                         Text(store.isSubscribed ? "Вы подписаны" : "Подписаться")
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(store.isSubscribed ? Color.primary : Color(nsColor: .windowBackgroundColor))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 7)
+                            .background(
+                                Capsule().fill(
+                                    store.isSubscribed ? Color.primary.opacity(0.14) : Color.primary
+                                )
+                            )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(store.isSubscribed ? .secondary : .accentColor)
+                    .buttonStyle(.plain)
                     .clipShape(Capsule())
                 }
 
@@ -225,7 +256,28 @@ struct WatchView: View {
                     .buttonStyle(.bordered)
                     .tint(.primary)
 
+                    Button {
+                        appState.togglePictureInPicture()
+                    } label: {
+                        Label(
+                            appState.playerEngine.isPictureInPictureActive ? "Вернуть" : "PiP",
+                            systemImage: appState.playerEngine.isPictureInPictureActive ? "pip.exit" : "pip.enter"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
+                    .help("Картинка в картинке (⇧⌘P)")
+
                     Menu {
+                        Button(
+                            appState.playerEngine.isPictureInPictureActive
+                                ? "Вернуть из «Картинки в картинке»"
+                                : "Картинка в картинке",
+                            systemImage: appState.playerEngine.isPictureInPictureActive ? "pip.exit" : "pip.enter"
+                        ) {
+                            appState.togglePictureInPicture()
+                        }
+                        Divider()
                         Button("Перезагрузить плеер", systemImage: "arrow.clockwise") {
                             appState.playerEngine.switchToMinimalFallback()
                         }

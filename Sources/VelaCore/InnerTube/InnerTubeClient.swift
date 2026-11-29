@@ -340,7 +340,13 @@ public actor InnerTubeClient: InnerTubeService {
             "playlistId": "WL",
             "actions": [action]
         ]
-        _ = try await post(path: "playlist/edit", body: payload)
+        let data = try await post(path: "browse/edit_playlist", body: payload)
+        if !data.isEmpty,
+           let root = try? JSONNode.parse(data: data),
+           let status = root["status"]?.string,
+           status != "STATUS_SUCCEEDED" {
+            throw InnerTubeError.invalidResponse
+        }
     }
 
     public func setSubscription(channelId: String, subscribe: Bool) async throws {
