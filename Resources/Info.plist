@@ -6,6 +6,8 @@
     <string>ru</string>
     <key>CFBundleExecutable</key>
     <string>Vela</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>app.vela.macos</string>
     <key>CFBundleInfoDictionaryVersion</key>
