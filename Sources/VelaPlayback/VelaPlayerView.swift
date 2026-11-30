@@ -36,12 +36,19 @@ public final class PlayerWKWebView: WKWebView {
         didSet {
             if !isInPictureInPicture {
                 pendingDragDownEvent = nil
+                draggedMouseEventNumber = nil
             }
         }
     }
 
+    var onPerformWindowDrag: ((NSWindow, NSEvent) -> Void)?
+    var onReplayClickEvents: ((NSWindow, NSEvent, NSEvent) -> Void)?
+
     private nonisolated(unsafe) var eventMonitor: Any?
     private var pendingDragDownEvent: NSEvent?
+    private var draggedMouseEventNumber: Int?
+    private var isPerformingWindowDrag = false
+    private var isReplayingDeferredClick = false
     private var isForwardingScrollWheel = false
 
     deinit {
@@ -108,16 +115,22 @@ public final class PlayerWKWebView: WKWebView {
 
     private func removeEventMonitor() {
         pendingDragDownEvent = nil
+        draggedMouseEventNumber = nil
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
             self.eventMonitor = nil
         }
     }
 
-    private func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
+    func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
+        if isPerformingWindowDrag || isReplayingDeferredClick {
+            return event
+        }
+
         guard let window = self.window, event.window === window else {
             if event.type == .leftMouseUp {
                 pendingDragDownEvent = nil
+                draggedMouseEventNumber = nil
             }
             return event
         }
@@ -133,6 +146,7 @@ public final class PlayerWKWebView: WKWebView {
             return event
 
         case .leftMouseDown:
+            draggedMouseEventNumber = nil
             guard isInPictureInPicture,
                   event.clickCount == 1,
                   let hitView = window.contentView?.hitTest(event.locationInWindow),
@@ -142,34 +156,75 @@ public final class PlayerWKWebView: WKWebView {
             }
             let localPoint = convert(event.locationInWindow, from: nil)
             let bottomY = isFlipped ? (bounds.height - localPoint.y) : localPoint.y
-            if bottomY <= 54 {
+            let topY = isFlipped ? localPoint.y : (bounds.height - localPoint.y)
+            let resizeMargin: CGFloat = 10
+            if bottomY <= 54
+                || topY <= resizeMargin
+                || localPoint.x <= resizeMargin
+                || localPoint.x >= bounds.width - resizeMargin {
                 pendingDragDownEvent = nil
                 return event
             }
             pendingDragDownEvent = event
-            return event
+            return nil
 
         case .leftMouseDragged:
+            if let draggedNumber = draggedMouseEventNumber, event.eventNumber == draggedNumber {
+                return nil
+            }
             guard isInPictureInPicture, let downEvent = pendingDragDownEvent else {
                 return event
             }
             let currentPoint = event.locationInWindow
             let dx = currentPoint.x - downEvent.locationInWindow.x
             let dy = currentPoint.y - downEvent.locationInWindow.y
-            if (dx * dx + dy * dy) >= 16 {
+            if (dx * dx + dy * dy) >= 9 {
                 pendingDragDownEvent = nil
-                window.performDrag(with: event)
+                draggedMouseEventNumber = downEvent.eventNumber
+                isPerformingWindowDrag = true
+                defer { isPerformingWindowDrag = false }
+                if let onPerformWindowDrag {
+                    onPerformWindowDrag(window, downEvent)
+                } else {
+                    window.performDrag(with: downEvent)
+                }
                 return nil
             }
-            return event
+            return nil
 
         case .leftMouseUp:
+            if let draggedNumber = draggedMouseEventNumber, event.eventNumber == draggedNumber {
+                draggedMouseEventNumber = nil
+                pendingDragDownEvent = nil
+                return nil
+            }
+            guard let downEvent = pendingDragDownEvent else {
+                return event
+            }
             pendingDragDownEvent = nil
-            return event
+            let holdDuration = event.timestamp - downEvent.timestamp
+            if isInPictureInPicture && holdDuration <= 0.35 {
+                if let onReplayClickEvents {
+                    onReplayClickEvents(window, downEvent, event)
+                } else {
+                    DispatchQueue.main.async { [weak self, weak window] in
+                        guard let self, let window, self.window === window else { return }
+                        self.replayDeferredClick(downEvent: downEvent, upEvent: event, in: window)
+                    }
+                }
+            }
+            return nil
 
         default:
             return event
         }
+    }
+
+    private func replayDeferredClick(downEvent: NSEvent, upEvent: NSEvent, in window: NSWindow) {
+        isReplayingDeferredClick = true
+        defer { isReplayingDeferredClick = false }
+        window.sendEvent(downEvent)
+        window.sendEvent(upEvent)
     }
 }
 

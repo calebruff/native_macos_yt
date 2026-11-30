@@ -1109,4 +1109,100 @@ struct ReviewRegressionTests {
         webView.scrollWheel(with: scrollEvent)
         #expect(scrollView.forwardedScrollCount == 1)
     }
+
+    @Test("PiP drag swallows mouse events so video does not pause, while short clicks replay and controls/edges pass through")
+    func pipDragSwallowsMouseEventsWithoutPausingAndReplaysShortClicks() throws {
+        let _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 480, height: 270),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let container = PlayerContainerNSView(frame: NSRect(x: 0, y: 0, width: 480, height: 270))
+        let webView = PlayerWKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 270), configuration: WKWebViewConfiguration())
+        window.contentView = container
+        container.attach(webView: webView)
+        container.layoutSubtreeIfNeeded()
+        webView.isInPictureInPicture = true
+
+        var draggedDownEvents: [NSEvent] = []
+        var replayedClicks: [(down: NSEvent, up: NSEvent)] = []
+        webView.onPerformWindowDrag = { _, downEvent in
+            draggedDownEvents.append(downEvent)
+        }
+        webView.onReplayClickEvents = { _, downEvent, upEvent in
+            replayedClicks.append((downEvent, upEvent))
+        }
+
+        func makeMouseEvent(
+            _ type: NSEvent.EventType,
+            point: NSPoint,
+            timestamp: TimeInterval,
+            eventNumber: Int,
+            clickCount: Int = 1
+        ) throws -> NSEvent {
+            try #require(
+                NSEvent.mouseEvent(
+                    with: type,
+                    location: point,
+                    modifierFlags: [],
+                    timestamp: timestamp,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: eventNumber,
+                    clickCount: clickCount,
+                    pressure: type == .leftMouseUp ? 0 : 1
+                )
+            )
+        }
+
+        // 1. Drag gesture inside PiP video area must swallow down/drag/up and invoke window drag.
+        let dragDown = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 240, y: 150), timestamp: 10.0, eventNumber: 1)
+        let smallDrag = try makeMouseEvent(.leftMouseDragged, point: NSPoint(x: 241, y: 150), timestamp: 10.02, eventNumber: 1)
+        let thresholdDrag = try makeMouseEvent(.leftMouseDragged, point: NSPoint(x: 246, y: 150), timestamp: 10.05, eventNumber: 1)
+        let dragUp = try makeMouseEvent(.leftMouseUp, point: NSPoint(x: 246, y: 150), timestamp: 10.20, eventNumber: 1)
+
+        #expect(webView.handleLocalEvent(dragDown) == nil)
+        #expect(webView.handleLocalEvent(smallDrag) == nil)
+        #expect(draggedDownEvents.isEmpty)
+        #expect(webView.handleLocalEvent(thresholdDrag) == nil)
+        #expect(draggedDownEvents.count == 1)
+        #expect(draggedDownEvents[0] === dragDown)
+        #expect(webView.handleLocalEvent(dragUp) == nil)
+        #expect(replayedClicks.isEmpty)
+
+        // 2. Short tap inside PiP video area must defer down/up and replay the click on mouseUp.
+        let tapDown = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 240, y: 150), timestamp: 20.0, eventNumber: 2)
+        let tapUp = try makeMouseEvent(.leftMouseUp, point: NSPoint(x: 240, y: 150), timestamp: 20.12, eventNumber: 2)
+
+        #expect(webView.handleLocalEvent(tapDown) == nil)
+        #expect(replayedClicks.isEmpty)
+        #expect(webView.handleLocalEvent(tapUp) == nil)
+        #expect(draggedDownEvents.count == 1)
+        #expect(replayedClicks.count == 1)
+        #expect(replayedClicks[0].down === tapDown)
+        #expect(replayedClicks[0].up === tapUp)
+
+        // 3. Long press without dragging does not drag and does not toggle playback on release.
+        let holdDown = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 240, y: 150), timestamp: 30.0, eventNumber: 3)
+        let holdUp = try makeMouseEvent(.leftMouseUp, point: NSPoint(x: 240, y: 150), timestamp: 30.6, eventNumber: 3)
+        #expect(webView.handleLocalEvent(holdDown) == nil)
+        #expect(webView.handleLocalEvent(holdUp) == nil)
+        #expect(draggedDownEvents.count == 1)
+        #expect(replayedClicks.count == 1)
+
+        // 4. Bottom controls (bottomY <= 54) and left/right resize margins (<= 10) pass through directly.
+        let bottomControlDown = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 240, y: 24), timestamp: 40.0, eventNumber: 4)
+        let leftEdgeDown = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 4, y: 150), timestamp: 41.0, eventNumber: 5)
+        let rightEdgeDown = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 476, y: 150), timestamp: 42.0, eventNumber: 6)
+        #expect(webView.handleLocalEvent(bottomControlDown) === bottomControlDown)
+        #expect(webView.handleLocalEvent(leftEdgeDown) === leftEdgeDown)
+        #expect(webView.handleLocalEvent(rightEdgeDown) === rightEdgeDown)
+
+        // 5. Non-PiP inline mode passes mouseDown straight through.
+        webView.isInPictureInPicture = false
+        let inlineDown = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 240, y: 150), timestamp: 50.0, eventNumber: 7)
+        #expect(webView.handleLocalEvent(inlineDown) === inlineDown)
+    }
 }

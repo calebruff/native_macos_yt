@@ -202,12 +202,19 @@ private final class PiPContentNSView: NSView {
 }
 
 @MainActor
+private final class NonInteractiveView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+@MainActor
 private final class PiPHoverBarNSView: NSView {
     var onRestore: (@MainActor () -> Void)?
     var onClose: (@MainActor () -> Void)?
 
     private let gradientLayer = CAGradientLayer()
-    private let gripView = NSView()
+    private let gripView = NonInteractiveView()
     private let restoreButton = FirstMouseButton()
     private let closeButton = FirstMouseButton()
 
