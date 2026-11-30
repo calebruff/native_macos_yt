@@ -14,11 +14,28 @@ public enum AppUpdateState: Equatable, Sendable {
     case failed(String)
 }
 
+public struct CodesignDetails: Equatable, Sendable {
+    public let signature: String?
+    public let teamIdentifier: String?
+
+    public var isAdHoc: Bool {
+        signature?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "adhoc"
+    }
+
+    public init(signature: String?, teamIdentifier: String?) {
+        self.signature = signature
+        self.teamIdentifier = teamIdentifier
+    }
+}
+
 public protocol AppUpdateInstaller: Sendable {
     func prepareReplacementBundle(
         downloadedFileURL: URL,
         workDirectoryURL: URL,
-        expectedBundleIdentifier: String
+        expectedBundleIdentifier: String,
+        expectedVersion: SemanticVersion,
+        expectedTeamIdentifier: String?,
+        hasVerifiedEd25519Signature: Bool
     ) async throws -> URL
 
     func launchReplaceAndRelaunch(
@@ -35,7 +52,10 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
     public func prepareReplacementBundle(
         downloadedFileURL: URL,
         workDirectoryURL: URL,
-        expectedBundleIdentifier: String
+        expectedBundleIdentifier: String,
+        expectedVersion: SemanticVersion,
+        expectedTeamIdentifier: String?,
+        hasVerifiedEd25519Signature: Bool
     ) async throws -> URL {
         let ext = downloadedFileURL.pathExtension.lowercased()
         let stagedAppURL = workDirectoryURL.appendingPathComponent("Vela.app", isDirectory: true)
@@ -50,7 +70,13 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
             throw AppUpdateError.extractionFailed("Неподдерживаемый формат файла: .\(ext)")
         }
 
-        try await validateBundle(at: stagedAppURL, expectedBundleIdentifier: expectedBundleIdentifier)
+        try await validateBundle(
+            at: stagedAppURL,
+            expectedBundleIdentifier: expectedBundleIdentifier,
+            expectedVersion: expectedVersion,
+            expectedTeamIdentifier: expectedTeamIdentifier,
+            hasVerifiedEd25519Signature: hasVerifiedEd25519Signature
+        )
         return stagedAppURL
     }
 
@@ -103,6 +129,7 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
         GRACE_TICKS="${VELA_UPDATE_GRACE_TICKS:-50}"
         TERM_TICKS="${VELA_UPDATE_TERM_TICKS:-30}"
         KILL_TICKS="${VELA_UPDATE_KILL_TICKS:-20}"
+        LAUNCH_TICKS="${VELA_UPDATE_LAUNCH_TICKS:-80}"
 
         wait_for_exit() {
             max_ticks="$1"
@@ -127,28 +154,77 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
             fi
         fi
 
+        NEW_APP="${TARGET_APP}.vela-new.$$"
         BACKUP_APP="${TARGET_APP}.vela-backup.$$"
-        /bin/rm -rf "$BACKUP_APP"
-        if [ -e "$TARGET_APP" ]; then
-            /bin/mv "$TARGET_APP" "$BACKUP_APP"
-        fi
+        FAILED_APP="${TARGET_APP}.vela-failed.$$"
+        LAUNCH_MARKER="$WORK_DIR/launch.ok"
 
-        if /usr/bin/ditto "$STAGED_APP" "$TARGET_APP"; then
-            /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-            /bin/rm -rf "$BACKUP_APP" "$WORK_DIR"
-            if [ "${VELA_UPDATE_SKIP_OPEN:-0}" != "1" ]; then
-                /bin/sleep 0.2
-                /usr/bin/open -n "$TARGET_APP"
-            fi
-            exit 0
-        else
-            /bin/rm -rf "$TARGET_APP"
-            if [ -e "$BACKUP_APP" ]; then
-                /bin/mv "$BACKUP_APP" "$TARGET_APP" || true
-            fi
-            /bin/rm -rf "$WORK_DIR"
+        /bin/rm -rf "$NEW_APP" "$BACKUP_APP" "$FAILED_APP" "$LAUNCH_MARKER"
+
+        if ! /usr/bin/ditto "$STAGED_APP" "$NEW_APP"; then
+            /bin/rm -rf "$NEW_APP" "$WORK_DIR"
             exit 1
         fi
+        /usr/bin/xattr -dr com.apple.quarantine "$NEW_APP" 2>/dev/null || true
+
+        HAD_ORIGINAL=0
+        if [ -e "$TARGET_APP" ]; then
+            HAD_ORIGINAL=1
+            if ! /bin/mv "$TARGET_APP" "$BACKUP_APP"; then
+                /bin/rm -rf "$NEW_APP" "$WORK_DIR"
+                exit 1
+            fi
+        fi
+
+        rollback_to_backup() {
+            /bin/rm -rf "$FAILED_APP"
+            if [ -e "$TARGET_APP" ]; then
+                /bin/mv "$TARGET_APP" "$FAILED_APP" 2>/dev/null || /bin/rm -rf "$TARGET_APP" || true
+            fi
+            if [ "$HAD_ORIGINAL" -eq 1 ] && [ -e "$BACKUP_APP" ]; then
+                /bin/mv "$BACKUP_APP" "$TARGET_APP" || true
+            fi
+            /bin/rm -rf "$FAILED_APP" "$NEW_APP" "$WORK_DIR"
+        }
+
+        if ! /bin/mv "$NEW_APP" "$TARGET_APP"; then
+            rollback_to_backup
+            exit 1
+        fi
+
+        if [ "${VELA_UPDATE_SKIP_OPEN:-0}" != "1" ]; then
+            /bin/sleep 0.2
+            if [ -n "${VELA_UPDATE_LAUNCH_CMD:-}" ]; then
+                if ! "$VELA_UPDATE_LAUNCH_CMD" "$TARGET_APP" "$LAUNCH_MARKER"; then
+                    rollback_to_backup
+                    exit 1
+                fi
+            else
+                if ! /usr/bin/open -n "$TARGET_APP" --args --vela-update-marker "$LAUNCH_MARKER"; then
+                    rollback_to_backup
+                    exit 1
+                fi
+            fi
+
+            launched=0
+            j=0
+            while [ "$j" -lt "$LAUNCH_TICKS" ]; do
+                if [ -f "$LAUNCH_MARKER" ]; then
+                    launched=1
+                    break
+                fi
+                j=$((j + 1))
+                /bin/sleep 0.1
+            done
+
+            if [ "$launched" -ne 1 ]; then
+                rollback_to_backup
+                exit 1
+            fi
+        fi
+
+        /bin/rm -rf "$BACKUP_APP" "$WORK_DIR"
+        exit 0
         """
     }
 
@@ -256,7 +332,34 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
         return nil
     }
 
-    private func validateBundle(at appURL: URL, expectedBundleIdentifier: String) async throws {
+    public static func parseCodesignDetails(_ output: String) -> CodesignDetails {
+        var signature: String?
+        var teamIdentifier: String?
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("Signature=") {
+                let value = String(line.dropFirst("Signature=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty {
+                    signature = value
+                }
+            } else if line.hasPrefix("TeamIdentifier=") {
+                let value = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty && value.lowercased() != "not set" {
+                    teamIdentifier = value
+                }
+            }
+        }
+        return CodesignDetails(signature: signature, teamIdentifier: teamIdentifier)
+    }
+
+    public func validateBundle(
+        at appURL: URL,
+        expectedBundleIdentifier: String,
+        expectedVersion: SemanticVersion,
+        expectedTeamIdentifier: String?,
+        hasVerifiedEd25519Signature: Bool
+    ) async throws {
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard let dict = NSDictionary(contentsOf: plistURL) else {
             throw AppUpdateError.invalidAppBundle("Отсутствует Contents/Info.plist.")
@@ -264,6 +367,12 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
         guard let bundleID = dict["CFBundleIdentifier"] as? String,
               bundleID == expectedBundleIdentifier else {
             throw AppUpdateError.invalidAppBundle("CFBundleIdentifier не совпадает с \(expectedBundleIdentifier).")
+        }
+        guard let rawVersion = dict["CFBundleShortVersionString"] as? String,
+              let bundleVersion = SemanticVersion(rawVersion),
+              bundleVersion == expectedVersion else {
+            let actual = (dict["CFBundleShortVersionString"] as? String) ?? "не указана"
+            throw AppUpdateError.invalidAppBundle("Версия пакета (\(actual)) не совпадает с версией релиза (\(expectedVersion)).")
         }
         guard let executableName = dict["CFBundleExecutable"] as? String,
               !executableName.isEmpty else {
@@ -282,6 +391,36 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
             throw AppUpdateError.signatureVerificationFailed(
                 verifyResult.stderr.isEmpty ? "codesign вернул код \(verifyResult.exitCode)" : verifyResult.stderr
             )
+        }
+
+        let detailsResult = try await Self.runProcess(
+            executablePath: "/usr/bin/codesign",
+            arguments: ["-dv", "--verbose=4", appURL.path]
+        )
+        guard detailsResult.exitCode == 0 else {
+            throw AppUpdateError.signatureVerificationFailed(
+                detailsResult.stderr.isEmpty ? "codesign -dv вернул код \(detailsResult.exitCode)" : detailsResult.stderr
+            )
+        }
+
+        let details = Self.parseCodesignDetails(detailsResult.stderr)
+        let cleanedTeam = expectedTeamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasPinnedTeam = (cleanedTeam?.isEmpty == false)
+
+        if !hasVerifiedEd25519Signature {
+            guard hasPinnedTeam,
+                  !details.isAdHoc,
+                  details.teamIdentifier == cleanedTeam else {
+                throw AppUpdateError.untrustedPublisher(
+                    "Не удалось подтвердить издателя обновления (Signature=\(details.signature ?? "unknown"), TeamIdentifier=\(details.teamIdentifier ?? "not set"))."
+                )
+            }
+        } else if hasPinnedTeam {
+            guard !details.isAdHoc, details.teamIdentifier == cleanedTeam else {
+                throw AppUpdateError.untrustedPublisher(
+                    "TeamIdentifier пакета (\(details.teamIdentifier ?? "not set")) не совпадает с ожидаемым (\(cleanedTeam ?? ""))."
+                )
+            }
         }
     }
 
@@ -316,6 +455,8 @@ public final class AppUpdateManager {
 
     public let currentVersion: String
     public let bundleIdentifier: String
+    public let pinnedUpdatePublicKeyBase64: String?
+    public let pinnedTeamIdentifier: String?
 
     @ObservationIgnored public var onWillRestartForUpdate: (@MainActor () -> Void)?
 
@@ -347,6 +488,8 @@ public final class AppUpdateManager {
         currentVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0",
         bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "app.vela.macos",
         includePrereleases: Bool = true,
+        pinnedUpdatePublicKeyBase64: String? = Bundle.main.infoDictionary?["VelaUpdatePublicKey"] as? String,
+        pinnedTeamIdentifier: String? = Bundle.main.infoDictionary?["VelaUpdateTeamIdentifier"] as? String,
         targetAppURLProvider: @escaping @Sendable () -> URL = { Bundle.main.bundleURL },
         terminateApp: @escaping @MainActor () -> Void = { AppUpdateManager.defaultTerminateForUpdate() }
     ) {
@@ -355,6 +498,8 @@ public final class AppUpdateManager {
         self.currentVersion = currentVersion
         self.bundleIdentifier = bundleIdentifier
         self.includePrereleases = includePrereleases
+        self.pinnedUpdatePublicKeyBase64 = pinnedUpdatePublicKeyBase64
+        self.pinnedTeamIdentifier = pinnedTeamIdentifier
         self.targetAppURLProvider = targetAppURLProvider
         self.terminateApp = terminateApp
     }
@@ -383,17 +528,31 @@ public final class AppUpdateManager {
                 }
             }
             do {
-                let latest = try await service.fetchLatestRelease(includePrereleases: includePre)
-                guard !Task.isCancelled else { return }
+                let lookup = try await service.fetchLatestReleaseLookup(includePrereleases: includePre)
+                guard !Task.isCancelled, self.activeTaskID == taskID else { return }
 
-                if let latest, latest.version > currentSemVer {
-                    self.state = .available(latest)
-                } else {
+                switch lookup {
+                case .release(let latest):
+                    if latest.version > currentSemVer {
+                        self.state = .available(latest)
+                    } else {
+                        self.state = .upToDate(currentVersion: currentVerString)
+                    }
+                case .noCompatibleAsset(let tagName, let version, _):
+                    if version > currentSemVer {
+                        self.state = .failed(
+                            "Доступен релиз \(tagName), но в нём нет совместимого установщика (.dmg или .zip) для вашей архитектуры Mac."
+                        )
+                    } else {
+                        self.state = .upToDate(currentVersion: currentVerString)
+                    }
+                case .none:
                     self.state = .upToDate(currentVersion: currentVerString)
                 }
             } catch is CancellationError {
                 return
             } catch {
+                guard self.activeTaskID == taskID else { return }
                 self.state = .failed(error.localizedDescription)
             }
         }
@@ -438,15 +597,19 @@ public final class AppUpdateManager {
                     expectedBytes: release.assetSizeBytes
                 ) { [weak self] progress in
                     Task { @MainActor [weak self] in
-                        guard let self, case .downloading(let currentRelease, _) = self.state,
+                        guard let self,
+                              self.activeTaskID == taskID,
+                              case .downloading(let currentRelease, _) = self.state,
                               currentRelease.tagName == release.tagName else {
                             return
                         }
                         self.state = .downloading(release, progress: progress)
                     }
                 }
-                guard !Task.isCancelled else {
-                    self.state = .available(release)
+                guard !Task.isCancelled, self.activeTaskID == taskID else {
+                    if self.activeTaskID == taskID {
+                        self.state = .available(release)
+                    }
                     return
                 }
 
@@ -457,14 +620,51 @@ public final class AppUpdateManager {
                     }
                 }
 
+                let cleanedKey = pinnedUpdatePublicKeyBase64?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanedTeam = pinnedTeamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasPinnedKey = (cleanedKey?.isEmpty == false)
+                let hasPinnedTeam = (cleanedTeam?.isEmpty == false)
+
+                guard hasPinnedKey || hasPinnedTeam else {
+                    throw AppUpdateError.untrustedPublisher(
+                        "Клиент не содержит закреплённого ключа издателя (VelaUpdatePublicKey / VelaUpdateTeamIdentifier)."
+                    )
+                }
+
+                var hasVerifiedEd25519 = false
+                if let pinnedKey = cleanedKey, !pinnedKey.isEmpty {
+                    self.state = .installing(release, stage: "Проверка подписи издателя…")
+                    if let signature = release.expectedEd25519Signature {
+                        guard GitHubReleaseUpdateClient.verifyEd25519Signature(
+                            signature,
+                            publicKeyBase64: pinnedKey,
+                            sha256Hex: actualSHA256
+                        ) else {
+                            throw AppUpdateError.untrustedPublisher(
+                                "Цифровая подпись издателя (Ed25519) для \(release.assetName) недействительна."
+                            )
+                        }
+                        hasVerifiedEd25519 = true
+                    } else if !hasPinnedTeam {
+                        throw AppUpdateError.untrustedPublisher(
+                            "Релиз не содержит криптографической подписи Ed25519 для \(release.assetName)."
+                        )
+                    }
+                }
+
                 self.state = .installing(release, stage: "Подготовка Vela.app…")
                 let stagedAppURL = try await installer.prepareReplacementBundle(
                     downloadedFileURL: downloadedURL,
                     workDirectoryURL: workDir,
-                    expectedBundleIdentifier: bundleIdentifier
+                    expectedBundleIdentifier: bundleIdentifier,
+                    expectedVersion: release.version,
+                    expectedTeamIdentifier: hasPinnedTeam ? cleanedTeam : nil,
+                    hasVerifiedEd25519Signature: hasVerifiedEd25519
                 )
-                guard !Task.isCancelled else {
-                    self.state = .available(release)
+                guard !Task.isCancelled, self.activeTaskID == taskID else {
+                    if self.activeTaskID == taskID {
+                        self.state = .available(release)
+                    }
                     return
                 }
 
@@ -482,8 +682,10 @@ public final class AppUpdateManager {
                 self.isShowingSheet = false
                 self.terminateApp()
             } catch is CancellationError {
+                guard self.activeTaskID == taskID else { return }
                 self.state = .available(release)
             } catch {
+                guard self.activeTaskID == taskID else { return }
                 self.state = .failed(error.localizedDescription)
             }
         }
@@ -521,6 +723,37 @@ public final class AppUpdateManager {
             return .destinationNotWritable("Нет прав на запись в \(parentURL.path). Переместите Vela.app в папку «Программы».")
         }
         return nil
+    }
+
+    public static func writeUpdateLaunchMarkerIfRequested(
+        arguments: [String] = CommandLine.arguments,
+        allowedTempDirectories: [URL]? = nil
+    ) {
+        guard let flagIndex = arguments.firstIndex(of: "--vela-update-marker"),
+              arguments.indices.contains(flagIndex + 1) else {
+            return
+        }
+        let rawPath = arguments[flagIndex + 1]
+        let markerURL = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL
+        guard markerURL.lastPathComponent == "launch.ok" else { return }
+
+        let tempRoots = (allowedTempDirectories ?? [
+            FileManager.default.temporaryDirectory,
+            URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true),
+            URL(fileURLWithPath: "/tmp", isDirectory: true),
+            URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        ]).map { url -> String in
+            let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+            return path.hasSuffix("/") ? path : path + "/"
+        }
+
+        let markerPath = markerURL.path
+        guard tempRoots.contains(where: { markerPath.hasPrefix($0) }) else {
+            return
+        }
+        let parentDir = markerURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        try? Data("ok\n".utf8).write(to: markerURL, options: .atomic)
     }
 
     @MainActor

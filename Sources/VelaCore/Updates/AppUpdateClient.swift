@@ -104,6 +104,25 @@ public struct SemanticVersion: Comparable, Hashable, Sendable, CustomStringConve
     }
 }
 
+public enum UpdateArchitecture: String, Equatable, Sendable {
+    case arm64
+    case x86_64
+
+    public static var current: UpdateArchitecture {
+        #if arch(arm64)
+        return .arm64
+        #else
+        return .x86_64
+        #endif
+    }
+}
+
+public enum AppReleaseLookup: Equatable, Sendable {
+    case release(AppReleaseInfo)
+    case noCompatibleAsset(tagName: String, version: SemanticVersion, htmlURL: URL)
+    case none
+}
+
 public struct AppReleaseInfo: Equatable, Sendable {
     public let tagName: String
     public let version: SemanticVersion
@@ -116,6 +135,7 @@ public struct AppReleaseInfo: Equatable, Sendable {
     public let assetDownloadURL: URL
     public let assetSizeBytes: Int64
     public let expectedSHA256: String?
+    public let expectedEd25519Signature: String?
 
     public init(
         tagName: String,
@@ -128,7 +148,8 @@ public struct AppReleaseInfo: Equatable, Sendable {
         assetName: String,
         assetDownloadURL: URL,
         assetSizeBytes: Int64,
-        expectedSHA256: String?
+        expectedSHA256: String?,
+        expectedEd25519Signature: String? = nil
     ) {
         self.tagName = tagName
         self.version = version
@@ -141,6 +162,7 @@ public struct AppReleaseInfo: Equatable, Sendable {
         self.assetDownloadURL = assetDownloadURL
         self.assetSizeBytes = assetSizeBytes
         self.expectedSHA256 = expectedSHA256
+        self.expectedEd25519Signature = expectedEd25519Signature
     }
 }
 
@@ -149,6 +171,7 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
     case httpError(Int)
     case noCompatibleAsset
     case untrustedDownloadURL
+    case untrustedPublisher(String)
     case checksumMismatch(expected: String, actual: String)
     case notRunningFromAppBundle
     case destinationNotWritable(String)
@@ -172,6 +195,8 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
             return "В релизе на GitHub не найден подходящий файл (.dmg или .zip)."
         case .untrustedDownloadURL:
             return "Ссылка на загрузку обновления не принадлежит доверенному домену GitHub."
+        case .untrustedPublisher(let detail):
+            return detail
         case .checksumMismatch(let expected, let actual):
             return "Контрольная сумма SHA-256 не совпала (ожидалось \(expected.prefix(12))…, получено \(actual.prefix(12))…)."
         case .notRunningFromAppBundle:
@@ -195,6 +220,7 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
 public protocol AppUpdateService: Sendable {
     var releasesPageURL: URL { get }
     func fetchLatestRelease(includePrereleases: Bool) async throws -> AppReleaseInfo?
+    func fetchLatestReleaseLookup(includePrereleases: Bool) async throws -> AppReleaseLookup
     func downloadAsset(
         from url: URL,
         destinationDirectory: URL,
@@ -202,6 +228,15 @@ public protocol AppUpdateService: Sendable {
         expectedBytes: Int64,
         onProgress: @escaping @Sendable (Double?) -> Void
     ) async throws -> (fileURL: URL, sha256Hex: String)
+}
+
+public extension AppUpdateService {
+    func fetchLatestReleaseLookup(includePrereleases: Bool) async throws -> AppReleaseLookup {
+        if let release = try await fetchLatestRelease(includePrereleases: includePrereleases) {
+            return .release(release)
+        }
+        return .none
+    }
 }
 
 public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
@@ -230,6 +265,15 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
     }
 
     public func fetchLatestRelease(includePrereleases: Bool) async throws -> AppReleaseInfo? {
+        switch try await fetchLatestReleaseLookup(includePrereleases: includePrereleases) {
+        case .release(let release):
+            return release
+        case .noCompatibleAsset, .none:
+            return nil
+        }
+    }
+
+    public func fetchLatestReleaseLookup(includePrereleases: Bool) async throws -> AppReleaseLookup {
         guard let apiURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=10") else {
             throw AppUpdateError.invalidResponse
         }
@@ -255,8 +299,11 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
             throw AppUpdateError.httpError(http.statusCode)
         }
 
-        let releases = try Self.parseReleases(from: data, includePrereleases: includePrereleases)
-        return releases.first
+        return try Self.inspectLatestRelease(
+            from: data,
+            includePrereleases: includePrereleases,
+            preferredArchitecture: .current
+        )
     }
 
     public func downloadAsset(
@@ -304,7 +351,37 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         return (savedURL, hash)
     }
 
-    public static func parseReleases(from data: Data, includePrereleases: Bool = true) throws -> [AppReleaseInfo] {
+    public static func inspectLatestRelease(
+        from data: Data,
+        includePrereleases: Bool = true,
+        preferredArchitecture: UpdateArchitecture = .current
+    ) throws -> AppReleaseLookup {
+        let candidates = try decodeValidReleases(from: data, includePrereleases: includePrereleases)
+        guard let top = candidates.first else {
+            return .none
+        }
+        if let info = makeReleaseInfo(from: top, preferredArchitecture: preferredArchitecture) {
+            return .release(info)
+        }
+        return .noCompatibleAsset(tagName: top.raw.tagName, version: top.version, htmlURL: top.htmlURL)
+    }
+
+    public static func parseReleases(
+        from data: Data,
+        includePrereleases: Bool = true,
+        preferredArchitecture: UpdateArchitecture = .current
+    ) throws -> [AppReleaseInfo] {
+        let candidates = try decodeValidReleases(from: data, includePrereleases: includePrereleases)
+        return candidates.compactMap { makeReleaseInfo(from: $0, preferredArchitecture: preferredArchitecture) }
+    }
+
+    private struct CandidateRelease {
+        let raw: RawRelease
+        let version: SemanticVersion
+        let htmlURL: URL
+    }
+
+    private static func decodeValidReleases(from data: Data, includePrereleases: Bool) throws -> [CandidateRelease] {
         let rawReleases: [RawRelease]
         do {
             rawReleases = try JSONDecoder().decode([RawRelease].self, from: data)
@@ -312,55 +389,65 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
             throw AppUpdateError.invalidResponse
         }
 
-        let isoWithFraction = ISO8601DateFormatter()
-        isoWithFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoPlain = ISO8601DateFormatter()
-        isoPlain.formatOptions = [.withInternetDateTime]
-
-        var parsed: [AppReleaseInfo] = []
+        var candidates: [CandidateRelease] = []
         for raw in rawReleases {
             if raw.draft { continue }
             if raw.prerelease && !includePrereleases { continue }
             guard let version = SemanticVersion(raw.tagName) else { continue }
             guard let htmlURL = URL(string: raw.htmlURL), isAllowedReleaseURL(htmlURL) else { continue }
+            candidates.append(CandidateRelease(raw: raw, version: version, htmlURL: htmlURL))
+        }
+        return candidates.sorted { $0.version > $1.version }
+    }
 
-            let chosenAsset = pickBestAsset(from: raw.assets)
-            guard let asset = chosenAsset,
-                  let downloadURL = URL(string: asset.browserDownloadURL),
-                  isAllowedReleaseURL(downloadURL) else {
-                continue
-            }
-
-            let publishedDate: Date? = raw.publishedAt.flatMap {
-                isoWithFraction.date(from: $0) ?? isoPlain.date(from: $0)
-            }
-            let rawTitle = (raw.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let title = rawTitle.isEmpty ? raw.tagName : rawTitle
-            let notes = (raw.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let expectedHash = extractSHA256(
-                fromDigest: asset.digest,
-                releaseBody: raw.body,
-                assetName: asset.name
-            )
-
-            parsed.append(
-                AppReleaseInfo(
-                    tagName: raw.tagName,
-                    version: version,
-                    title: title,
-                    notes: notes,
-                    isPrerelease: raw.prerelease,
-                    publishedAt: publishedDate,
-                    htmlURL: htmlURL,
-                    assetName: asset.name,
-                    assetDownloadURL: downloadURL,
-                    assetSizeBytes: asset.size,
-                    expectedSHA256: expectedHash
-                )
-            )
+    private static func makeReleaseInfo(
+        from candidate: CandidateRelease,
+        preferredArchitecture: UpdateArchitecture
+    ) -> AppReleaseInfo? {
+        let trustedAssets = candidate.raw.assets.filter { asset in
+            guard let url = URL(string: asset.browserDownloadURL) else { return false }
+            return isAllowedReleaseURL(url)
+        }
+        guard let asset = pickBestAsset(from: trustedAssets, preferredArchitecture: preferredArchitecture),
+              let downloadURL = URL(string: asset.browserDownloadURL) else {
+            return nil
         }
 
-        return parsed.sorted { $0.version > $1.version }
+        let isoWithFraction = ISO8601DateFormatter()
+        isoWithFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+
+        let publishedDate: Date? = candidate.raw.publishedAt.flatMap {
+            isoWithFraction.date(from: $0) ?? isoPlain.date(from: $0)
+        }
+        let rawTitle = (candidate.raw.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.isEmpty ? candidate.raw.tagName : rawTitle
+        let notes = (candidate.raw.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedHash = extractSHA256(
+            fromDigest: asset.digest,
+            releaseBody: candidate.raw.body,
+            assetName: asset.name
+        )
+        let expectedSig = extractEd25519Signature(
+            fromReleaseBody: candidate.raw.body,
+            assetName: asset.name
+        )
+
+        return AppReleaseInfo(
+            tagName: candidate.raw.tagName,
+            version: candidate.version,
+            title: title,
+            notes: notes,
+            isPrerelease: candidate.raw.prerelease,
+            publishedAt: publishedDate,
+            htmlURL: candidate.htmlURL,
+            assetName: asset.name,
+            assetDownloadURL: downloadURL,
+            assetSizeBytes: asset.size,
+            expectedSHA256: expectedHash,
+            expectedEd25519Signature: expectedSig
+        )
     }
 
     public static func isAllowedReleaseURL(_ url: URL) -> Bool {
@@ -398,25 +485,63 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
             return nil
         }
 
-        var fallbackMatch: String?
-        let lines = releaseBody.components(separatedBy: .newlines)
-        for line in lines {
+        return findAssetBoundValue(in: releaseBody, assetName: assetName) { line in
             let range = NSRange(line.startIndex..<line.endIndex, in: line)
             guard let match = regex.firstMatch(in: line, range: range),
                   match.numberOfRanges > 1,
                   let captureRange = Range(match.range(at: 1), in: line) else {
-                continue
+                return nil
             }
-            let hex = String(line[captureRange]).lowercased()
-            if fallbackMatch == nil {
-                fallbackMatch = hex
-            }
-            let lowerLine = line.lowercased()
-            if lowerLine.contains(assetName.lowercased()) || lowerLine.contains("sha-256") || lowerLine.contains("sha256") {
-                return hex
-            }
+            return String(line[captureRange]).lowercased()
         }
-        return fallbackMatch
+    }
+
+    public static func extractEd25519Signature(
+        fromReleaseBody releaseBody: String?,
+        assetName: String
+    ) -> String? {
+        guard let releaseBody, !releaseBody.isEmpty else { return nil }
+        guard let regex = try? NSRegularExpression(pattern: "ed25519:([A-Za-z0-9+/=]{80,100})") else {
+            return nil
+        }
+
+        return findAssetBoundValue(in: releaseBody, assetName: assetName) { line in
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            guard let match = regex.firstMatch(in: line, range: range),
+                  match.numberOfRanges > 1,
+                  let captureRange = Range(match.range(at: 1), in: line) else {
+                return nil
+            }
+            let base64 = String(line[captureRange])
+            guard let decoded = Data(base64Encoded: base64), decoded.count == 64 else {
+                return nil
+            }
+            return base64
+        }
+    }
+
+    public static func ed25519SignaturePayload(sha256Hex: String) -> Data {
+        Data("vela-update-v1:\(sha256Hex.lowercased())".utf8)
+    }
+
+    public static func verifyEd25519Signature(
+        _ signatureBase64: String,
+        publicKeyBase64: String,
+        sha256Hex: String
+    ) -> Bool {
+        var cleanedSig = signatureBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanedSig.lowercased().hasPrefix("ed25519:") {
+            cleanedSig = String(cleanedSig.dropFirst("ed25519:".count))
+        }
+        let cleanedKey = publicKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isHex64(sha256Hex),
+              let sigData = Data(base64Encoded: cleanedSig),
+              sigData.count == 64,
+              let keyData = Data(base64Encoded: cleanedKey),
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData) else {
+            return false
+        }
+        return publicKey.isValidSignature(sigData, for: ed25519SignaturePayload(sha256Hex: sha256Hex))
     }
 
     public static func sha256Hex(ofFileAt url: URL) throws -> String {
@@ -432,11 +557,142 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func pickBestAsset(from assets: [RawAsset]) -> RawAsset? {
-        if let dmg = assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }) {
-            return dmg
+    private enum AssetArchClassification {
+        case arm64
+        case x86_64
+        case universal
+    }
+
+    private static func pickBestAsset(
+        from assets: [RawAsset],
+        preferredArchitecture: UpdateArchitecture
+    ) -> RawAsset? {
+        var bestAsset: RawAsset?
+        var bestScore = (-1, -1)
+
+        for asset in assets {
+            let lower = asset.name.lowercased()
+            let formatScore: Int
+            if lower.hasSuffix(".dmg") {
+                formatScore = 2
+            } else if lower.hasSuffix(".zip") {
+                formatScore = 1
+            } else {
+                continue
+            }
+
+            let assetArch = classifyAssetArchitecture(filename: asset.name)
+            let archScore: Int
+            switch (assetArch, preferredArchitecture) {
+            case (.arm64, .arm64), (.x86_64, .x86_64):
+                archScore = 2
+            case (.universal, _):
+                archScore = 1
+            default:
+                continue
+            }
+
+            let score = (formatScore, archScore)
+            if score.0 > bestScore.0 || (score.0 == bestScore.0 && score.1 > bestScore.1) {
+                bestScore = score
+                bestAsset = asset
+            }
         }
-        return assets.first(where: { $0.name.lowercased().hasSuffix(".zip") })
+        return bestAsset
+    }
+
+    private static func classifyAssetArchitecture(filename: String) -> AssetArchClassification {
+        let lower = filename.lowercased()
+        let tokens = Set(lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+
+        let hasArm64 = tokens.contains("arm64")
+            || tokens.contains("aarch64")
+            || tokens.contains("applesilicon")
+            || tokens.contains("silicon")
+            || lower.contains("apple-silicon")
+            || lower.contains("apple_silicon")
+
+        let hasX64 = lower.contains("x86_64")
+            || lower.contains("x86-64")
+            || tokens.contains("x64")
+            || tokens.contains("amd64")
+            || tokens.contains("intel")
+
+        let hasUniversal = tokens.contains("universal")
+
+        if (hasArm64 && hasX64) || hasUniversal {
+            return .universal
+        }
+        if hasArm64 {
+            return .arm64
+        }
+        if hasX64 {
+            return .x86_64
+        }
+        return .universal
+    }
+
+    private static func findAssetBoundValue(
+        in releaseBody: String,
+        assetName: String,
+        extract: (String) -> String?
+    ) -> String? {
+        let targetLower = assetName.lowercased()
+        let lines = releaseBody.components(separatedBy: .newlines)
+
+        var previousNonEmptyLine = ""
+        var unlabeledCandidates: [String] = []
+
+        for line in lines {
+            let header = previousNonEmptyLine
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            defer {
+                if !trimmed.isEmpty {
+                    previousNonEmptyLine = line
+                }
+            }
+
+            guard let value = extract(line) else {
+                continue
+            }
+
+            let lineMentions = mentionedAssetFilenames(in: line)
+            let headerMentions = mentionedAssetFilenames(in: header)
+
+            if lineMentions.contains(targetLower) {
+                return value
+            }
+            if lineMentions.isEmpty && headerMentions.contains(targetLower) {
+                return value
+            }
+            if lineMentions.isEmpty && headerMentions.isEmpty {
+                unlabeledCandidates.append(value)
+            }
+        }
+
+        let uniqueUnlabeled = Set(unlabeledCandidates)
+        if uniqueUnlabeled.count == 1 {
+            return unlabeledCandidates.first
+        }
+        return nil
+    }
+
+    private static func mentionedAssetFilenames(in text: String) -> Set<String> {
+        guard !text.isEmpty,
+              let regex = try? NSRegularExpression(
+                  pattern: "(?:[A-Za-z0-9._+-]+)\\.(?:dmg|zip|pkg|tar\\.gz|tgz|tar\\.xz|sig)(?![A-Za-z0-9_])",
+                  options: [.caseInsensitive]
+              ) else {
+            return []
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        var results: Set<String> = []
+        for match in regex.matches(in: text, range: range) {
+            if let swiftRange = Range(match.range, in: text) {
+                results.insert(String(text[swiftRange]).lowercased())
+            }
+        }
+        return results
     }
 
     private static func isHex64(_ value: String) -> Bool {

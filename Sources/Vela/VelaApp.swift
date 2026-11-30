@@ -7,6 +7,7 @@ final class VelaAppDelegate: NSObject, NSApplicationDelegate {
     weak var appState: AppState?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppUpdateManager.writeUpdateLaunchMarkerIfRequested()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }

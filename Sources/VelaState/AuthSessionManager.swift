@@ -106,8 +106,7 @@ public final class AuthSessionManager: AuthSessionProviding {
 
         let allCookies = await cookieStore.allCookies()
         for cookie in allCookies {
-            let domain = cookie.domain.lowercased()
-            if domain.contains("youtube.com") || domain.contains("google.com") || domain.contains("youtu.be") {
+            if Self.isAuthSessionCookieDomain(cookie.domain) {
                 await cookieStore.deleteCookie(cookie)
             }
         }
@@ -158,5 +157,20 @@ public final class AuthSessionManager: AuthSessionProviding {
             visitorData: matched.first(where: { $0.name == "VISITOR_INFO1_LIVE" })?.value,
             cookies: authCookies
         )
+    }
+
+    public static func isAuthSessionCookieDomain(_ rawDomain: String) -> Bool {
+        var normalized = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while normalized.hasPrefix(".") {
+            normalized.removeFirst()
+        }
+        while normalized.hasSuffix(".") {
+            normalized.removeLast()
+        }
+        guard !normalized.isEmpty else { return false }
+        let authBaseDomains = ["youtube.com", "google.com", "youtu.be"]
+        return authBaseDomains.contains { base in
+            normalized == base || normalized.hasSuffix(".\(base)")
+        }
     }
 }

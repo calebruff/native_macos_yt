@@ -152,4 +152,162 @@ struct AppUpdateTests {
         let expected = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
         #expect(actual == expected)
     }
+
+    @Test("extractSHA256 binds hashes strictly to matching asset filename without cross-matching other assets")
+    func sha256BindsStrictlyToAssetFilename() {
+        let zipHash = String(repeating: "1", count: 64)
+        let dmgHash = String(repeating: "2", count: 64)
+        let twoAssetNotes = """
+        ### Checksums
+        - `Vela-0.1.5.zip`: `\(zipHash)`
+        - `Vela-0.1.5.dmg`: `\(dmgHash)`
+        """
+
+        #expect(
+            GitHubReleaseUpdateClient.extractSHA256(
+                fromDigest: nil,
+                releaseBody: twoAssetNotes,
+                assetName: "Vela-0.1.5.dmg"
+            ) == dmgHash
+        )
+        #expect(
+            GitHubReleaseUpdateClient.extractSHA256(
+                fromDigest: nil,
+                releaseBody: twoAssetNotes,
+                assetName: "Vela-0.1.5.zip"
+            ) == zipHash
+        )
+
+        // When notes only publish the ZIP hash, DMG lookup must NOT inherit ZIP's SHA-256.
+        let zipOnlyNotes = "- `Vela-0.1.5.zip`: `\(zipHash)`"
+        #expect(
+            GitHubReleaseUpdateClient.extractSHA256(
+                fromDigest: nil,
+                releaseBody: zipOnlyNotes,
+                assetName: "Vela-0.1.5.dmg"
+            ) == nil
+        )
+
+        // Multiline unlabeled header without other asset filenames still matches unambiguously.
+        let singleUnlabeledNotes = "SHA-256:\n\(dmgHash)"
+        #expect(
+            GitHubReleaseUpdateClient.extractSHA256(
+                fromDigest: nil,
+                releaseBody: singleUnlabeledNotes,
+                assetName: "Vela-0.1.5.dmg"
+            ) == dmgHash
+        )
+    }
+
+    @Test("extractEd25519Signature binds to asset filename and verifies Ed25519 signature over SHA-256 payload")
+    func ed25519SignatureExtractionAndVerification() throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let publicBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
+        let dmgHash = String(repeating: "a", count: 64)
+        let zipHash = String(repeating: "b", count: 64)
+
+        let dmgSig = try privateKey.signature(for: GitHubReleaseUpdateClient.ed25519SignaturePayload(sha256Hex: dmgHash)).base64EncodedString()
+        let zipSig = try privateKey.signature(for: GitHubReleaseUpdateClient.ed25519SignaturePayload(sha256Hex: zipHash)).base64EncodedString()
+
+        let notes = """
+        - **SHA-256 (`Vela-0.1.2.zip`):** `\(zipHash)`
+        - **Signature (`Vela-0.1.2.zip`):** `ed25519:\(zipSig)`
+        - **SHA-256 (`Vela-0.1.2.dmg`):** `\(dmgHash)`
+        - **Signature (`Vela-0.1.2.dmg`):** `ed25519:\(dmgSig)`
+        """
+
+        let extracted = try #require(
+            GitHubReleaseUpdateClient.extractEd25519Signature(fromReleaseBody: notes, assetName: "Vela-0.1.2.dmg")
+        )
+        #expect(extracted == dmgSig)
+        #expect(GitHubReleaseUpdateClient.verifyEd25519Signature(extracted, publicKeyBase64: publicBase64, sha256Hex: dmgHash) == true)
+        #expect(GitHubReleaseUpdateClient.verifyEd25519Signature(extracted, publicKeyBase64: publicBase64, sha256Hex: zipHash) == false)
+
+        let otherKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+        #expect(GitHubReleaseUpdateClient.verifyEd25519Signature(extracted, publicKeyBase64: otherKey, sha256Hex: dmgHash) == false)
+    }
+
+    @Test("inspectLatestRelease distinguishes no-compatible-asset from up-to-date and prefers matching architecture")
+    func inspectLatestReleaseArchitectureAndNoCompatibleAsset() throws {
+        let json = """
+        [
+          {
+            "tag_name": "v0.3.0",
+            "name": "Future Release Without Mac Asset",
+            "body": "Notes only",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-11-30T12:00:00Z",
+            "html_url": "https://github.com/calebruff/native_macos_yt/releases/tag/v0.3.0",
+            "assets": [
+              {
+                "name": "Vela-0.3.0-x86_64.dmg",
+                "size": 1000,
+                "browser_download_url": "https://github.com/calebruff/native_macos_yt/releases/download/v0.3.0/Vela-0.3.0-x86_64.dmg",
+                "digest": null
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.2.0",
+            "name": "Universal + Arch Release",
+            "body": "Notes",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-11-29T12:00:00Z",
+            "html_url": "https://github.com/calebruff/native_macos_yt/releases/tag/v0.2.0",
+            "assets": [
+              {
+                "name": "Vela-0.2.0-universal.dmg",
+                "size": 4000,
+                "browser_download_url": "https://github.com/calebruff/native_macos_yt/releases/download/v0.2.0/Vela-0.2.0-universal.dmg",
+                "digest": null
+              },
+              {
+                "name": "Vela-0.2.0-arm64.dmg",
+                "size": 2500,
+                "browser_download_url": "https://github.com/calebruff/native_macos_yt/releases/download/v0.2.0/Vela-0.2.0-arm64.dmg",
+                "digest": null
+              },
+              {
+                "name": "Vela-0.2.0-x86_64.dmg",
+                "size": 2600,
+                "browser_download_url": "https://github.com/calebruff/native_macos_yt/releases/download/v0.2.0/Vela-0.2.0-x86_64.dmg",
+                "digest": null
+              }
+            ]
+          }
+        ]
+        """
+        let data = try #require(json.data(using: .utf8))
+
+        // On arm64, v0.3.0 has only x86_64 DMG -> must report .noCompatibleAsset rather than silently falling back or reporting up-to-date.
+        let armLookup = try GitHubReleaseUpdateClient.inspectLatestRelease(
+            from: data,
+            includePrereleases: true,
+            preferredArchitecture: .arm64
+        )
+        if case let .noCompatibleAsset(tag, version, _) = armLookup {
+            #expect(tag == "v0.3.0")
+            #expect(version == SemanticVersion("0.3.0"))
+        } else {
+            Issue.record("Expected .noCompatibleAsset for arm64 on x86_64-only v0.3.0, got \(armLookup)")
+        }
+
+        // On x86_64, v0.3.0 selects its x86_64 DMG.
+        let x64Lookup = try GitHubReleaseUpdateClient.inspectLatestRelease(
+            from: data,
+            includePrereleases: true,
+            preferredArchitecture: .x86_64
+        )
+        if case let .release(info) = x64Lookup {
+            #expect(info.assetName == "Vela-0.3.0-x86_64.dmg")
+        } else {
+            Issue.record("Expected .release for x86_64, got \(x64Lookup)")
+        }
+
+        // parseReleases picks exact arch DMG over universal DMG on arm64/x86_64.
+        let armParsed = try GitHubReleaseUpdateClient.parseReleases(from: data, includePrereleases: true, preferredArchitecture: .arm64)
+        #expect(armParsed.first?.assetName == "Vela-0.2.0-arm64.dmg")
+    }
 }

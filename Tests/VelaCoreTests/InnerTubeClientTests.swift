@@ -536,5 +536,19 @@ struct InnerTubeClientTests {
         await #expect(throws: InnerTubeError.self) {
             try await client.editWatchLater(videoId: "vid-fail", add: true)
         }
+
+        // HTTP 200 with HTML, empty payload, or JSON lacking STATUS_SUCCEEDED must fail instead of returning success.
+        for badPayload in [
+            Data("<html><body>Sign in</body></html>".utf8),
+            Data(),
+            Data("{}".utf8)
+        ] {
+            StubInnerTubeURLProtocol.Registry.shared.configure { _ in
+                (200, badPayload)
+            }
+            await #expect(throws: InnerTubeError.self) {
+                try await client.editWatchLater(videoId: "vid-html", add: true)
+            }
+        }
     }
 }

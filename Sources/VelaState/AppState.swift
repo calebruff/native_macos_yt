@@ -145,6 +145,11 @@ public final class AppState {
     @ObservationIgnored private var searchHistoryOwnerNamespace: String?
     @ObservationIgnored private var pendingWatchLaterDiskMergeNamespace: String?
     @ObservationIgnored private var watchLaterRemovedBeforeMergeIDs: Set<String> = []
+    @ObservationIgnored private var watchLaterMutationVersion: UInt64 = 0
+    @ObservationIgnored private var watchLaterLocalMutations: [String: (version: UInt64, saved: Bool)] = [:]
+    @ObservationIgnored private var pendingSearchHistoryDiskMergeNamespace: String?
+    @ObservationIgnored private var searchHistoryRemovedBeforeMergeQueries: Set<String> = []
+    @ObservationIgnored private var searchHistoryClearedBeforeMerge = false
     @ObservationIgnored private var sidebarMetadataTask: Task<(channels: [ChannelSummary]?, playlists: [PlaylistSummary]?, account: AccountInfo?, watchLaterPage: FeedPage?), Never>?
     @ObservationIgnored private var playlistRefreshTask: Task<[PlaylistSummary]?, Never>?
     @ObservationIgnored private var playlistThumbnailTasks: [String: Task<URL?, Never>] = [:]
@@ -250,6 +255,10 @@ public final class AppState {
         if auth.isAuthenticated, let namespace = currentCacheNamespace {
             await loadCachedAccountState(namespace: namespace, generation: generation)
             guard generation == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
+            if let source = selectedDestination.feedSource {
+                await feedStore(for: source).loadCachedSnapshotIfNeeded()
+                guard generation == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
+            }
         } else {
             resetPersonalAccountState()
         }
@@ -280,6 +289,10 @@ public final class AppState {
         if auth.isAuthenticated, let namespace = currentCacheNamespace {
             await loadCachedAccountState(namespace: namespace, generation: generation)
             guard generation == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
+            if let source = activeFeedSource {
+                await feedStore(for: source).loadCachedSnapshotIfNeeded()
+                guard generation == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
+            }
         }
 
         await innerTube.bootstrapClientContext()
@@ -327,8 +340,30 @@ public final class AppState {
 
         let cachedHistory = await snapshotCache.load(SearchHistory.self, key: "search_history", namespace: namespace)
         guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
-        searchHistory = cachedHistory ?? SearchHistory()
-        searchHistoryOwnerNamespace = namespace
+        if searchHistoryOwnerNamespace == namespace && pendingSearchHistoryDiskMergeNamespace == namespace {
+            searchHistory = Self.mergeDiskSearchHistory(
+                cached: cachedHistory,
+                current: searchHistory,
+                removedQueries: searchHistoryRemovedBeforeMergeQueries,
+                cleared: searchHistoryClearedBeforeMerge
+            )
+            pendingSearchHistoryDiskMergeNamespace = nil
+            searchHistoryRemovedBeforeMergeQueries.removeAll()
+            searchHistoryClearedBeforeMerge = false
+            persistSearchHistory(namespace: namespace, mergeDiskCache: false)
+        } else if searchHistoryOwnerNamespace == namespace && searchHistoryClearedBeforeMerge {
+            searchHistory = SearchHistory()
+            pendingSearchHistoryDiskMergeNamespace = nil
+            searchHistoryRemovedBeforeMergeQueries.removeAll()
+            searchHistoryClearedBeforeMerge = false
+            persistSearchHistory(namespace: namespace, mergeDiskCache: false)
+        } else {
+            pendingSearchHistoryDiskMergeNamespace = nil
+            searchHistoryRemovedBeforeMergeQueries.removeAll()
+            searchHistoryClearedBeforeMerge = false
+            searchHistory = cachedHistory ?? SearchHistory()
+            searchHistoryOwnerNamespace = namespace
+        }
 
         let cachedWatchLater = await snapshotCache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace)
         guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
@@ -336,6 +371,7 @@ public final class AppState {
         watchLaterSaveTask = nil
         pendingWatchLaterDiskMergeNamespace = nil
         watchLaterRemovedBeforeMergeIDs.removeAll()
+        watchLaterLocalMutations.removeAll()
         watchLaterVideoIDs = cachedWatchLater ?? []
         watchLaterOwnerNamespace = namespace
     }
@@ -344,6 +380,7 @@ public final class AppState {
         guard !isSigningOut, auth.isAuthenticated, !isLoadingSidebarMetadata else { return }
         let generation = sessionGeneration
         guard let namespace = currentCacheNamespace else { return }
+        let watchLaterMutationVersionAtStart = watchLaterMutationVersion
         isLoadingSidebarMetadata = true
 
         let client = innerTube
@@ -418,11 +455,22 @@ public final class AppState {
                     watchLaterOwnerNamespace = namespace
                 }
             }
+            for (videoId, mutation) in watchLaterLocalMutations where mutation.version > watchLaterMutationVersionAtStart {
+                if mutation.saved {
+                    watchLaterVideoIDs.insert(videoId)
+                } else {
+                    watchLaterVideoIDs.remove(videoId)
+                }
+            }
+            let appliedVersion = watchLaterMutationVersion
             watchLaterSaveTask?.cancel()
             watchLaterSaveTask = nil
             pendingWatchLaterDiskMergeNamespace = nil
             watchLaterRemovedBeforeMergeIDs.removeAll()
             await snapshotCache.save(watchLaterVideoIDs, key: "watch_later_ids", namespace: namespace)
+            if generation == sessionGeneration, currentCacheNamespace == namespace {
+                watchLaterLocalMutations = watchLaterLocalMutations.filter { $0.value.version > appliedVersion }
+            }
         }
         guard !isSigningOut,
               generation == sessionGeneration,
@@ -871,13 +919,21 @@ public final class AppState {
             clearSearch()
             return
         }
-        if searchHistoryOwnerNamespace != currentCacheNamespace {
+        let activeNamespace = currentCacheNamespace
+        let ownerChanged = (searchHistoryOwnerNamespace != activeNamespace)
+        if ownerChanged {
             searchHistory.clear()
-            searchHistoryOwnerNamespace = currentCacheNamespace
+            searchHistoryOwnerNamespace = activeNamespace
+            searchHistoryRemovedBeforeMergeQueries.removeAll()
+            searchHistoryClearedBeforeMerge = false
+        }
+        if ownerChanged || pendingSearchHistoryDiskMergeNamespace == activeNamespace {
+            searchHistoryRemovedBeforeMergeQueries.remove(trimmed)
+            searchHistoryClearedBeforeMerge = false
         }
         searchText = trimmed
         searchHistory.record(trimmed)
-        persistSearchHistory()
+        persistSearchHistory(namespace: activeNamespace, mergeDiskCache: ownerChanged)
 
         if !navigationPath.isEmpty {
             closeDetailStack()
@@ -891,39 +947,81 @@ public final class AppState {
     }
 
     public func removeSearchHistoryItem(_ query: String) {
-        if searchHistoryOwnerNamespace != currentCacheNamespace {
+        let activeNamespace = currentCacheNamespace
+        let ownerChanged = (searchHistoryOwnerNamespace != activeNamespace)
+        if ownerChanged {
             searchHistory.clear()
-            searchHistoryOwnerNamespace = currentCacheNamespace
-            searchHistorySaveTask?.cancel()
-            searchHistorySaveTask = nil
-            return
+            searchHistoryOwnerNamespace = activeNamespace
+            searchHistoryRemovedBeforeMergeQueries.removeAll()
+            searchHistoryClearedBeforeMerge = false
         }
         searchHistory.remove(query)
-        persistSearchHistory()
+        if ownerChanged || pendingSearchHistoryDiskMergeNamespace == activeNamespace {
+            searchHistoryRemovedBeforeMergeQueries.insert(query)
+        }
+        persistSearchHistory(namespace: activeNamespace, mergeDiskCache: ownerChanged)
     }
 
     public func clearSearchHistory() {
-        if searchHistoryOwnerNamespace != currentCacheNamespace {
-            searchHistory.clear()
-            searchHistoryOwnerNamespace = currentCacheNamespace
-            searchHistorySaveTask?.cancel()
-            searchHistorySaveTask = nil
-            return
-        }
+        let activeNamespace = currentCacheNamespace
         searchHistory.clear()
-        persistSearchHistory()
+        searchHistoryOwnerNamespace = activeNamespace
+        pendingSearchHistoryDiskMergeNamespace = nil
+        searchHistoryRemovedBeforeMergeQueries.removeAll()
+        searchHistoryClearedBeforeMerge = (activeNamespace != nil)
+        persistSearchHistory(namespace: activeNamespace, mergeDiskCache: false)
     }
 
-    private func persistSearchHistory() {
+    private func persistSearchHistory(namespace explicitNamespace: String? = nil, mergeDiskCache: Bool = false) {
         searchHistorySaveTask?.cancel()
-        guard let namespace = currentCacheNamespace else {
+        guard let namespace = explicitNamespace ?? currentCacheNamespace else {
             searchHistorySaveTask = nil
             return
         }
-        let historySnapshot = searchHistory
+        if mergeDiskCache {
+            pendingSearchHistoryDiskMergeNamespace = namespace
+        }
+        let shouldMergeDiskCache = (pendingSearchHistoryDiskMergeNamespace == namespace)
+        let snapshot = searchHistory
+        let removedSnapshot = searchHistoryRemovedBeforeMergeQueries
+        let clearedSnapshot = searchHistoryClearedBeforeMerge
         let cache = snapshotCache
         let generation = sessionGeneration
         searchHistorySaveTask = Task { [weak self] in
+            var historyToSave = snapshot
+            if shouldMergeDiskCache {
+                let cached = await cache.load(SearchHistory.self, key: "search_history", namespace: namespace)
+                guard !Task.isCancelled else { return }
+                if let self {
+                    guard !self.isSigningOut,
+                          self.sessionGeneration == generation,
+                          self.currentCacheNamespace == namespace else {
+                        return
+                    }
+                    let merged = Self.mergeDiskSearchHistory(
+                        cached: cached,
+                        current: self.searchHistory,
+                        removedQueries: self.searchHistoryRemovedBeforeMergeQueries,
+                        cleared: self.searchHistoryClearedBeforeMerge
+                    )
+                    if self.searchHistoryOwnerNamespace == namespace {
+                        self.searchHistory = merged
+                    }
+                    historyToSave = merged
+                    if self.pendingSearchHistoryDiskMergeNamespace == namespace {
+                        self.pendingSearchHistoryDiskMergeNamespace = nil
+                        self.searchHistoryRemovedBeforeMergeQueries.removeAll()
+                        self.searchHistoryClearedBeforeMerge = false
+                    }
+                } else {
+                    historyToSave = Self.mergeDiskSearchHistory(
+                        cached: cached,
+                        current: snapshot,
+                        removedQueries: removedSnapshot,
+                        cleared: clearedSnapshot
+                    )
+                }
+            }
             guard !Task.isCancelled else { return }
             if let self {
                 guard !self.isSigningOut,
@@ -932,8 +1030,31 @@ public final class AppState {
                     return
                 }
             }
-            await cache.save(historySnapshot, key: "search_history", namespace: namespace)
+            await cache.save(historyToSave, key: "search_history", namespace: namespace)
         }
+    }
+
+    private static func mergeDiskSearchHistory(
+        cached: SearchHistory?,
+        current: SearchHistory,
+        removedQueries: Set<String>,
+        cleared: Bool
+    ) -> SearchHistory {
+        guard !cleared, let cached else {
+            return current
+        }
+        var combined = current.queries
+        var seenLower = Set(combined.map { $0.lowercased() })
+        for query in cached.queries {
+            if combined.count >= SearchHistory.maxCount { break }
+            let lower = query.lowercased()
+            if removedQueries.contains(query) || seenLower.contains(lower) {
+                continue
+            }
+            seenLower.insert(lower)
+            combined.append(query)
+        }
+        return SearchHistory(queries: combined)
     }
 
     // MARK: - Watch Later
@@ -995,7 +1116,10 @@ public final class AppState {
             watchLaterVideoIDs.removeAll()
             watchLaterOwnerNamespace = activeNamespace
             watchLaterRemovedBeforeMergeIDs.removeAll()
+            watchLaterLocalMutations.removeAll()
         }
+        watchLaterMutationVersion &+= 1
+        watchLaterLocalMutations[videoId] = (version: watchLaterMutationVersion, saved: saved)
         if saved {
             watchLaterVideoIDs.insert(videoId)
             if ownerChanged || pendingWatchLaterDiskMergeNamespace == activeNamespace {
@@ -1140,6 +1264,9 @@ public final class AppState {
         isSearchExpanded = false
         searchHistory.clear()
         searchHistoryOwnerNamespace = nil
+        pendingSearchHistoryDiskMergeNamespace = nil
+        searchHistoryRemovedBeforeMergeQueries.removeAll()
+        searchHistoryClearedBeforeMerge = false
         accountInfo = nil
         accountAvatarImage = nil
         subscribedChannels = []
@@ -1149,6 +1276,7 @@ public final class AppState {
         watchLaterOwnerNamespace = nil
         pendingWatchLaterDiskMergeNamespace = nil
         watchLaterRemovedBeforeMergeIDs.removeAll()
+        watchLaterLocalMutations.removeAll()
     }
 
     private func invalidateInFlightSessionWork() {

@@ -110,7 +110,7 @@ public final class WatchStore {
             isLiked = loaded.isLiked
             likeCountText = loaded.likeCountText
             isSubscribed = loaded.isSubscribed
-            if !hasUserEditedWatchLater {
+            if !hasUserEditedWatchLater && !isUpdatingWatchLater {
                 if let parsedSaved = loaded.isSavedToWatchLater {
                     isSavedToWatchLater = parsedSaved
                 } else if let lookupSaved = watchLaterLookup?(targetVideoId) {
@@ -257,11 +257,12 @@ public final class WatchStore {
             try await client.editWatchLater(videoId: targetVideoId, add: target)
             guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
             hasUserEditedWatchLater = true
+            isSavedToWatchLater = target
             onWatchLaterChanged?(targetVideoId, target)
             actionMessage = target ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
         } catch {
             guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
-            isSavedToWatchLater = !target
+            isSavedToWatchLater = details?.isSavedToWatchLater ?? !target
             actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт для сохранения"
         }
     }

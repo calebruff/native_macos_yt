@@ -327,7 +327,10 @@ public actor InnerTubeClient: InnerTubeService {
             "context": makeContext(),
             "target": ["videoId": videoId]
         ]
-        _ = try await post(path: path, body: payload)
+        let data = try await post(path: path, body: payload)
+        guard !data.isEmpty, (try? JSONNode.parse(data: data))?.keys != nil else {
+            throw InnerTubeError.invalidResponse
+        }
     }
 
     public func editWatchLater(videoId: String, add: Bool) async throws {
@@ -341,10 +344,9 @@ public actor InnerTubeClient: InnerTubeService {
             "actions": [action]
         ]
         let data = try await post(path: "browse/edit_playlist", body: payload)
-        if !data.isEmpty,
-           let root = try? JSONNode.parse(data: data),
-           let status = root["status"]?.string,
-           status != "STATUS_SUCCEEDED" {
+        guard !data.isEmpty,
+              let root = try? JSONNode.parse(data: data),
+              root["status"]?.string == "STATUS_SUCCEEDED" else {
             throw InnerTubeError.invalidResponse
         }
     }
@@ -356,7 +358,10 @@ public actor InnerTubeClient: InnerTubeService {
             "context": makeContext(),
             "channelIds": [channelId]
         ]
-        _ = try await post(path: path, body: payload)
+        let data = try await post(path: path, body: payload)
+        guard !data.isEmpty, (try? JSONNode.parse(data: data))?.keys != nil else {
+            throw InnerTubeError.invalidResponse
+        }
     }
 
     // MARK: - Request Mechanics

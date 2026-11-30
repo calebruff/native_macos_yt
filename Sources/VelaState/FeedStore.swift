@@ -42,20 +42,31 @@ public final class FeedStore {
         self.isSessionActive = isSessionActive
     }
 
-    public func loadIfNeeded(using client: any InnerTubeService) async {
-        guard !hasLoadedOnce, isSessionStillActive() else { return }
+    public func loadCachedSnapshotIfNeeded() async {
+        guard items.isEmpty,
+              !hasLoadedOnce,
+              isSessionStillActive(),
+              let snapshotKey,
+              let cacheNamespace else {
+            return
+        }
         let generation = requestGeneration
-        if let snapshotKey,
-           let cacheNamespace,
-           let cached = await snapshotCache.load(FeedPage.self, key: snapshotKey, namespace: cacheNamespace),
+        if let cached = await snapshotCache.load(FeedPage.self, key: snapshotKey, namespace: cacheNamespace),
            generation == requestGeneration,
            !Task.isCancelled,
            isSessionStillActive(),
+           items.isEmpty,
            !cached.items.isEmpty {
             items = ContentFilter.filterVideos(cached.items)
             continuation = cached.continuation
             onItemsLoaded?(items)
         }
+    }
+
+    public func loadIfNeeded(using client: any InnerTubeService) async {
+        guard !hasLoadedOnce, isSessionStillActive() else { return }
+        let generation = requestGeneration
+        await loadCachedSnapshotIfNeeded()
         guard generation == requestGeneration, !Task.isCancelled, isSessionStillActive() else { return }
         await refresh(using: client)
     }

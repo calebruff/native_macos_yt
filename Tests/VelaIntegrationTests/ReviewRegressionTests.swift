@@ -1251,4 +1251,245 @@ struct ReviewRegressionTests {
         appState.handleSidebarDestinationActivated(.subscriptions)
         #expect(appState.selectedDestination == .subscriptions)
     }
+
+    @Test("C1: In-flight sidebar Watch Later response does not clobber confirmed saveToWatchLater mutation")
+    func staleSidebarWatchLaterResponseDoesNotOverwriteConfirmedSave() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let creds = AuthCredentials(cookieHeader: "SID=c1; SAPISID=sapiC1", sapisid: "sapiC1")
+        let wlFetchGate = AsyncGate()
+        let service = MockInnerTubeService()
+        await service.setPlaylistFeedHandler { playlistId, _ in
+            guard playlistId == "WL" else { return FeedPage(items: []) }
+            await wlFetchGate.arriveAndWaitForRelease()
+            return FeedPage(
+                items: [VideoItem(id: "wl-existing", title: "Existing WL", channelName: "Ch")],
+                continuation: nil
+            )
+        }
+
+        let auth = MockAuthSession(credentials: creds, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let sidebarTask = Task {
+            await appState.loadSidebarMetadata()
+        }
+        await wlFetchGate.waitUntilArrived()
+
+        // Confirm adding a new Watch Later video while the sidebar WL fetch is still in flight.
+        await appState.saveToWatchLater(videoId: "wl-confirmed")
+        #expect(appState.isVideoInWatchLater("wl-confirmed") == true)
+
+        // Stale sidebar response completes without "wl-confirmed".
+        await wlFetchGate.release()
+        await sidebarTask.value
+
+        #expect(appState.isVideoInWatchLater("wl-confirmed") == true)
+        #expect(appState.isVideoInWatchLater("wl-existing") == true)
+        let persisted = await snapshots.load(Set<String>.self, key: "watch_later_ids", namespace: creds.cacheNamespace)
+        #expect(persisted == Set(["wl-existing", "wl-confirmed"]))
+    }
+
+    @Test("C2: loadDetails finishing while toggleWatchLater edit is in flight does not revert button state")
+    func loadDetailsDuringInFlightWatchLaterToggleDoesNotRevertButtonState() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let detailsGate = AsyncGate()
+        let editGate = AsyncGate()
+        let service = MockInnerTubeService()
+        await service.setWatchDetailsHandler { videoId in
+            await detailsGate.arriveAndWaitForRelease()
+            return WatchDetails(
+                videoId: videoId,
+                title: "Video C2",
+                channelName: "Chan C2",
+                isSavedToWatchLater: false
+            )
+        }
+        await service.setEditWatchLaterHandler { _, _ in
+            await editGate.arriveAndWaitForRelease()
+        }
+
+        let creds = AuthCredentials(cookieHeader: "SID=c2; SAPISID=sapiC2", sapisid: "sapiC2")
+        let auth = MockAuthSession(credentials: creds, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let video = VideoItem(id: "vid-c2", title: "Video C2", channelName: "Chan C2")
+        let watchStore = appState.makeWatchStore(for: video)
+
+        let detailsTask = Task {
+            await watchStore.loadDetails(using: service)
+        }
+        await detailsGate.waitUntilArrived()
+
+        let toggleTask = Task {
+            await watchStore.toggleWatchLater(using: service)
+        }
+        await editGate.waitUntilArrived()
+        #expect(watchStore.isSavedToWatchLater == true)
+
+        // Details arrive from server with stale isSavedToWatchLater=false while edit is still in flight.
+        await detailsGate.release()
+        await detailsTask.value
+        #expect(watchStore.isSavedToWatchLater == true)
+
+        await editGate.release()
+        await toggleTask.value
+        #expect(watchStore.isSavedToWatchLater == true)
+        #expect(appState.isVideoInWatchLater("vid-c2") == true)
+    }
+
+    @Test("C4: Submitting first search right after returning to an account preserves its previously saved history")
+    func searchHistoryOnAccountReturnMergesWithSavedHistory() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let credsA = AuthCredentials(cookieHeader: "SID=histA; SAPISID=sapiHistA", sapisid: "sapiHistA")
+        let credsB = AuthCredentials(cookieHeader: "SID=histB; SAPISID=sapiHistB", sapisid: "sapiHistB")
+        await snapshots.save(SearchHistory(queries: ["alpha", "beta"]), key: "search_history", namespace: credsA.cacheNamespace)
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(credentials: credsB, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState.onAuthenticated()
+        #expect(appState.searchHistory.queries.isEmpty)
+
+        // Return to Account A and submit a search before loadCachedAccountState runs.
+        auth.credentials = credsA
+        appState.submitSearch(query: "gamma")
+        try await Task.sleep(for: .milliseconds(50))
+        await appState.onAuthenticated()
+
+        #expect(appState.searchHistory.queries == ["gamma", "alpha", "beta"])
+        let persisted = await snapshots.load(SearchHistory.self, key: "search_history", namespace: credsA.cacheNamespace)
+        #expect(persisted?.queries == ["gamma", "alpha", "beta"])
+    }
+
+    @Test("C5: AuthSessionManager.signOut deletes only YouTube/Google auth domains and preserves third-party cookies")
+    func signOutDeletesOnlyAuthSessionDomains() async throws {
+        @MainActor
+        final class FakeCookieStore: CookieStoreProviding {
+            var stored: [HTTPCookie]
+            private(set) var deletedDomains: [String] = []
+
+            init(stored: [HTTPCookie]) {
+                self.stored = stored
+            }
+
+            func allCookies() async -> [HTTPCookie] {
+                stored
+            }
+
+            func deleteCookie(_ cookie: HTTPCookie) async {
+                deletedDomains.append(cookie.domain)
+                stored.removeAll { $0 === cookie }
+            }
+        }
+
+        func makeCookie(domain: String) throws -> HTTPCookie {
+            try #require(
+                HTTPCookie(properties: [
+                    .domain: domain,
+                    .path: "/",
+                    .name: "SID",
+                    .value: "val-\(domain)",
+                    .secure: "TRUE"
+                ])
+            )
+        }
+
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = FakeCookieStore(stored: [
+            try makeCookie(domain: ".youtube.com"),
+            try makeCookie(domain: "accounts.google.com"),
+            try makeCookie(domain: "youtu.be"),
+            try makeCookie(domain: "evil-youtube.com"),
+            try makeCookie(domain: "notgoogle.com"),
+            try makeCookie(domain: "google.com.evil.test"),
+            try makeCookie(domain: "myyoutu.be")
+        ])
+
+        let manager = AuthSessionManager(
+            innerTube: MockInnerTubeService(),
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            cookieStore: store
+        )
+
+        await manager.signOut()
+
+        #expect(Set(store.deletedDomains) == Set([".youtube.com", "accounts.google.com", "youtu.be"]))
+        #expect(Set(store.stored.map(\.domain)) == Set([
+            "evil-youtube.com",
+            "notgoogle.com",
+            "google.com.evil.test",
+            "myyoutu.be"
+        ]))
+    }
+
+    @Test("C6: Cold launch shows cached Home snapshot immediately before bootstrapClientContext finishes")
+    func coldLaunchShowsCachedHomeBeforeNetworkBootstrap() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let creds = AuthCredentials(cookieHeader: "SID=c6; SAPISID=sapiC6", sapisid: "sapiC6")
+        let cachedPage = FeedPage(
+            items: [VideoItem(id: "offline-home-1", title: "Cached Offline Video", channelName: "OfflineCh")],
+            continuation: "cached-cont-1"
+        )
+        await snapshots.save(cachedPage, key: "feed_home", namespace: creds.cacheNamespace)
+
+        let bootstrapGate = AsyncGate()
+        let service = MockInnerTubeService()
+        await service.setBootstrapContextHandler {
+            await bootstrapGate.arriveAndWaitForRelease()
+        }
+        await service.setHomeHandler { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+
+        let auth = MockAuthSession(credentials: creds, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let bootstrapTask = Task {
+            await appState.bootstrap()
+        }
+        await bootstrapGate.waitUntilArrived()
+
+        // Even while bootstrapClientContext() is still blocked on offline network, the Home snapshot is already visible.
+        #expect(appState.feedStore(for: .home).items.map(\.id) == ["offline-home-1"])
+
+        await bootstrapGate.release()
+        await bootstrapTask.value
+        #expect(appState.feedStore(for: .home).items.map(\.id) == ["offline-home-1"])
+    }
 }
