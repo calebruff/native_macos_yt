@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 import VelaCore
@@ -92,20 +93,39 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
         """
         #!/bin/sh
         set -eu
+        trap '' HUP
 
         OLD_PID="$1"
         TARGET_APP="$2"
         STAGED_APP="$3"
         WORK_DIR="$4"
 
-        i=0
-        while kill -0 "$OLD_PID" 2>/dev/null; do
-            i=$((i + 1))
-            if [ "$i" -ge 150 ]; then
-                break
+        GRACE_TICKS="${VELA_UPDATE_GRACE_TICKS:-50}"
+        TERM_TICKS="${VELA_UPDATE_TERM_TICKS:-30}"
+        KILL_TICKS="${VELA_UPDATE_KILL_TICKS:-20}"
+
+        wait_for_exit() {
+            max_ticks="$1"
+            i=0
+            while kill -0 "$OLD_PID" 2>/dev/null; do
+                i=$((i + 1))
+                if [ "$i" -ge "$max_ticks" ]; then
+                    return 1
+                fi
+                /bin/sleep 0.1
+            done
+            return 0
+        }
+
+        if [ "$OLD_PID" -gt 1 ] 2>/dev/null; then
+            if ! wait_for_exit "$GRACE_TICKS"; then
+                /bin/kill -TERM "$OLD_PID" 2>/dev/null || true
+                if ! wait_for_exit "$TERM_TICKS"; then
+                    /bin/kill -KILL "$OLD_PID" 2>/dev/null || true
+                    wait_for_exit "$KILL_TICKS" || true
+                fi
             fi
-            /bin/sleep 0.1
-        done
+        fi
 
         BACKUP_APP="${TARGET_APP}.vela-backup.$$"
         /bin/rm -rf "$BACKUP_APP"
@@ -117,6 +137,7 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
             /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
             /bin/rm -rf "$BACKUP_APP" "$WORK_DIR"
             if [ "${VELA_UPDATE_SKIP_OPEN:-0}" != "1" ]; then
+                /bin/sleep 0.2
                 /usr/bin/open -n "$TARGET_APP"
             fi
             exit 0
@@ -289,6 +310,7 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
 @Observable
 public final class AppUpdateManager {
     public var isShowingSheet = false
+    public private(set) var isTerminatingForUpdate = false
     public private(set) var state: AppUpdateState = .idle
     public var includePrereleases: Bool
 
@@ -326,7 +348,7 @@ public final class AppUpdateManager {
         bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "app.vela.macos",
         includePrereleases: Bool = true,
         targetAppURLProvider: @escaping @Sendable () -> URL = { Bundle.main.bundleURL },
-        terminateApp: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
+        terminateApp: @escaping @MainActor () -> Void = { AppUpdateManager.defaultTerminateForUpdate() }
     ) {
         self.service = service
         self.installer = installer
@@ -344,6 +366,7 @@ public final class AppUpdateManager {
         guard !isBusy else { return }
 
         activeTask?.cancel()
+        isTerminatingForUpdate = false
         state = .checking
 
         let includePre = includePrereleases
@@ -455,6 +478,8 @@ public final class AppUpdateManager {
                     currentPID: ProcessInfo.processInfo.processIdentifier
                 )
                 handoffToHelper = true
+                self.isTerminatingForUpdate = true
+                self.isShowingSheet = false
                 self.terminateApp()
             } catch is CancellationError {
                 self.state = .available(release)
@@ -496,5 +521,42 @@ public final class AppUpdateManager {
             return .destinationNotWritable("Нет прав на запись в \(parentURL.path). Переместите Vela.app в папку «Программы».")
         }
         return nil
+    }
+
+    @MainActor
+    public static func defaultTerminateForUpdate() {
+        guard let app = NSApp else {
+            Darwin.exit(0)
+        }
+
+        if app.modalWindow != nil {
+            app.abortModal()
+        }
+
+        for window in app.windows {
+            let attachedSheets = window.sheets
+            for sheet in attachedSheets {
+                window.endSheet(sheet, returnCode: .cancel)
+                sheet.orderOut(nil)
+            }
+            if let attached = window.attachedSheet, !attachedSheets.contains(attached) {
+                window.endSheet(attached, returnCode: .cancel)
+                attached.orderOut(nil)
+            }
+        }
+
+        for window in app.windows {
+            window.orderOut(nil)
+        }
+
+        DispatchQueue.main.async { @MainActor in
+            NSApp?.terminate(nil)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { @MainActor in
+            NSApp?.terminate(nil)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            Darwin.exit(0)
+        }
     }
 }

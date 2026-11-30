@@ -14,7 +14,7 @@ struct UpdateSheetView: View {
         }
         .padding(22)
         .frame(width: 460)
-        .interactiveDismissDisabled(updater.isBusy)
+        .interactiveDismissDisabled(updater.isBusy && !updater.isTerminatingForUpdate)
     }
 
     private var header: some View {

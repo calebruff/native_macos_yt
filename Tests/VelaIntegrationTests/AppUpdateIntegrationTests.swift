@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import VelaCore
@@ -212,7 +213,7 @@ struct AppUpdateIntegrationTests {
         }
     }
 
-    @Test("downloadAndInstallUpdate prepares staged bundle, invokes restart hook, launches helper, and terminates")
+    @Test("downloadAndInstallUpdate prepares staged bundle, dismisses sheet, invokes restart hook, launches helper, and terminates")
     func happyPathInstallAndRelaunch() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("vela-upd-ok-\(UUID().uuidString)", isDirectory: true)
@@ -227,6 +228,10 @@ struct AppUpdateIntegrationTests {
         let installer = MockUpdateInstaller()
         var terminateCalls = 0
         var willRestartCalls = 0
+        var sheetVisibleAtTerminate: Bool?
+        var terminatingFlagAtTerminate: Bool?
+        var restartCallsAtTerminate = 0
+        weak var weakManager: AppUpdateManager?
 
         let manager = AppUpdateManager(
             service: service,
@@ -234,12 +239,20 @@ struct AppUpdateIntegrationTests {
             currentVersion: "0.1.0",
             bundleIdentifier: "app.vela.macos",
             targetAppURLProvider: { appURL },
-            terminateApp: { terminateCalls += 1 }
+            terminateApp: {
+                terminateCalls += 1
+                sheetVisibleAtTerminate = weakManager?.isShowingSheet
+                terminatingFlagAtTerminate = weakManager?.isTerminatingForUpdate
+                restartCallsAtTerminate = willRestartCalls
+            }
         )
+        weakManager = manager
         manager.onWillRestartForUpdate = { willRestartCalls += 1 }
 
-        manager.checkForUpdates(presentSheet: false)
+        manager.checkForUpdates(presentSheet: true)
         await manager.waitUntilIdle()
+        #expect(manager.isShowingSheet == true)
+
         manager.downloadAndInstallUpdate()
         await manager.waitUntilIdle()
 
@@ -249,6 +262,11 @@ struct AppUpdateIntegrationTests {
         #expect(launched.target == appURL)
         #expect(willRestartCalls == 1)
         #expect(terminateCalls == 1)
+        #expect(sheetVisibleAtTerminate == false)
+        #expect(terminatingFlagAtTerminate == true)
+        #expect(restartCallsAtTerminate == 1)
+        #expect(manager.isShowingSheet == false)
+        #expect(manager.isTerminatingForUpdate == true)
 
         // Work directory must remain on disk until the external apply script completes cleanup.
         let handedOffWorkDir = launched.workDir
@@ -305,5 +323,101 @@ struct AppUpdateIntegrationTests {
 
         let rootContents = try FileManager.default.contentsOfDirectory(atPath: root.path)
         #expect(rootContents == ["Vela.app"])
+    }
+
+    @Test("apply_update.sh terminates a stuck old process (SIGTERM -> SIGKILL) before replacing bundle")
+    func applyUpdateScriptTerminatesStuckOldProcessBeforeReplacing() async throws {
+        final class UncheckedProcessBox: @unchecked Sendable {
+            let process: Process
+            init(_ process: Process) { self.process = process }
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-apply-stuck-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let targetApp = root.appendingPathComponent("Vela.app", isDirectory: true)
+        let oldContents = targetApp.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldContents, withIntermediateDirectories: true)
+        try Data("old-plist".utf8).write(to: oldContents.appendingPathComponent("Info.plist"))
+
+        let workDir = root.appendingPathComponent("work", isDirectory: true)
+        let stagedApp = workDir.appendingPathComponent("Vela.app", isDirectory: true)
+        let newMacOS = stagedApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: newMacOS, withIntermediateDirectories: true)
+        try Data("new-plist".utf8).write(to: stagedApp.appendingPathComponent("Contents/Info.plist"))
+        try Data("#!/bin/sh\necho ok\n".utf8).write(to: newMacOS.appendingPathComponent("Vela"))
+
+        let scriptURL = workDir.appendingPathComponent("apply_update.sh")
+        try DefaultAppUpdateInstaller.makeApplyUpdateScript().write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+        let readyFile = root.appendingPathComponent("stuck.ready")
+        let stuckProcess = Process()
+        stuckProcess.executableURL = URL(fileURLWithPath: "/bin/sh")
+        stuckProcess.arguments = [
+            "-c",
+            "trap '' TERM; : > \"$1\"; exec /bin/sleep 60",
+            "_",
+            readyFile.path
+        ]
+        stuckProcess.standardInput = FileHandle.nullDevice
+        stuckProcess.standardOutput = FileHandle.nullDevice
+        stuckProcess.standardError = FileHandle.nullDevice
+        try stuckProcess.run()
+        defer {
+            if stuckProcess.isRunning {
+                Darwin.kill(stuckProcess.processIdentifier, SIGKILL)
+                stuckProcess.waitUntilExit()
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while !FileManager.default.fileExists(atPath: readyFile.path), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(FileManager.default.fileExists(atPath: readyFile.path))
+        #expect(stuckProcess.isRunning)
+
+        // Wait on stuckProcess concurrently so its exit status is reaped as soon as apply_update.sh kills it.
+        let stuckBox = UncheckedProcessBox(stuckProcess)
+        let reapTask = Task.detached {
+            stuckBox.process.waitUntilExit()
+        }
+
+        let applyProcess = Process()
+        applyProcess.executableURL = URL(fileURLWithPath: "/bin/sh")
+        applyProcess.arguments = [
+            scriptURL.path,
+            String(stuckProcess.processIdentifier),
+            targetApp.path,
+            stagedApp.path,
+            workDir.path
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["VELA_UPDATE_GRACE_TICKS"] = "3"
+        env["VELA_UPDATE_TERM_TICKS"] = "3"
+        env["VELA_UPDATE_KILL_TICKS"] = "20"
+        env["VELA_UPDATE_SKIP_OPEN"] = "1"
+        applyProcess.environment = env
+
+        let applyBox = UncheckedProcessBox(applyProcess)
+        let applyExitCode = try await Task.detached {
+            try applyBox.process.run()
+            applyBox.process.waitUntilExit()
+            return applyBox.process.terminationStatus
+        }.value
+
+        await reapTask.value
+
+        #expect(applyExitCode == 0)
+        #expect(!stuckProcess.isRunning)
+        #expect(stuckProcess.terminationReason == .uncaughtSignal)
+        #expect(stuckProcess.terminationStatus == SIGKILL)
+
+        let replacedPlist = try String(contentsOf: targetApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        #expect(replacedPlist == "new-plist")
+        #expect(!FileManager.default.fileExists(atPath: workDir.path))
     }
 }
