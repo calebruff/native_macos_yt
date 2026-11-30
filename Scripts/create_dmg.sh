@@ -35,7 +35,18 @@ if [[ ! -d "$APP_DIR" ]]; then
 fi
 
 VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_DIR/Contents/Info.plist")"
-DMG_PATH="$ROOT_DIR/build/Vela-${VERSION}.dmg"
+EXECUTABLE_NAME="$(plutil -extract CFBundleExecutable raw "$APP_DIR/Contents/Info.plist")"
+ARCHS="$(lipo -archs "$APP_DIR/Contents/MacOS/$EXECUTABLE_NAME" 2>/dev/null || uname -m)"
+if [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]; then
+    ARCH_SUFFIX="universal"
+elif [[ "$ARCHS" == *"arm64"* ]]; then
+    ARCH_SUFFIX="arm64"
+elif [[ "$ARCHS" == *"x86_64"* ]]; then
+    ARCH_SUFFIX="x86_64"
+else
+    ARCH_SUFFIX="$(uname -m)"
+fi
+DMG_PATH="$ROOT_DIR/build/Vela-${VERSION}-${ARCH_SUFFIX}.dmg"
 
 TMP_BASE="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
 WORK_DIR="$(mktemp -d "$TMP_BASE/vela-dmg.XXXXXX")"

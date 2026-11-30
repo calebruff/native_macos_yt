@@ -245,7 +245,9 @@ public final class WatchStore {
         guard !isUpdatingWatchLater else { return }
         let targetVideoId = activeVideoId
         let generation = loadGeneration
-        let target = !isSavedToWatchLater
+        let previousSaved = isSavedToWatchLater
+        let hadDetailsBeforeToggle = (details != nil)
+        let target = !previousSaved
         isUpdatingWatchLater = true
         isSavedToWatchLater = target
         defer {
@@ -262,7 +264,11 @@ public final class WatchStore {
             actionMessage = target ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
         } catch {
             guard loadGeneration == generation, activeVideoId == targetVideoId else { return }
-            isSavedToWatchLater = details?.isSavedToWatchLater ?? !target
+            if !hasUserEditedWatchLater, !hadDetailsBeforeToggle, let serverSaved = details?.isSavedToWatchLater {
+                isSavedToWatchLater = serverSaved
+            } else {
+                isSavedToWatchLater = previousSaved
+            }
             actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт для сохранения"
         }
     }

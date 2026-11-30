@@ -1375,15 +1375,98 @@ struct ReviewRegressionTests {
         await appState.onAuthenticated()
         #expect(appState.searchHistory.queries.isEmpty)
 
-        // Return to Account A and submit a search before loadCachedAccountState runs.
+        // Return to Account A and submit a search with ZERO delay before onAuthenticated() runs.
         auth.credentials = credsA
         appState.submitSearch(query: "gamma")
-        try await Task.sleep(for: .milliseconds(50))
         await appState.onAuthenticated()
 
         #expect(appState.searchHistory.queries == ["gamma", "alpha", "beta"])
         let persisted = await snapshots.load(SearchHistory.self, key: "search_history", namespace: credsA.cacheNamespace)
         #expect(persisted?.queries == ["gamma", "alpha", "beta"])
+    }
+
+    @Test("Clearing search history, running a new search, and bootstrapping again in the same session preserves the new query")
+    func clearSearchHistoryFollowedByNewSearchSurvivesBootstrap() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let creds = AuthCredentials(cookieHeader: "SID=clr; SAPISID=sapiClr", sapisid: "sapiClr")
+        await snapshots.save(SearchHistory(queries: ["old-1", "old-2"]), key: "search_history", namespace: creds.cacheNamespace)
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(credentials: creds, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState.bootstrap()
+        #expect(appState.searchHistory.queries == ["old-1", "old-2"])
+
+        appState.clearSearchHistory()
+        #expect(appState.searchHistory.queries.isEmpty)
+
+        appState.submitSearch(query: "after-clear")
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(appState.searchHistory.queries == ["after-clear"])
+        let savedBeforeBootstrap = await snapshots.load(SearchHistory.self, key: "search_history", namespace: creds.cacheNamespace)
+        #expect(savedBeforeBootstrap?.queries == ["after-clear"])
+
+        // Re-running bootstrap() in the same session must NOT wipe the query added after clearSearchHistory().
+        await appState.bootstrap()
+        #expect(appState.searchHistory.queries == ["after-clear"])
+        let savedAfterBootstrap = await snapshots.load(SearchHistory.self, key: "search_history", namespace: creds.cacheNamespace)
+        #expect(savedAfterBootstrap?.queries == ["after-clear"])
+    }
+
+    @Test("WatchStore preserves confirmed Watch Later saved state when a subsequent removal fails")
+    func failedWatchLaterRemovalPreservesConfirmedAddedState() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        enum RemovalFailure: Error { case networkOffline }
+
+        let service = MockInnerTubeService()
+        await service.setWatchDetailsHandler { videoId in
+            WatchDetails(
+                videoId: videoId,
+                title: "Video WL Fail",
+                channelName: "Chan",
+                isSavedToWatchLater: false
+            )
+        }
+
+        let creds = AuthCredentials(cookieHeader: "SID=wlfail; SAPISID=sapiWlFail", sapisid: "sapiWlFail")
+        let auth = MockAuthSession(credentials: creds, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let video = VideoItem(id: "vid-wl-rm-fail", title: "Video WL Fail", channelName: "Chan")
+        let watchStore = appState.makeWatchStore(for: video)
+        await watchStore.loadDetails(using: service)
+        #expect(watchStore.isSavedToWatchLater == false)
+
+        // Add succeeds -> button and AppState reflect saved == true.
+        await watchStore.toggleWatchLater(using: service)
+        #expect(watchStore.isSavedToWatchLater == true)
+        #expect(appState.isVideoInWatchLater("vid-wl-rm-fail") == true)
+
+        // Subsequent removal fails -> video remains in Watch Later, so button must stay saved == true (not revert to stale details false).
+        await service.setEditWatchLaterHandler { _, _ in
+            throw RemovalFailure.networkOffline
+        }
+        await watchStore.toggleWatchLater(using: service)
+        #expect(watchStore.isSavedToWatchLater == true)
+        #expect(appState.isVideoInWatchLater("vid-wl-rm-fail") == true)
     }
 
     @Test("C5: AuthSessionManager.signOut deletes only YouTube/Google auth domains and preserves third-party cookies")
@@ -1408,15 +1491,17 @@ struct ReviewRegressionTests {
         }
 
         func makeCookie(domain: String) throws -> HTTPCookie {
-            try #require(
-                HTTPCookie(properties: [
-                    .domain: domain,
-                    .path: "/",
-                    .name: "SID",
-                    .value: "val-\(domain)",
-                    .secure: "TRUE"
-                ])
-            )
+            enum CookieInitError: Error { case invalid }
+            guard let cookie = HTTPCookie(properties: [
+                .domain: domain,
+                .path: "/",
+                .name: "SID",
+                .value: "val-\(domain)",
+                .secure: "TRUE"
+            ]) else {
+                throw CookieInitError.invalid
+            }
+            return cookie
         }
 
         let (root, snapshots, thumbs) = try Self.makeCaches()

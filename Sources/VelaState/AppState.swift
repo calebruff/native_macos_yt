@@ -150,6 +150,7 @@ public final class AppState {
     @ObservationIgnored private var pendingSearchHistoryDiskMergeNamespace: String?
     @ObservationIgnored private var searchHistoryRemovedBeforeMergeQueries: Set<String> = []
     @ObservationIgnored private var searchHistoryClearedBeforeMerge = false
+    @ObservationIgnored private var searchHistoryMutationVersion: UInt64 = 0
     @ObservationIgnored private var sidebarMetadataTask: Task<(channels: [ChannelSummary]?, playlists: [PlaylistSummary]?, account: AccountInfo?, watchLaterPage: FeedPage?), Never>?
     @ObservationIgnored private var playlistRefreshTask: Task<[PlaylistSummary]?, Never>?
     @ObservationIgnored private var playlistThumbnailTasks: [String: Task<URL?, Never>] = [:]
@@ -280,6 +281,15 @@ public final class AppState {
 
     public func onAuthenticated() async {
         guard !isSigningOut else { return }
+        if auth.isAuthenticated, let targetNamespace = currentCacheNamespace {
+            if searchHistoryOwnerNamespace == targetNamespace, let pendingHistorySave = searchHistorySaveTask {
+                await pendingHistorySave.value
+            }
+            if watchLaterOwnerNamespace == targetNamespace, let pendingWatchLaterSave = watchLaterSaveTask {
+                await pendingWatchLaterSave.value
+            }
+        }
+        guard !isSigningOut, !Task.isCancelled else { return }
         resetSessionPresentationAndState()
 
         let generation = sessionGeneration
@@ -338,6 +348,7 @@ public final class AppState {
             accountAvatarImage = nil
         }
 
+        let historyMutationVersionAtStart = searchHistoryMutationVersion
         let cachedHistory = await snapshotCache.load(SearchHistory.self, key: "search_history", namespace: namespace)
         guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
         if searchHistoryOwnerNamespace == namespace && pendingSearchHistoryDiskMergeNamespace == namespace {
@@ -351,6 +362,8 @@ public final class AppState {
             searchHistoryRemovedBeforeMergeQueries.removeAll()
             searchHistoryClearedBeforeMerge = false
             persistSearchHistory(namespace: namespace, mergeDiskCache: false)
+        } else if searchHistoryOwnerNamespace == namespace && (searchHistoryMutationVersion != historyMutationVersionAtStart || searchHistorySaveTask != nil) {
+            // Preserve newer in-memory history edited during this cold load until its pending save finishes.
         } else if searchHistoryOwnerNamespace == namespace && searchHistoryClearedBeforeMerge {
             searchHistory = SearchHistory()
             pendingSearchHistoryDiskMergeNamespace = nil
@@ -925,12 +938,10 @@ public final class AppState {
             searchHistory.clear()
             searchHistoryOwnerNamespace = activeNamespace
             searchHistoryRemovedBeforeMergeQueries.removeAll()
-            searchHistoryClearedBeforeMerge = false
         }
-        if ownerChanged || pendingSearchHistoryDiskMergeNamespace == activeNamespace {
-            searchHistoryRemovedBeforeMergeQueries.remove(trimmed)
-            searchHistoryClearedBeforeMerge = false
-        }
+        searchHistoryClearedBeforeMerge = false
+        searchHistoryRemovedBeforeMergeQueries.remove(trimmed)
+        searchHistoryMutationVersion &+= 1
         searchText = trimmed
         searchHistory.record(trimmed)
         persistSearchHistory(namespace: activeNamespace, mergeDiskCache: ownerChanged)
@@ -955,6 +966,7 @@ public final class AppState {
             searchHistoryRemovedBeforeMergeQueries.removeAll()
             searchHistoryClearedBeforeMerge = false
         }
+        searchHistoryMutationVersion &+= 1
         searchHistory.remove(query)
         if ownerChanged || pendingSearchHistoryDiskMergeNamespace == activeNamespace {
             searchHistoryRemovedBeforeMergeQueries.insert(query)
@@ -964,6 +976,7 @@ public final class AppState {
 
     public func clearSearchHistory() {
         let activeNamespace = currentCacheNamespace
+        searchHistoryMutationVersion &+= 1
         searchHistory.clear()
         searchHistoryOwnerNamespace = activeNamespace
         pendingSearchHistoryDiskMergeNamespace = nil
@@ -982,6 +995,7 @@ public final class AppState {
             pendingSearchHistoryDiskMergeNamespace = namespace
         }
         let shouldMergeDiskCache = (pendingSearchHistoryDiskMergeNamespace == namespace)
+        let mutationVersionAtSave = searchHistoryMutationVersion
         let snapshot = searchHistory
         let removedSnapshot = searchHistoryRemovedBeforeMergeQueries
         let clearedSnapshot = searchHistoryClearedBeforeMerge
@@ -1031,6 +1045,15 @@ public final class AppState {
                 }
             }
             await cache.save(historyToSave, key: "search_history", namespace: namespace)
+            if let self,
+               !self.isSigningOut,
+               self.sessionGeneration == generation,
+               self.currentCacheNamespace == namespace,
+               self.searchHistoryOwnerNamespace == namespace,
+               self.searchHistoryMutationVersion == mutationVersionAtSave {
+                self.searchHistoryClearedBeforeMerge = false
+                self.searchHistorySaveTask = nil
+            }
         }
     }
 

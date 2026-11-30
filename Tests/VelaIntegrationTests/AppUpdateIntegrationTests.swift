@@ -666,6 +666,75 @@ struct AppUpdateIntegrationTests {
                 hasVerifiedEd25519Signature: false
             )
         }
+
+        // Real Mach-O architecture checks: an arm64e-only executable rejects x86_64, and an x86_64-only executable rejects arm64.
+        let armMachOProc = Process()
+        armMachOProc.executableURL = URL(fileURLWithPath: "/usr/bin/lipo")
+        armMachOProc.arguments = ["/usr/bin/true", "-thin", "arm64e", "-output", execURL.path]
+        try armMachOProc.run()
+        armMachOProc.waitUntilExit()
+        if armMachOProc.terminationStatus == 0 {
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+            let resignArm = Process()
+            resignArm.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            resignArm.arguments = ["--force", "--deep", "--sign", "-", appURL.path]
+            try resignArm.run()
+            resignArm.waitUntilExit()
+            try #require(resignArm.terminationStatus == 0)
+
+            try await installer.validateBundle(
+                at: appURL,
+                expectedBundleIdentifier: "app.vela.macos",
+                expectedVersion: v012,
+                expectedTeamIdentifier: nil,
+                hasVerifiedEd25519Signature: true,
+                expectedArchitecture: .arm64
+            )
+            await #expect(throws: AppUpdateError.self) {
+                try await installer.validateBundle(
+                    at: appURL,
+                    expectedBundleIdentifier: "app.vela.macos",
+                    expectedVersion: v012,
+                    expectedTeamIdentifier: nil,
+                    hasVerifiedEd25519Signature: true,
+                    expectedArchitecture: .x86_64
+                )
+            }
+        }
+
+        let x64MachOProc = Process()
+        x64MachOProc.executableURL = URL(fileURLWithPath: "/usr/bin/lipo")
+        x64MachOProc.arguments = ["/usr/bin/true", "-thin", "x86_64", "-output", execURL.path]
+        try x64MachOProc.run()
+        x64MachOProc.waitUntilExit()
+        if x64MachOProc.terminationStatus == 0 {
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+            let resignX64 = Process()
+            resignX64.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            resignX64.arguments = ["--force", "--deep", "--sign", "-", appURL.path]
+            try resignX64.run()
+            resignX64.waitUntilExit()
+            try #require(resignX64.terminationStatus == 0)
+
+            try await installer.validateBundle(
+                at: appURL,
+                expectedBundleIdentifier: "app.vela.macos",
+                expectedVersion: v012,
+                expectedTeamIdentifier: nil,
+                hasVerifiedEd25519Signature: true,
+                expectedArchitecture: .x86_64
+            )
+            await #expect(throws: AppUpdateError.self) {
+                try await installer.validateBundle(
+                    at: appURL,
+                    expectedBundleIdentifier: "app.vela.macos",
+                    expectedVersion: v012,
+                    expectedTeamIdentifier: nil,
+                    hasVerifiedEd25519Signature: true,
+                    expectedArchitecture: .arm64
+                )
+            }
+        }
     }
 
     @Test("Cancelling download and retrying prevents stale cancellation/progress from corrupting the retry")
@@ -837,7 +906,11 @@ struct AppUpdateIntegrationTests {
         try Data("broken-new-plist".utf8).write(to: stagedApp1.appendingPathComponent("Contents/Info.plist"))
 
         let script1 = workDir1.appendingPathComponent("apply_update.sh")
-        try DefaultAppUpdateInstaller.makeApplyUpdateScript().write(to: script1, atomically: true, encoding: .utf8)
+        let scriptSource = DefaultAppUpdateInstaller.makeApplyUpdateScript()
+        #expect(scriptSource.contains("renamex_np"))
+        #expect(scriptSource.contains("atomic_swap"))
+        #expect(!scriptSource.contains("mv \"$TARGET_APP\" \"$BACKUP_APP\""))
+        try scriptSource.write(to: script1, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script1.path)
 
         let failLauncher = root.appendingPathComponent("fail_launch.sh")

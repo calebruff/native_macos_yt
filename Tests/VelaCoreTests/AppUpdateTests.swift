@@ -309,5 +309,39 @@ struct AppUpdateTests {
         // parseReleases picks exact arch DMG over universal DMG on arm64/x86_64.
         let armParsed = try GitHubReleaseUpdateClient.parseReleases(from: data, includePrereleases: true, preferredArchitecture: .arm64)
         #expect(armParsed.first?.assetName == "Vela-0.2.0-arm64.dmg")
+
+        // Architecture-tagged create_dmg output (e.g. Vela-0.1.2-arm64.dmg) is never treated as universal for x86_64.
+        let armOnlyJSON = """
+        [
+          {
+            "tag_name": "v0.1.2",
+            "name": "Vela v0.1.2",
+            "body": "Notes",
+            "draft": false,
+            "prerelease": true,
+            "published_at": "2026-11-30T19:00:00Z",
+            "html_url": "https://github.com/calebruff/native_macos_yt/releases/tag/v0.1.2",
+            "assets": [
+              {
+                "name": "Vela-0.1.2-arm64.dmg",
+                "size": 3435000,
+                "browser_download_url": "https://github.com/calebruff/native_macos_yt/releases/download/v0.1.2/Vela-0.1.2-arm64.dmg",
+                "digest": null
+              }
+            ]
+          }
+        ]
+        """
+        let armOnlyData = try #require(armOnlyJSON.data(using: .utf8))
+        let x64OnArmOnly = try GitHubReleaseUpdateClient.inspectLatestRelease(
+            from: armOnlyData,
+            includePrereleases: true,
+            preferredArchitecture: .x86_64
+        )
+        if case let .noCompatibleAsset(tag, _, _) = x64OnArmOnly {
+            #expect(tag == "v0.1.2")
+        } else {
+            Issue.record("Expected .noCompatibleAsset on x86_64 for Vela-0.1.2-arm64.dmg, got \(x64OnArmOnly)")
+        }
     }
 }

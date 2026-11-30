@@ -155,11 +155,13 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
         fi
 
         NEW_APP="${TARGET_APP}.vela-new.$$"
-        BACKUP_APP="${TARGET_APP}.vela-backup.$$"
-        FAILED_APP="${TARGET_APP}.vela-failed.$$"
         LAUNCH_MARKER="$WORK_DIR/launch.ok"
 
-        /bin/rm -rf "$NEW_APP" "$BACKUP_APP" "$FAILED_APP" "$LAUNCH_MARKER"
+        atomic_swap() {
+            /usr/bin/osascript -l JavaScript -e 'ObjC.import("stdio"); ObjC.import("stdlib"); function run(argv) { var rc = $.renamex_np(argv[0], argv[1], 2); if (rc !== 0) { $.exit(1); } }' "$1" "$2" >/dev/null 2>&1
+        }
+
+        /bin/rm -rf "$NEW_APP" "$LAUNCH_MARKER"
 
         if ! /usr/bin/ditto "$STAGED_APP" "$NEW_APP"; then
             /bin/rm -rf "$NEW_APP" "$WORK_DIR"
@@ -170,27 +172,25 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
         HAD_ORIGINAL=0
         if [ -e "$TARGET_APP" ]; then
             HAD_ORIGINAL=1
-            if ! /bin/mv "$TARGET_APP" "$BACKUP_APP"; then
+            if ! atomic_swap "$NEW_APP" "$TARGET_APP"; then
+                /bin/rm -rf "$NEW_APP" "$WORK_DIR"
+                exit 1
+            fi
+        else
+            if ! /bin/mv "$NEW_APP" "$TARGET_APP"; then
                 /bin/rm -rf "$NEW_APP" "$WORK_DIR"
                 exit 1
             fi
         fi
 
         rollback_to_backup() {
-            /bin/rm -rf "$FAILED_APP"
-            if [ -e "$TARGET_APP" ]; then
-                /bin/mv "$TARGET_APP" "$FAILED_APP" 2>/dev/null || /bin/rm -rf "$TARGET_APP" || true
+            if [ "$HAD_ORIGINAL" -eq 1 ] && [ -e "$NEW_APP" ]; then
+                atomic_swap "$NEW_APP" "$TARGET_APP" || true
+                /bin/rm -rf "$NEW_APP" "$WORK_DIR"
+            else
+                /bin/rm -rf "$TARGET_APP" "$NEW_APP" "$WORK_DIR"
             fi
-            if [ "$HAD_ORIGINAL" -eq 1 ] && [ -e "$BACKUP_APP" ]; then
-                /bin/mv "$BACKUP_APP" "$TARGET_APP" || true
-            fi
-            /bin/rm -rf "$FAILED_APP" "$NEW_APP" "$WORK_DIR"
         }
-
-        if ! /bin/mv "$NEW_APP" "$TARGET_APP"; then
-            rollback_to_backup
-            exit 1
-        fi
 
         if [ "${VELA_UPDATE_SKIP_OPEN:-0}" != "1" ]; then
             /bin/sleep 0.2
@@ -223,7 +223,7 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
             fi
         fi
 
-        /bin/rm -rf "$BACKUP_APP" "$WORK_DIR"
+        /bin/rm -rf "$NEW_APP" "$WORK_DIR"
         exit 0
         """
     }
@@ -353,12 +353,52 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
         return CodesignDetails(signature: signature, teamIdentifier: teamIdentifier)
     }
 
+    public static func isMachOBinary(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4), header.count == 4 else { return false }
+        let magic = header.withUnsafeBytes { raw -> UInt32 in
+            raw.load(as: UInt32.self)
+        }
+        let magics: Set<UInt32> = [
+            0xfeedface, 0xcefaedfe,
+            0xfeedfacf, 0xcffaedfe,
+            0xcafebabe, 0xbebafeca,
+            0xcafebabf, 0xbfbafeca
+        ]
+        return magics.contains(magic)
+    }
+
+    private static func supportsArchitecture(
+        executableURL: URL,
+        expectedArchitecture: UpdateArchitecture
+    ) async throws -> Bool {
+        let candidates: [String]
+        switch expectedArchitecture {
+        case .arm64:
+            candidates = ["arm64", "arm64e"]
+        case .x86_64:
+            candidates = ["x86_64"]
+        }
+        for arch in candidates {
+            let res = try await runProcess(
+                executablePath: "/usr/bin/lipo",
+                arguments: [executableURL.path, "-verify_arch", arch]
+            )
+            if res.exitCode == 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     public func validateBundle(
         at appURL: URL,
         expectedBundleIdentifier: String,
         expectedVersion: SemanticVersion,
         expectedTeamIdentifier: String?,
-        hasVerifiedEd25519Signature: Bool
+        hasVerifiedEd25519Signature: Bool,
+        expectedArchitecture: UpdateArchitecture = .current
     ) async throws {
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard let dict = NSDictionary(contentsOf: plistURL) else {
@@ -381,6 +421,15 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
         let executableURL = appURL.appendingPathComponent("Contents/MacOS/\(executableName)")
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             throw AppUpdateError.invalidAppBundle("Отсутствует исполняемый файл \(executableName).")
+        }
+
+        if Self.isMachOBinary(at: executableURL) {
+            let supported = try await Self.supportsArchitecture(executableURL: executableURL, expectedArchitecture: expectedArchitecture)
+            guard supported else {
+                throw AppUpdateError.invalidAppBundle(
+                    "Исполняемый файл не поддерживает архитектуру \(expectedArchitecture.rawValue)."
+                )
+            }
         }
 
         let verifyResult = try await Self.runProcess(
