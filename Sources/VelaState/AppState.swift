@@ -86,6 +86,7 @@ public final class AppState {
     public let playerEngine: any VideoPlaybackEngine
     public let embedPlayerEngine: YouTubeEmbedPlayerEngine?
     public let auth: any AuthSessionProviding
+    public let updater: AppUpdateManager
 
     public var selectedDestination: SidebarDestination = .home
     public var navigationPath: [DetailRoute] = []
@@ -168,7 +169,8 @@ public final class AppState {
         auth: any AuthSessionProviding,
         snapshotCache: SnapshotCache = .shared,
         thumbnailPipeline: ThumbnailPipeline = .shared,
-        maxRetainedFeedStores: Int = 6
+        maxRetainedFeedStores: Int = 6,
+        updater: AppUpdateManager? = nil
     ) {
         self.innerTube = innerTube
         self.playerEngine = playerEngine
@@ -177,6 +179,8 @@ public final class AppState {
         self.snapshotCache = snapshotCache
         self.thumbnailPipeline = thumbnailPipeline
         self.maxRetainedFeedStores = max(2, maxRetainedFeedStores)
+        let resolvedUpdater = updater ?? AppUpdateManager()
+        self.updater = resolvedUpdater
         let initialNamespace = auth.credentials.cacheNamespace
         self.watchLaterOwnerNamespace = initialNamespace
         self.playlistsOwnerNamespace = initialNamespace
@@ -189,6 +193,13 @@ public final class AppState {
                 self?.handlePictureInPictureClosed()
             }
         }
+        resolvedUpdater.onWillRestartForUpdate = { [weak self] in
+            self?.playerEngine.stop()
+        }
+    }
+
+    public func checkForUpdates() {
+        updater.checkForUpdates(presentSheet: true)
     }
 
     public func bootstrap() async {

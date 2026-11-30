@@ -142,6 +142,12 @@ struct RootView: View {
                 Task { await appState.onAuthenticated() }
             }
         }
+        .sheet(isPresented: Binding(
+            get: { appState.updater.isShowingSheet },
+            set: { appState.updater.isShowingSheet = $0 }
+        )) {
+            UpdateSheetView(updater: appState.updater)
+        }
         .task {
             await appState.bootstrap()
         }
@@ -254,6 +260,10 @@ struct RootView: View {
                 Button("Войти через Google…") {
                     appState.auth.isShowingLoginSheet = true
                 }
+            }
+            Divider()
+            Button("Проверить обновления…") {
+                appState.checkForUpdates()
             }
         } label: {
             accountMenuLabel

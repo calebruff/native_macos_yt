@@ -36,6 +36,12 @@ struct VelaApp: App {
         .defaultSize(width: 1280, height: 820)
         .windowToolbarStyle(.unified)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Проверить обновления…") {
+                    appState.checkForUpdates()
+                }
+            }
+
             CommandMenu("Навигация") {
                 Button("Главная") { appState.handleSidebarDestinationActivated(.home) }
                     .keyboardShortcut("1", modifiers: .command)
