@@ -7,28 +7,46 @@ import VelaState
 struct RootView: View {
     @Bindable var appState: AppState
     @FocusState private var isSearchFocused: Bool
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var isSearchHistoryPopoverVisible = false
     @State private var isHoveringSearchHistory = false
 
+    private var isSidebarCollapsed: Bool {
+        columnVisibility == .detailOnly
+    }
+
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
         } detail: {
-            NavigationStack(path: $appState.navigationPath) {
-                detailContent
-                    .navigationDestination(for: DetailRoute.self) { route in
-                        switch route {
-                        case .watch(let watchRoute):
-                            WatchView(appState: appState, route: watchRoute)
-                        case .playlist(let playlist):
-                            LibraryFeedView(
-                                appState: appState,
-                                source: .playlist(playlist),
-                                title: playlist.title,
-                                requiresAuth: true
-                            )
+            HStack(spacing: 0) {
+                if isSidebarCollapsed {
+                    CompactSidebarRailView(
+                        selectedDestination: appState.selectedDestination,
+                        onSelect: { destination in
+                            appState.handleSidebarDestinationActivated(destination)
                         }
-                    }
+                    )
+                    Divider()
+                }
+
+                NavigationStack(path: $appState.navigationPath) {
+                    detailContent
+                        .navigationDestination(for: DetailRoute.self) { route in
+                            switch route {
+                            case .watch(let watchRoute):
+                                WatchView(appState: appState, route: watchRoute)
+                            case .playlist(let playlist):
+                                LibraryFeedView(
+                                    appState: appState,
+                                    source: .playlist(playlist),
+                                    title: playlist.title,
+                                    requiresAuth: true
+                                )
+                            }
+                        }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .overlay(alignment: .topTrailing) {
                 let filteredHistory = appState.searchHistory.filtered(by: appState.searchText)
@@ -312,10 +330,39 @@ struct RootView: View {
             }
 
             if appState.auth.isAuthenticated && !appState.userPlaylists.isEmpty {
-                Section("Мои плейлисты") {
-                    ForEach(appState.userPlaylists) { playlist in
-                        sidebarRow(.playlist(playlist))
+                Section {
+                    if appState.isSidebarPlaylistsExpanded {
+                        ForEach(appState.userPlaylists) { playlist in
+                            sidebarRow(.playlist(playlist))
+                        }
                     }
+                } header: {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            appState.isSidebarPlaylistsExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .rotationEffect(.degrees(appState.isSidebarPlaylistsExpanded ? 90 : 0))
+                                .animation(.easeInOut(duration: 0.16), value: appState.isSidebarPlaylistsExpanded)
+
+                            Text("Мои плейлисты")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+
+                            Spacer()
+
+                            Text("\(appState.userPlaylists.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -593,5 +640,94 @@ private struct SearchHistoryRowView: View {
         .onHover { hovering in
             isHovered = hovering
         }
+    }
+}
+
+private struct CompactSidebarRailView: View {
+    let selectedDestination: SidebarDestination
+    let onSelect: (SidebarDestination) -> Void
+
+    var body: some View {
+        let destinations = SidebarDestination.compactSidebarDestinations
+        let primaryDestinations = Array(destinations.prefix(2))
+        let libraryDestinations = Array(destinations.dropFirst(2))
+
+        VStack(spacing: 4) {
+            ForEach(primaryDestinations) { destination in
+                CompactSidebarRailButton(
+                    destination: destination,
+                    isSelected: selectedDestination == destination,
+                    onSelect: { onSelect(destination) }
+                )
+            }
+
+            Divider()
+                .padding(.vertical, 6)
+                .padding(.horizontal, 6)
+
+            ForEach(libraryDestinations) { destination in
+                CompactSidebarRailButton(
+                    destination: destination,
+                    isSelected: selectedDestination == destination,
+                    onSelect: { onSelect(destination) }
+                )
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 8)
+        .padding(.horizontal, 8)
+        .frame(width: 56)
+        .frame(maxHeight: .infinity)
+        .background(
+            Color(nsColor: .windowBackgroundColor)
+                .ignoresSafeArea(.container, edges: .top)
+        )
+    }
+}
+
+private struct CompactSidebarRailButton: View {
+    let destination: SidebarDestination
+    let isSelected: Bool
+    let onSelect: () -> Void
+
+    @State private var isHovered = false
+
+    private var tooltipText: String {
+        if let hint = destination.keyboardShortcutHint {
+            return "\(destination.title) (\(hint))"
+        }
+        return destination.title
+    }
+
+    var body: some View {
+        Button(action: onSelect) {
+            Image(systemName: destination.systemImage)
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 16.5, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(.primary)
+                .frame(width: 40, height: 34)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(backgroundColor)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(tooltipText)
+        .accessibilityLabel(destination.title)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    private var backgroundColor: Color {
+        if isSelected {
+            return Color.primary.opacity(0.14)
+        }
+        if isHovered {
+            return Color.primary.opacity(0.07)
+        }
+        return .clear
     }
 }

@@ -1205,4 +1205,50 @@ struct ReviewRegressionTests {
         let inlineDown = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 240, y: 150), timestamp: 50.0, eventNumber: 7)
         #expect(webView.handleLocalEvent(inlineDown) === inlineDown)
     }
+
+    @Test("Sidebar playlists start collapsed, reset on session change, and compact rail exposes only primary screens")
+    func sidebarPlaylistsCollapsedByDefaultAndCompactRailDestinations() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let credsA = AuthCredentials(cookieHeader: "SID=sbA; SAPISID=sapiSbA", sapisid: "sapiSbA")
+        let credsB = AuthCredentials(cookieHeader: "SID=sbB; SAPISID=sapiSbB", sapisid: "sapiSbB")
+        let auth = MockAuthSession(credentials: credsA, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: MockInnerTubeService(),
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        #expect(appState.isSidebarPlaylistsExpanded == false)
+
+        appState.isSidebarPlaylistsExpanded = true
+        auth.credentials = credsB
+        await appState.onAuthenticated()
+        #expect(appState.isSidebarPlaylistsExpanded == false)
+
+        appState.isSidebarPlaylistsExpanded = true
+        await appState.signOut()
+        #expect(appState.isSidebarPlaylistsExpanded == false)
+
+        let compact = SidebarDestination.compactSidebarDestinations
+        #expect(compact == [.home, .subscriptions, .history, .liked, .watchLater, .playlists])
+        for destination in compact {
+            if case .playlist = destination {
+                Issue.record("Compact sidebar rail must not include individual playlists")
+            }
+        }
+
+        appState.openVideo(VideoItem(id: "sb-v1", title: "Test", channelName: "Ch"))
+        #expect(!appState.navigationPath.isEmpty)
+
+        appState.handleSidebarDestinationActivated(.playlists)
+        #expect(appState.selectedDestination == .playlists)
+        #expect(appState.navigationPath.isEmpty)
+
+        appState.handleSidebarDestinationActivated(.subscriptions)
+        #expect(appState.selectedDestination == .subscriptions)
+    }
 }

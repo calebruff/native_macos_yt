@@ -60,6 +60,27 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
         case .playlist(let playlist): return .playlist(playlist)
         }
     }
+
+    public static let compactSidebarDestinations: [SidebarDestination] = [
+        .home,
+        .subscriptions,
+        .history,
+        .liked,
+        .watchLater,
+        .playlists
+    ]
+
+    public var keyboardShortcutHint: String? {
+        switch self {
+        case .home: return "⌘1"
+        case .subscriptions: return "⌘2"
+        case .history: return "⌘3"
+        case .liked: return "⌘4"
+        case .watchLater: return "⌘5"
+        case .playlists: return "⌘6"
+        case .playlist: return nil
+        }
+    }
 }
 
 public struct WatchRoute: Hashable, Identifiable, Sendable {
@@ -97,6 +118,7 @@ public final class AppState {
     public var isSearchExpanded = false
     public var searchFocusRequestID = UUID()
     public var watchRefreshID = UUID()
+    public var isSidebarPlaylistsExpanded = false
 
     public private(set) var searchHistory = SearchHistory()
     public private(set) var accountInfo: AccountInfo?
@@ -1109,6 +1131,7 @@ public final class AppState {
         selectedDestination = .home
         lastActivatedDestination = nil
         lastActivatedAt = .distantPast
+        isSidebarPlaylistsExpanded = false
         navigationPath.removeAll()
         pictureInPictureRoute = nil
         selectedSubscriptionChannel = nil
