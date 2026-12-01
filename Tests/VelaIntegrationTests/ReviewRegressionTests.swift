@@ -1577,4 +1577,283 @@ struct ReviewRegressionTests {
         await bootstrapTask.value
         #expect(appState.feedStore(for: .home).items.map(\.id) == ["offline-home-1"])
     }
+
+    @Test("AuthSessionManager.syncSessionCookies refreshes same-account cookies without resetting UI and detects account change")
+    func syncSessionCookiesPreservesUIForSameAccountAndDetectsAccountSwitch() async throws {
+        @MainActor
+        final class MutableCookieStore: CookieStoreProviding {
+            var stored: [HTTPCookie]
+            init(stored: [HTTPCookie]) { self.stored = stored }
+            func allCookies() async -> [HTTPCookie] { stored }
+            func deleteCookie(_ cookie: HTTPCookie) async { stored.removeAll { $0 === cookie } }
+        }
+
+        enum YouTubeCookieError: Error { case invalid }
+        func makeYouTubeCookie(name: String, value: String) throws -> HTTPCookie {
+            guard let cookie = HTTPCookie(properties: [
+                .domain: ".youtube.com",
+                .path: "/",
+                .name: name,
+                .value: value,
+                .secure: "TRUE"
+            ]) else {
+                throw YouTubeCookieError.invalid
+            }
+            return cookie
+        }
+
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let cookieStore = MutableCookieStore(stored: [
+            try makeYouTubeCookie(name: "SAPISID", value: "sapi-acct-1"),
+            try makeYouTubeCookie(name: "__Secure-1PSIDTS", value: "ts-initial"),
+            try makeYouTubeCookie(name: "SIDCC", value: "cc-initial")
+        ])
+
+        let auth = AuthSessionManager(
+            innerTube: service,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            cookieStore: cookieStore
+        )
+
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+        await appState.bootstrap()
+
+        appState.openVideo(VideoItem(id: "vid-active", title: "Active", channelName: "Chan"))
+        appState.submitSearch(query: "keep my ui")
+        let initialGeneration = appState.sessionGeneration
+
+        // Rotate short-lived cookies for the SAME account.
+        cookieStore.stored = [
+            try makeYouTubeCookie(name: "SAPISID", value: "sapi-acct-1"),
+            try makeYouTubeCookie(name: "__Secure-1PSIDTS", value: "ts-rotated"),
+            try makeYouTubeCookie(name: "SIDCC", value: "cc-rotated")
+        ]
+
+        let sameAccountResult = await auth.syncSessionCookies()
+        #expect(sameAccountResult == .cookiesRefreshed)
+        #expect(appState.sessionGeneration == initialGeneration)
+        #expect(appState.submittedSearchQuery == "keep my ui")
+        let updatedHeader = await service.lastUpdatedCredentials?.cookieHeader(
+            for: URL(string: "https://www.youtube.com/youtubei/v1/browse")!
+        )
+        #expect(updatedHeader?.contains("__Secure-1PSIDTS=ts-rotated") == true)
+        #expect(updatedHeader?.contains("SIDCC=cc-rotated") == true)
+
+        // Repeated sync with unchanged cookies reports .unchanged.
+        let unchangedResult = await auth.syncSessionCookies()
+        #expect(unchangedResult == .unchanged)
+
+        // Switching SAPISID in cookie store reports .accountChanged and AppState resets cleanly.
+        cookieStore.stored = [
+            try makeYouTubeCookie(name: "SAPISID", value: "sapi-acct-2"),
+            try makeYouTubeCookie(name: "__Secure-1PSIDTS", value: "ts-acct-2")
+        ]
+        await appState.syncSessionCookiesIfNeeded()
+        #expect(appState.sessionGeneration > initialGeneration)
+        #expect(appState.submittedSearchQuery == nil)
+        #expect(auth.credentials.sapisid == "sapi-acct-2")
+    }
+
+    @Test("FeedStore.refresh(force: true) unsticks hung refresh and failure on populated store sets refreshErrorMessage")
+    func feedStoreForceRefreshUnsticksAndPreservesItemsOnError() async throws {
+        enum RefreshErr: Error, LocalizedError {
+            case failed
+            var errorDescription: String? { "Ошибка обновления" }
+        }
+
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let hungGate = AsyncGate()
+
+        let store = FeedStore(source: .home, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        await service.setHomeHandler { _ in
+            FeedPage(items: [VideoItem(id: "initial-1", title: "Initial", channelName: "Chan")])
+        }
+        await store.refresh(using: service)
+        #expect(store.items.map(\.id) == ["initial-1"])
+        #expect(store.isStale(maxAge: 60) == false)
+
+        store.markStale()
+        #expect(store.isStale(maxAge: 60) == true)
+
+        // Failure while populated sets refreshErrorMessage without wiping items.
+        await service.setHomeHandler { _ in throw RefreshErr.failed }
+        await store.refresh(using: service)
+        #expect(store.items.map(\.id) == ["initial-1"])
+        #expect(store.errorMessage == nil)
+        #expect(store.refreshErrorMessage == "Ошибка обновления")
+        store.dismissRefreshError()
+        #expect(store.refreshErrorMessage == nil)
+
+        // Start a hung refresh, verify non-forced refresh is ignored, then force: true recovers immediately.
+        await service.setHomeHandler { _ in
+            await hungGate.arriveAndWaitForRelease()
+            return FeedPage(items: [VideoItem(id: "stale-hung", title: "Hung", channelName: "Chan")])
+        }
+        let hungTask = Task { await store.refresh(using: service) }
+        await hungGate.waitUntilArrived()
+        #expect(store.isLoading == true)
+
+        await store.refresh(using: service, force: false)
+        #expect(await service.fetchedHomeCount == 3)
+
+        await service.setHomeHandler { _ in
+            FeedPage(items: [VideoItem(id: "fresh-2", title: "Fresh", channelName: "Chan")])
+        }
+        await store.refresh(using: service, force: true)
+        #expect(store.items.map(\.id) == ["fresh-2"])
+        #expect(store.isLoading == false)
+
+        await hungGate.release()
+        await hungTask.value
+        #expect(store.items.map(\.id) == ["fresh-2"])
+    }
+
+    @Test("AppState.refreshActiveFeed and handleSystemWakeOrNetworkRecovery reset session, sync cookies, and unstick hung feed")
+    func appStateRecoveryUnsticksHungFeedAndResetsSession() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let creds = AuthCredentials(cookieHeader: "SAPISID=sapi-rec", sapisid: "sapi-rec")
+        let service = MockInnerTubeService()
+        let hungGate = AsyncGate()
+
+        let auth = MockAuthSession(credentials: creds, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        var syncCount = 0
+        auth.syncSessionCookiesHandler = {
+            syncCount += 1
+            return .cookiesRefreshed
+        }
+
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+        let store = appState.feedStore(for: .home)
+
+        await service.setHomeHandler { _ in
+            await hungGate.arriveAndWaitForRelease()
+            return FeedPage(items: [VideoItem(id: "hung-item", title: "Hung", channelName: "Chan")])
+        }
+
+        let hungTask = Task { await store.refresh(using: service) }
+        await hungGate.waitUntilArrived()
+        #expect(appState.isActiveFeedRefreshing == true)
+
+        // Manual refreshActiveFeed syncs cookies, refreshes client context if stale, and recovers hung feed.
+        await service.setHomeHandler { _ in
+            FeedPage(items: [VideoItem(id: "recovered-1", title: "Recovered 1", channelName: "Chan")])
+        }
+        await appState.refreshActiveFeed()
+        #expect(store.items.map(\.id) == ["recovered-1"])
+        #expect(syncCount >= 1)
+        #expect(await service.bootstrapIfStaleCount >= 1)
+
+        await hungGate.release()
+        await hungTask.value
+
+        // Mark stale and trigger wake recovery -> resets network session, syncs cookies, and refreshes active feed.
+        store.markStale()
+        await service.setHomeHandler { _ in
+            FeedPage(items: [VideoItem(id: "wake-2", title: "After Wake", channelName: "Chan")])
+        }
+        await appState.handleSystemWakeOrNetworkRecovery()
+        #expect(await service.resetNetworkSessionCount == 1)
+        #expect(store.items.map(\.id) == ["wake-2"])
+    }
+
+    @Test("Tiny PiP panel allows 128x72 sizing, toggles compact hover controls, and scales drag/edge hit zones")
+    func tinyPictureInPictureWindowControlsAndHitZones() throws {
+        let _ = NSApplication.shared
+
+        #expect(PictureInPictureWindowController.minimumPanelSize == NSSize(width: 128, height: 72))
+
+        let controller = PictureInPictureWindowController()
+        let hostedWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 270), configuration: WKWebViewConfiguration())
+        controller.show(webView: hostedWebView, title: "Mini PiP")
+        defer { controller.hide() }
+
+        let panel = try #require(controller.activePanel)
+        #expect(panel.minSize == NSSize(width: 128, height: 72))
+        panel.contentView?.layoutSubtreeIfNeeded()
+        #expect(controller.isCompactHoverBarActive == false)
+
+        panel.setContentSize(PictureInPictureWindowController.minimumPanelSize)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        #expect(panel.frame.size == NSSize(width: 128, height: 72))
+        #expect(controller.isCompactHoverBarActive == true)
+
+        // Hit margins remain 54/10 at 480x270 and shrink proportionally at 128x72.
+        let standardMargins = PlayerWKWebView.pictureInPictureHitMargins(for: NSSize(width: 480, height: 270))
+        #expect(standardMargins.bottomControlHeight == 54)
+        #expect(standardMargins.resizeMargin == 10)
+
+        let tinyMargins = PlayerWKWebView.pictureInPictureHitMargins(for: NSSize(width: 128, height: 72))
+        #expect(tinyMargins.resizeMargin < 10)
+        #expect(tinyMargins.bottomControlHeight == tinyMargins.resizeMargin)
+
+        // Verify dragging the interior of a 128x72 PiP window performs window drag without pausing video, while edges pass through.
+        let tinyWindow = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 128, height: 72),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let container = PlayerContainerNSView(frame: NSRect(x: 0, y: 0, width: 128, height: 72))
+        let playerWebView = PlayerWKWebView(frame: NSRect(x: 0, y: 0, width: 128, height: 72), configuration: WKWebViewConfiguration())
+        tinyWindow.contentView = container
+        container.attach(webView: playerWebView)
+        container.layoutSubtreeIfNeeded()
+        playerWebView.isInPictureInPicture = true
+
+        var draggedCount = 0
+        var replayedClicks = 0
+        playerWebView.onPerformWindowDrag = { _, _ in draggedCount += 1 }
+        playerWebView.onReplayClickEvents = { _, _, _ in replayedClicks += 1 }
+
+        func makeMouseEvent(_ type: NSEvent.EventType, point: NSPoint, eventNumber: Int) throws -> NSEvent {
+            try #require(
+                NSEvent.mouseEvent(
+                    with: type,
+                    location: point,
+                    modifierFlags: [],
+                    timestamp: 10.0,
+                    windowNumber: tinyWindow.windowNumber,
+                    context: nil,
+                    eventNumber: eventNumber,
+                    clickCount: 1,
+                    pressure: type == .leftMouseUp ? 0 : 1
+                )
+            )
+        }
+
+        // Center-ish point (64, 24) would be inside bottomY <= 54 on large PiP, but in tiny 128x72 PiP it is draggable!
+        let down = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 64, y: 24), eventNumber: 1)
+        let drag = try makeMouseEvent(.leftMouseDragged, point: NSPoint(x: 70, y: 24), eventNumber: 1)
+        let up = try makeMouseEvent(.leftMouseUp, point: NSPoint(x: 70, y: 24), eventNumber: 1)
+        #expect(playerWebView.handleLocalEvent(down) == nil)
+        #expect(playerWebView.handleLocalEvent(drag) == nil)
+        #expect(playerWebView.handleLocalEvent(up) == nil)
+        #expect(draggedCount == 1)
+        #expect(replayedClicks == 0)
+
+        // Left resize edge at x = 3 passes straight through to window resizing.
+        let leftEdge = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 3, y: 36), eventNumber: 2)
+        #expect(playerWebView.handleLocalEvent(leftEdge) === leftEdge)
+    }
 }

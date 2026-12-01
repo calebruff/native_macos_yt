@@ -94,6 +94,7 @@ struct RootView: View {
                         Task { await appState.refreshActiveFeed() }
                     } label: {
                         Label("Обновить", systemImage: "arrow.clockwise")
+                            .opacity(appState.isActiveFeedRefreshing ? 0.45 : 1.0)
                     }
                     .help("Обновить (⌘R)")
                 }

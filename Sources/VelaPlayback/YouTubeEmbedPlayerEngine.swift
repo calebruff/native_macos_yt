@@ -32,6 +32,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     public var onRestoreFromPictureInPicture: (@MainActor () -> Void)?
     public var onPictureInPictureClosed: (@MainActor () -> Void)?
+    public var onWebViewNavigationDidFinish: (@MainActor () -> Void)?
 
     private var pendingStartSeconds: TimeInterval = 0
     private var didAutoFallbackForCurrentVideo = false
@@ -525,6 +526,12 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         decisionHandler(Self.isAllowedMainFrameNavigationURL(url) ? .allow : .cancel)
     }
 
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let host = webView.url?.host?.lowercased(), Self.allowedYouTubeHosts.contains(host) {
+            onWebViewNavigationDidFinish?()
+        }
+    }
+
     // MARK: - Media Keys & Now Playing
 
     private func configureRemoteCommandCenterIfNeeded() {
@@ -592,8 +599,16 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
           html, body {
             margin: 0 !important;
             padding: 0 !important;
+            min-width: 0 !important;
+            min-height: 0 !important;
             background: #000 !important;
             overflow: hidden !important;
+          }
+          #movie_player,
+          #movie_player .html5-video-container,
+          #movie_player video.html5-main-video {
+            min-width: 0 !important;
+            min-height: 0 !important;
           }
           .ytp-pause-overlay,
           .ytp-endscreen-content,
@@ -602,6 +617,20 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
           .ytp-show-cards-title,
           .ytp-impression-link {
             display: none !important;
+          }
+          @media (max-width: 240px) {
+            .ytp-chrome-top,
+            .ytp-gradient-top,
+            .ytp-watermark,
+            .ytp-bezel-text-wrapper {
+              display: none !important;
+            }
+          }
+          @media (max-width: 210px) {
+            .ytp-chrome-bottom,
+            .ytp-gradient-bottom {
+              display: none !important;
+            }
           }
         `;
       }
@@ -618,6 +647,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             background: #000 !important;
             margin: 0 !important;
             padding: 0 !important;
+            min-width: 0 !important;
+            min-height: 0 !important;
             overflow: hidden !important;
           }
           #movie_player {
@@ -626,6 +657,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             left: 0 !important;
             width: 100vw !important;
             height: 100vh !important;
+            min-width: 0 !important;
+            min-height: 0 !important;
             max-width: 100vw !important;
             max-height: 100vh !important;
             z-index: 2147483647 !important;
@@ -637,6 +670,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             left: 0 !important;
             width: 100% !important;
             height: 100% !important;
+            min-width: 0 !important;
+            min-height: 0 !important;
           }
           #movie_player video.html5-main-video {
             position: absolute !important;
@@ -644,7 +679,23 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             left: 0 !important;
             width: 100% !important;
             height: 100% !important;
+            min-width: 0 !important;
+            min-height: 0 !important;
             object-fit: contain !important;
+          }
+          @media (max-width: 240px) {
+            .ytp-chrome-top,
+            .ytp-gradient-top,
+            .ytp-watermark,
+            .ytp-bezel-text-wrapper {
+              display: none !important;
+            }
+          }
+          @media (max-width: 210px) {
+            .ytp-chrome-bottom,
+            .ytp-gradient-bottom {
+              display: none !important;
+            }
           }
         `;
       }

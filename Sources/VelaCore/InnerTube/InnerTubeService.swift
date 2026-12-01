@@ -3,6 +3,8 @@ import Foundation
 public protocol InnerTubeService: Sendable {
     func updateCredentials(_ newCredentials: AuthCredentials) async
     func bootstrapClientContext() async
+    func bootstrapClientContextIfStale(maxAge: TimeInterval) async
+    func resetNetworkSession() async
     func fetchHome(continuation: String?) async throws -> FeedPage
     func fetchSubscriptionsFeed(continuation: String?) async throws -> FeedPage
     func fetchSubscribedChannels() async throws -> [ChannelSummary]
@@ -21,6 +23,12 @@ public protocol InnerTubeService: Sendable {
 }
 
 public extension InnerTubeService {
+    func bootstrapClientContextIfStale(maxAge: TimeInterval = 1800) async {
+        await bootstrapClientContext()
+    }
+
+    func resetNetworkSession() async {}
+
     func fetchHome() async throws -> FeedPage {
         try await fetchHome(continuation: nil)
     }

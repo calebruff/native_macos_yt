@@ -159,9 +159,14 @@ public final class AppState {
     @ObservationIgnored private var destinationRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var searchHistorySaveTask: Task<Void, Never>?
     @ObservationIgnored private var watchLaterSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var sidebarMetadataRequestID: UInt64 = 0
+    @ObservationIgnored private var playlistRefreshRequestID: UInt64 = 0
 
     @ObservationIgnored private var lastActivatedDestination: SidebarDestination?
     @ObservationIgnored private var lastActivatedAt: Date = .distantPast
+    @ObservationIgnored private var lastWebViewCookieSyncAt: Date = .distantPast
+    @ObservationIgnored private var lastWakeRecoveryAt: Date = .distantPast
+    @ObservationIgnored private var lastActiveSyncAt: Date = .distantPast
     @ObservationIgnored private var pictureInPictureRoute: WatchRoute?
 
     public var retainedFeedSources: [FeedSource] {
@@ -220,9 +225,23 @@ public final class AppState {
             embed.onPictureInPictureClosed = { [weak self] in
                 self?.handlePictureInPictureClosed()
             }
+            embed.onWebViewNavigationDidFinish = { [weak self] in
+                self?.handleWebViewNavigationDidFinish()
+            }
         }
         resolvedUpdater.onWillRestartForUpdate = { [weak self] in
             self?.playerEngine.stop()
+        }
+        Task { [weak self] in
+            await self?.attachInnerTubeRecoveryHandlerIfNeeded()
+        }
+    }
+
+    private func attachInnerTubeRecoveryHandlerIfNeeded() async {
+        guard let client = innerTube as? InnerTubeClient else { return }
+        await client.setSessionRecoveryHandler { [weak self] in
+            guard let self else { return nil }
+            return await self.recoverSessionCredentialsForInnerTube()
         }
     }
 
@@ -237,6 +256,9 @@ public final class AppState {
             bootstrapActiveCount -= 1
             isBootstrapping = (bootstrapActiveCount > 0)
         }
+
+        await attachInnerTubeRecoveryHandlerIfNeeded()
+        guard !Task.isCancelled, !isSigningOut else { return }
 
         let startGeneration = sessionGeneration
         let startNamespace = currentCacheNamespace
@@ -281,6 +303,8 @@ public final class AppState {
 
     public func onAuthenticated() async {
         guard !isSigningOut else { return }
+        await attachInnerTubeRecoveryHandlerIfNeeded()
+        guard !isSigningOut, !Task.isCancelled else { return }
         if auth.isAuthenticated, let targetNamespace = currentCacheNamespace {
             if searchHistoryOwnerNamespace == targetNamespace, let pendingHistorySave = searchHistorySaveTask {
                 await pendingHistorySave.value
@@ -389,9 +413,49 @@ public final class AppState {
         watchLaterOwnerNamespace = namespace
     }
 
-    public func loadSidebarMetadata() async {
-        guard !isSigningOut, auth.isAuthenticated, !isLoadingSidebarMetadata else { return }
+    public func syncSessionCookiesIfNeeded() async {
+        guard !isSigningOut, auth.isAuthenticated else { return }
+        switch await auth.syncSessionCookies() {
+        case .unchanged, .cookiesRefreshed:
+            break
+        case .accountChanged:
+            await onAuthenticated()
+        }
+    }
+
+    private func recoverSessionCredentialsForInnerTube() async -> AuthCredentials? {
+        guard !isSigningOut, auth.isAuthenticated else { return nil }
+        switch await auth.syncSessionCookies() {
+        case .cookiesRefreshed, .unchanged:
+            return auth.credentials
+        case .accountChanged:
+            Task { @MainActor [weak self] in
+                await self?.onAuthenticated()
+            }
+            return nil
+        }
+    }
+
+    private func handleWebViewNavigationDidFinish() {
+        guard !isSigningOut, auth.isAuthenticated else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastWebViewCookieSyncAt) >= 5 else { return }
+        lastWebViewCookieSyncAt = now
+        Task { @MainActor [weak self] in
+            await self?.syncSessionCookiesIfNeeded()
+        }
+    }
+
+    public func loadSidebarMetadata(force: Bool = false) async {
+        guard !isSigningOut, auth.isAuthenticated else { return }
+        if isLoadingSidebarMetadata {
+            guard force else { return }
+            sidebarMetadataTask?.cancel()
+            sidebarMetadataTask = nil
+        }
         let generation = sessionGeneration
+        sidebarMetadataRequestID &+= 1
+        let requestID = sidebarMetadataRequestID
         guard let namespace = currentCacheNamespace else { return }
         let watchLaterMutationVersionAtStart = watchLaterMutationVersion
         isLoadingSidebarMetadata = true
@@ -408,12 +472,13 @@ public final class AppState {
 
         let (channels, playlists, account, watchLaterPage) = await task.value
 
-        if generation == sessionGeneration {
+        if generation == sessionGeneration, sidebarMetadataRequestID == requestID {
             sidebarMetadataTask = nil
             isLoadingSidebarMetadata = false
         }
         guard !isSigningOut,
               generation == sessionGeneration,
+              sidebarMetadataRequestID == requestID,
               !Task.isCancelled,
               auth.isAuthenticated,
               currentCacheNamespace == namespace else {
@@ -426,12 +491,14 @@ public final class AppState {
         }
         guard !isSigningOut,
               generation == sessionGeneration,
+              sidebarMetadataRequestID == requestID,
               !Task.isCancelled,
               auth.isAuthenticated,
               currentCacheNamespace == namespace else { return }
 
         if let playlists {
-            guard let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation) else {
+            guard let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation),
+                  sidebarMetadataRequestID == requestID else {
                 return
             }
             mergePlaylistsPreservingThumbnails(playlists, existing: existingPlaylists)
@@ -440,6 +507,7 @@ public final class AppState {
         }
         guard !isSigningOut,
               generation == sessionGeneration,
+              sidebarMetadataRequestID == requestID,
               !Task.isCancelled,
               auth.isAuthenticated,
               currentCacheNamespace == namespace else { return }
@@ -455,6 +523,7 @@ public final class AppState {
                 let cachedIDs = await snapshotCache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace) ?? []
                 guard !isSigningOut,
                       generation == sessionGeneration,
+                      sidebarMetadataRequestID == requestID,
                       !Task.isCancelled,
                       auth.isAuthenticated,
                       currentCacheNamespace == namespace else { return }
@@ -487,6 +556,7 @@ public final class AppState {
         }
         guard !isSigningOut,
               generation == sessionGeneration,
+              sidebarMetadataRequestID == requestID,
               !Task.isCancelled,
               auth.isAuthenticated,
               currentCacheNamespace == namespace else { return }
@@ -517,9 +587,16 @@ public final class AppState {
         }
     }
 
-    public func refreshPlaylists() async {
-        guard !isSigningOut, auth.isAuthenticated, !isLoadingPlaylists else { return }
+    public func refreshPlaylists(force: Bool = false) async {
+        guard !isSigningOut, auth.isAuthenticated else { return }
+        if isLoadingPlaylists {
+            guard force else { return }
+            playlistRefreshTask?.cancel()
+            playlistRefreshTask = nil
+        }
         let generation = sessionGeneration
+        playlistRefreshRequestID &+= 1
+        let requestID = playlistRefreshRequestID
         guard let namespace = currentCacheNamespace else { return }
         isLoadingPlaylists = true
 
@@ -530,12 +607,13 @@ public final class AppState {
         playlistRefreshTask = task
         let playlists = await task.value
 
-        if generation == sessionGeneration {
+        if generation == sessionGeneration, playlistRefreshRequestID == requestID {
             playlistRefreshTask = nil
             isLoadingPlaylists = false
         }
         guard !isSigningOut,
               generation == sessionGeneration,
+              playlistRefreshRequestID == requestID,
               !Task.isCancelled,
               auth.isAuthenticated,
               currentCacheNamespace == namespace else {
@@ -543,7 +621,8 @@ public final class AppState {
         }
 
         if let playlists {
-            guard let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation) else {
+            guard let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation),
+                  playlistRefreshRequestID == requestID else {
                 return
             }
             attemptedPlaylistThumbnailIDs.removeAll()
@@ -638,6 +717,22 @@ public final class AppState {
             return .channel(channel)
         }
         return selectedDestination.feedSource
+    }
+
+    public var isActiveFeedRefreshing: Bool {
+        let _ = sessionGeneration
+        if let topRoute = navigationPath.last {
+            switch topRoute {
+            case .playlist(let playlist):
+                return feedStores[.playlist(playlist)]?.isLoading ?? false
+            case .watch:
+                return false
+            }
+        }
+        if selectedDestination == .playlists && submittedSearchQuery == nil {
+            return isLoadingPlaylists
+        }
+        return activeFeedSource.flatMap { feedStores[$0]?.isLoading } ?? false
     }
 
     public var currentScreenTitle: String {
@@ -761,6 +856,8 @@ public final class AppState {
         lastActivatedDestination = destination
         lastActivatedAt = now
 
+        let isReselectingCurrent = (selectedDestination == destination && submittedSearchQuery == nil && navigationPath.isEmpty)
+
         submittedSearchQuery = nil
         isSearchExpanded = false
         if destination != .subscriptions {
@@ -775,17 +872,31 @@ public final class AppState {
         destinationRefreshTask?.cancel()
         destinationRefreshTask = nil
 
-        if destination == .home && auth.isAuthenticated {
-            let generation = sessionGeneration
+        guard auth.isAuthenticated else { return }
+        let generation = sessionGeneration
+
+        if destination == .home {
             destinationRefreshTask = Task { [weak self] in
                 guard let self, self.sessionGeneration == generation else { return }
-                await self.feedStore(for: .home).refresh(using: self.innerTube)
+                await self.syncSessionCookiesIfNeeded()
+                guard !self.isSigningOut, self.sessionGeneration == generation, !Task.isCancelled else { return }
+                await self.feedStore(for: .home).refresh(using: self.innerTube, force: true)
             }
-        } else if destination == .playlists && auth.isAuthenticated {
-            let generation = sessionGeneration
+        } else if destination == .playlists {
             destinationRefreshTask = Task { [weak self] in
                 guard let self, self.sessionGeneration == generation else { return }
-                await self.refreshPlaylists()
+                await self.syncSessionCookiesIfNeeded()
+                guard !self.isSigningOut, self.sessionGeneration == generation, !Task.isCancelled else { return }
+                await self.refreshPlaylists(force: isReselectingCurrent)
+            }
+        } else if let source = destination.feedSource,
+                  let existing = feedStores[source],
+                  (isReselectingCurrent || existing.isStale(maxAge: 60)) {
+            destinationRefreshTask = Task { [weak self] in
+                guard let self, self.sessionGeneration == generation else { return }
+                await self.syncSessionCookiesIfNeeded()
+                guard !self.isSigningOut, self.sessionGeneration == generation, !Task.isCancelled else { return }
+                await existing.refresh(using: self.innerTube, force: isReselectingCurrent)
             }
         }
     }
@@ -802,6 +913,7 @@ public final class AppState {
             pictureInPictureRoute = nil
             playerEngine.exitPictureInPicture()
         }
+        feedStores[.history]?.markStale()
         let route = WatchRoute(video: video, startSeconds: startSeconds)
         var next = navigationPath.filter {
             if case .watch = $0 { return false }
@@ -1235,10 +1347,16 @@ public final class AppState {
 
     public func refreshActiveFeed() async {
         guard !isSigningOut else { return }
+        let startGeneration = sessionGeneration
+        await syncSessionCookiesIfNeeded()
+        guard !isSigningOut, !Task.isCancelled, sessionGeneration == startGeneration else { return }
+        await innerTube.bootstrapClientContextIfStale(maxAge: 1800)
+        guard !isSigningOut, !Task.isCancelled, sessionGeneration == startGeneration else { return }
+
         if let topRoute = navigationPath.last {
             switch topRoute {
             case .playlist(let playlist):
-                await feedStore(for: .playlist(playlist)).refresh(using: innerTube)
+                await feedStore(for: .playlist(playlist)).refresh(using: innerTube, force: true)
             case .watch:
                 watchRefreshID = UUID()
             }
@@ -1246,18 +1364,58 @@ public final class AppState {
         }
 
         if selectedDestination == .playlists && submittedSearchQuery == nil {
-            await refreshPlaylists()
+            await refreshPlaylists(force: true)
             return
         }
 
         guard let source = activeFeedSource else { return }
 
         if selectedDestination == .subscriptions && auth.isAuthenticated {
-            async let meta: () = loadSidebarMetadata()
-            async let feed: () = feedStore(for: source).refresh(using: innerTube)
+            async let meta: () = loadSidebarMetadata(force: true)
+            async let feed: () = feedStore(for: source).refresh(using: innerTube, force: true)
             _ = await (meta, feed)
         } else {
-            await feedStore(for: source).refresh(using: innerTube)
+            await feedStore(for: source).refresh(using: innerTube, force: true)
+        }
+    }
+
+    public func handleSystemWakeOrNetworkRecovery() async {
+        guard !isSigningOut else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastWakeRecoveryAt) >= 2 else { return }
+        lastWakeRecoveryAt = now
+
+        await innerTube.resetNetworkSession()
+        await syncSessionCookiesIfNeeded()
+        guard !isSigningOut, !Task.isCancelled else { return }
+        await innerTube.bootstrapClientContextIfStale(maxAge: 300)
+        guard !isSigningOut, !Task.isCancelled else { return }
+
+        if auth.isAuthenticated,
+           navigationPath.isEmpty,
+           let source = activeFeedSource,
+           let existing = feedStores[source],
+           (existing.isLoading || existing.errorMessage != nil || existing.refreshErrorMessage != nil || existing.isStale(maxAge: 60)) {
+            await existing.refresh(using: innerTube, force: true)
+        }
+    }
+
+    public func handleAppDidBecomeActive() async {
+        guard !isSigningOut, auth.isAuthenticated else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastActiveSyncAt) >= 30 else { return }
+        lastActiveSyncAt = now
+
+        await syncSessionCookiesIfNeeded()
+        guard !isSigningOut, !Task.isCancelled else { return }
+        await innerTube.bootstrapClientContextIfStale(maxAge: 1800)
+        guard !isSigningOut, !Task.isCancelled else { return }
+
+        if navigationPath.isEmpty,
+           let source = activeFeedSource,
+           let existing = feedStores[source],
+           existing.isStale(maxAge: 300) {
+            await existing.refresh(using: innerTube, force: false)
         }
     }
 
@@ -1278,6 +1436,9 @@ public final class AppState {
         selectedDestination = .home
         lastActivatedDestination = nil
         lastActivatedAt = .distantPast
+        lastWebViewCookieSyncAt = .distantPast
+        lastWakeRecoveryAt = .distantPast
+        lastActiveSyncAt = .distantPast
         isSidebarPlaylistsExpanded = false
         navigationPath.removeAll()
         pictureInPictureRoute = nil
@@ -1304,6 +1465,8 @@ public final class AppState {
 
     private func invalidateInFlightSessionWork() {
         sessionGeneration &+= 1
+        sidebarMetadataRequestID &+= 1
+        playlistRefreshRequestID &+= 1
 
         sidebarMetadataTask?.cancel()
         sidebarMetadataTask = nil

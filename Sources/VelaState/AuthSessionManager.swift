@@ -26,6 +26,12 @@ public final class WKHTTPCookieStoreAdapter: CookieStoreProviding {
     }
 }
 
+public enum SessionCookieSyncResult: Sendable, Equatable {
+    case unchanged
+    case cookiesRefreshed
+    case accountChanged
+}
+
 @MainActor
 public protocol AuthSessionProviding: AnyObject, Observable {
     var credentials: AuthCredentials { get }
@@ -34,7 +40,14 @@ public protocol AuthSessionProviding: AnyObject, Observable {
     var isAuthenticated: Bool { get }
 
     func restoreSession() async
+    func syncSessionCookies() async -> SessionCookieSyncResult
     func signOut() async
+}
+
+public extension AuthSessionProviding {
+    func syncSessionCookies() async -> SessionCookieSyncResult {
+        .unchanged
+    }
 }
 
 @MainActor
@@ -92,6 +105,49 @@ public final class AuthSessionManager: AuthSessionProviding {
         if sessionEpoch != epoch || isSigningOut {
             await innerTube.updateCredentials(self.credentials)
         }
+    }
+
+    public func syncSessionCookies() async -> SessionCookieSyncResult {
+        guard !isSigningOut, isAuthenticated else { return .unchanged }
+
+        let epoch = sessionEpoch
+        let previousCredentials = self.credentials
+        let previousNamespace = previousCredentials.cacheNamespace
+
+        let allCookies = await cookieStore.allCookies()
+        guard sessionEpoch == epoch,
+              !isSigningOut,
+              !Task.isCancelled,
+              self.credentials.cacheNamespace == previousNamespace else {
+            return .unchanged
+        }
+
+        let parsed = Self.extractCredentials(from: allCookies)
+        guard parsed.isAuthenticated else {
+            return .unchanged
+        }
+
+        if parsed.cacheNamespace != previousNamespace {
+            self.credentials = parsed
+            await innerTube.updateCredentials(parsed)
+            if sessionEpoch != epoch || isSigningOut {
+                await innerTube.updateCredentials(self.credentials)
+                return .unchanged
+            }
+            return .accountChanged
+        }
+
+        if parsed != previousCredentials {
+            self.credentials = parsed
+            await innerTube.updateCredentials(parsed)
+            if sessionEpoch != epoch || isSigningOut {
+                await innerTube.updateCredentials(self.credentials)
+                return .unchanged
+            }
+            return .cookiesRefreshed
+        }
+
+        return .unchanged
     }
 
     public func signOut() async {

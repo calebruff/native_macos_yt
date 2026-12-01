@@ -30,6 +30,8 @@ actor MockInnerTubeService: InnerTubeService {
     private(set) var lastUpdatedCredentials: AuthCredentials?
     private(set) var fetchedHomeCount = 0
     private(set) var fetchedPlaylistsCount = 0
+    private(set) var resetNetworkSessionCount = 0
+    private(set) var bootstrapIfStaleCount = 0
     private(set) var fetchedPlaylistFeedIDs: [String] = []
     private(set) var fetchedPlaylistThumbnailIDs: [String] = []
     private(set) var likedActions: [(videoId: String, liked: Bool)] = []
@@ -85,6 +87,13 @@ actor MockInnerTubeService: InnerTubeService {
     }
     func bootstrapClientContext() async {
         await bootstrapContextHandler?()
+    }
+    func bootstrapClientContextIfStale(maxAge: TimeInterval) async {
+        bootstrapIfStaleCount += 1
+        await bootstrapContextHandler?()
+    }
+    func resetNetworkSession() async {
+        resetNetworkSessionCount += 1
     }
 
     func fetchHome(continuation: String?) async throws -> FeedPage {
@@ -192,6 +201,7 @@ final class MockAuthSession: AuthSessionProviding {
     var isCheckingSession = false
     var isShowingLoginSheet = false
     var restoreSessionHandler: (@MainActor () async -> Void)?
+    var syncSessionCookiesHandler: (@MainActor () async -> SessionCookieSyncResult)?
     var signOutBeforeClearHandler: (@MainActor () async -> Void)?
     private(set) var signOutCallCount = 0
 
@@ -214,6 +224,10 @@ final class MockAuthSession: AuthSessionProviding {
 
     func restoreSession() async {
         await restoreSessionHandler?()
+    }
+
+    func syncSessionCookies() async -> SessionCookieSyncResult {
+        await syncSessionCookiesHandler?() ?? .unchanged
     }
 
     func signOut() async {

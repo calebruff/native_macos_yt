@@ -122,6 +122,12 @@ public final class PlayerWKWebView: WKWebView {
         }
     }
 
+    public static func pictureInPictureHitMargins(for boundsSize: NSSize) -> (bottomControlHeight: CGFloat, resizeMargin: CGFloat) {
+        let resizeMargin = min(10, max(5, boundsSize.height * 0.10))
+        let bottomControlHeight = boundsSize.width <= 210 ? resizeMargin : min(54, boundsSize.height * 0.30)
+        return (bottomControlHeight, resizeMargin)
+    }
+
     func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
         if isPerformingWindowDrag || isReplayingDeferredClick {
             return event
@@ -157,11 +163,11 @@ public final class PlayerWKWebView: WKWebView {
             let localPoint = convert(event.locationInWindow, from: nil)
             let bottomY = isFlipped ? (bounds.height - localPoint.y) : localPoint.y
             let topY = isFlipped ? localPoint.y : (bounds.height - localPoint.y)
-            let resizeMargin: CGFloat = 10
-            if bottomY <= 54
-                || topY <= resizeMargin
-                || localPoint.x <= resizeMargin
-                || localPoint.x >= bounds.width - resizeMargin {
+            let margins = Self.pictureInPictureHitMargins(for: bounds.size)
+            if bottomY <= margins.bottomControlHeight
+                || topY <= margins.resizeMargin
+                || localPoint.x <= margins.resizeMargin
+                || localPoint.x >= bounds.width - margins.resizeMargin {
                 pendingDragDownEvent = nil
                 return event
             }

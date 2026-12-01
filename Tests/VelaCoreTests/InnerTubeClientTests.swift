@@ -3,51 +3,67 @@ import Testing
 @testable import VelaCore
 
 private final class StubInnerTubeURLProtocol: URLProtocol {
+    typealias ResultHandler = @Sendable (URLRequest) -> Result<(statusCode: Int, headers: [String: String], data: Data), Error>
+
     final class Registry: @unchecked Sendable {
         static let shared = Registry()
         private let lock = NSLock()
         private var handler: ((URLRequest) -> (statusCode: Int, data: Data))?
         private var asyncHandler: (@Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?
+        private var resultHandler: ResultHandler?
         private var recordedRequests: [URLRequest] = []
 
         func configure(_ handler: @escaping (URLRequest) -> (statusCode: Int, data: Data)) {
-            lock.lock()
-            defer { lock.unlock() }
-            self.handler = handler
-            self.asyncHandler = nil
-            self.recordedRequests = []
+            lock.withLock {
+                self.handler = handler
+                self.asyncHandler = nil
+                self.resultHandler = nil
+                self.recordedRequests = []
+            }
+        }
+
+        func configureResult(_ handler: @escaping ResultHandler) {
+            lock.withLock {
+                self.handler = nil
+                self.asyncHandler = nil
+                self.resultHandler = handler
+                self.recordedRequests = []
+            }
         }
 
         func configureAsync(_ handler: @escaping @Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void) {
-            lock.lock()
-            defer { lock.unlock() }
-            self.handler = nil
-            self.asyncHandler = handler
-            self.recordedRequests = []
+            lock.withLock {
+                self.handler = nil
+                self.asyncHandler = handler
+                self.resultHandler = nil
+                self.recordedRequests = []
+            }
         }
 
         func clear() {
-            lock.lock()
-            defer { lock.unlock() }
-            self.handler = nil
-            self.asyncHandler = nil
-            self.recordedRequests = []
+            lock.withLock {
+                self.handler = nil
+                self.asyncHandler = nil
+                self.resultHandler = nil
+                self.recordedRequests = []
+            }
         }
 
         func recordAndTakeHandler(_ request: URLRequest) -> (
             sync: ((URLRequest) -> (statusCode: Int, data: Data))?,
-            async: (@Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?
+            async: (@Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?,
+            result: ResultHandler?
         ) {
-            lock.lock()
-            defer { lock.unlock() }
-            recordedRequests.append(request)
-            return (handler, asyncHandler)
+            lock.withLock {
+                recordedRequests.append(request)
+                return (handler, asyncHandler, resultHandler)
+            }
         }
 
         func requests() -> [URLRequest] {
-            lock.lock()
-            defer { lock.unlock() }
-            return recordedRequests
+            lock.withLock {
+                recordedRequests
+            }
         }
     }
 
@@ -101,6 +117,27 @@ private final class StubInnerTubeURLProtocol: URLProtocol {
             return
         }
         let handlers = Registry.shared.recordAndTakeHandler(request)
+        if let resultHandler = handlers.result {
+            switch resultHandler(request) {
+            case .success(let result):
+                var fields = result.headers
+                if fields["Content-Type"] == nil {
+                    fields["Content-Type"] = "application/json"
+                }
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: result.statusCode,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: fields
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: result.data)
+                client?.urlProtocolDidFinishLoading(self)
+            case .failure(let error):
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+            return
+        }
         if let asyncHandler = handlers.async {
             let box = DeliveryBox(proto: self, url: url)
             activeDelivery = box
@@ -550,5 +587,205 @@ struct InnerTubeClientTests {
                 try await client.editWatchLater(videoId: "vid-html", add: true)
             }
         }
+    }
+
+    private final class SendableBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+
+        init(_ value: Value) {
+            self.value = value
+        }
+
+        func withLock<R>(_ body: (inout Value) -> R) -> R {
+            lock.withLock {
+                body(&value)
+            }
+        }
+    }
+
+    @Test("InnerTube response Set-Cookie headers merge into credentials and reject cross-domain cookies")
+    func responseSetCookieMergingAndCrossDomainRejection() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let now = Date()
+        let initialCookies = [
+            AuthCookie(name: "SAPISID", value: "sapi_stable", domain: ".youtube.com", path: "/", isSecure: true),
+            AuthCookie(name: "__Secure-1PSIDTS", value: "old_ts", domain: ".youtube.com", path: "/", isSecure: true)
+        ]
+        let initialCreds = AuthCredentials(
+            cookieHeader: "__Secure-1PSIDTS=old_ts; SAPISID=sapi_stable",
+            sapisid: "sapi_stable",
+            cookies: initialCookies
+        )
+
+        // Direct mergingResponseCookies rejects foreign domain cookies while keeping SAPISID.
+        let evilCookie = try #require(HTTPCookie(properties: [
+            .domain: ".evil.com",
+            .path: "/",
+            .name: "__Secure-1PSIDTS",
+            .value: "hijacked",
+            .secure: "TRUE"
+        ]))
+        let mergedAfterEvil = initialCreds.mergingResponseCookies(
+            [evilCookie],
+            for: URL(string: "https://www.youtube.com/youtubei/v1/browse")!,
+            now: now
+        )
+        #expect(mergedAfterEvil.sapisid == "sapi_stable")
+        #expect(!mergedAfterEvil.cookieHeader.contains("hijacked"))
+
+        let browseCallCount = SendableBox(0)
+        StubInnerTubeURLProtocol.Registry.shared.configureResult { request in
+            if request.url?.path == "/youtubei/v1/browse" {
+                let callNumber = browseCallCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if callNumber == 1 {
+                    return .success((
+                        statusCode: 200,
+                        headers: ["Set-Cookie": "__Secure-1PSIDTS=rotated_ts; Domain=.youtube.com; Path=/; Secure"],
+                        data: Data("{\"items\":[]}".utf8)
+                    ))
+                }
+                return .success((statusCode: 200, headers: [:], data: Data("{\"items\":[]}".utf8)))
+            }
+            return .success((statusCode: 200, headers: [:], data: Data("{}".utf8)))
+        }
+
+        let client = InnerTubeClient(credentials: initialCreds, session: Self.makeStubSession())
+        _ = try await client.fetchHome()
+        _ = try await client.fetchHome()
+
+        let requests = StubInnerTubeURLProtocol.Registry.shared.requests()
+        #expect(requests.count == 2)
+        #expect(requests[0].value(forHTTPHeaderField: "Cookie")?.contains("__Secure-1PSIDTS=old_ts") == true)
+        #expect(requests[1].value(forHTTPHeaderField: "Cookie")?.contains("__Secure-1PSIDTS=rotated_ts") == true)
+        #expect(requests[1].value(forHTTPHeaderField: "Cookie")?.contains("SAPISID=sapi_stable") == true)
+    }
+
+    @Test("HTTP 401 and silent logged_in=0 trigger coalesced recovery retry while double logged_in=0 throws notAuthenticated")
+    func authRecoveryOn401AndLoggedOutResponse() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let initialCreds = AuthCredentials(cookieHeader: "SAPISID=sapi1; SIDCC=stale_cc", sapisid: "sapi1")
+        let refreshedCreds = AuthCredentials(cookieHeader: "SAPISID=sapi1; SIDCC=fresh_cc", sapisid: "sapi1")
+        let recoveryCalls = SendableBox(0)
+
+        let loggedOutPayload = """
+        {
+          "responseContext": {
+            "serviceTrackingParams": [
+              { "service": "GFEEDBACK", "params": [{ "key": "logged_in", "value": "0" }] }
+            ]
+          }
+        }
+        """
+
+        StubInnerTubeURLProtocol.Registry.shared.configure { request in
+            if request.url?.path == "/sw.js_data" {
+                return (200, Data(#"{"INNERTUBE_CLIENT_VERSION":"2.20261201.00.00"}"#.utf8))
+            }
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            if cookie.contains("SIDCC=stale_cc") {
+                return (200, Data(loggedOutPayload.utf8))
+            }
+            return (200, Data("{\"items\":[]}".utf8))
+        }
+
+        let client = InnerTubeClient(
+            credentials: initialCreds,
+            session: Self.makeStubSession(),
+            sessionRecoveryHandler: {
+                recoveryCalls.withLock { $0 += 1 }
+                return refreshedCreds
+            }
+        )
+
+        async let first: FeedPage = client.fetchHome()
+        async let second: FeedPage = client.fetchSubscriptionsFeed()
+        _ = try await (first, second)
+
+        #expect(recoveryCalls.withLock { $0 } == 1)
+        let browseAfterRecovery = StubInnerTubeURLProtocol.Registry.shared.requests()
+            .filter { $0.url?.path == "/youtubei/v1/browse" }
+            .compactMap { $0.value(forHTTPHeaderField: "Cookie") }
+        #expect(browseAfterRecovery.contains { $0.contains("SIDCC=fresh_cc") })
+
+        // HTTP 401 also recovers when credentials roll back to stale.
+        await client.updateCredentials(AuthCredentials(cookieHeader: "SAPISID=sapi1; SIDCC=stale_cc", sapisid: "sapi1"))
+        recoveryCalls.withLock { $0 = 0 }
+        StubInnerTubeURLProtocol.Registry.shared.configure { request in
+            if request.url?.path == "/sw.js_data" {
+                return (200, Data("{}".utf8))
+            }
+            if request.value(forHTTPHeaderField: "Cookie")?.contains("SIDCC=stale_cc") == true {
+                return (401, Data("{}".utf8))
+            }
+            return (200, Data("{\"items\":[]}".utf8))
+        }
+        _ = try await client.fetchHome()
+        #expect(recoveryCalls.withLock { $0 } == 1)
+
+        // Persistent logged_in="0" after recovery throws InnerTubeError.notAuthenticated.
+        StubInnerTubeURLProtocol.Registry.shared.configure { request in
+            if request.url?.path == "/sw.js_data" {
+                return (200, Data("{}".utf8))
+            }
+            return (200, Data(loggedOutPayload.utf8))
+        }
+        do {
+            _ = try await client.fetchHome()
+            Issue.record("Expected InnerTubeError.notAuthenticated when logged_in=0 persists")
+        } catch let error as InnerTubeError {
+            guard case .notAuthenticated = error else {
+                Issue.record("Unexpected InnerTubeError: \(error)")
+                return
+            }
+        }
+
+        // Mutations like editWatchLater must not trigger logged_in=0 recovery retries.
+        recoveryCalls.withLock { $0 = 0 }
+        StubInnerTubeURLProtocol.Registry.shared.configure { _ in
+            (200, Data(#"{"status":"STATUS_SUCCEEDED","responseContext":{"serviceTrackingParams":[{"service":"GFEEDBACK","params":[{"key":"logged_in","value":"0"}]}]}}"#.utf8))
+        }
+        try await client.editWatchLater(videoId: "vid-1", add: true)
+        #expect(recoveryCalls.withLock { $0 } == 0)
+    }
+
+    @Test("Recoverable URLError retries once while CancellationError propagates without retry")
+    func transportErrorRetryAndCancellationPropagation() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let attemptCount = SendableBox(0)
+        StubInnerTubeURLProtocol.Registry.shared.configureResult { _ in
+            let attempt = attemptCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                return .failure(URLError(.networkConnectionLost))
+            }
+            return .success((statusCode: 200, headers: [:], data: Data("{\"items\":[]}".utf8)))
+        }
+
+        let client = InnerTubeClient(credentials: Self.authCredentials, session: Self.makeStubSession())
+        _ = try await client.fetchHome()
+        #expect(attemptCount.withLock { $0 } == 2)
+
+        attemptCount.withLock { $0 = 0 }
+        StubInnerTubeURLProtocol.Registry.shared.configureResult { _ in
+            attemptCount.withLock { $0 += 1 }
+            return .failure(URLError(.cancelled))
+        }
+
+        do {
+            _ = try await client.fetchHome()
+            Issue.record("Expected CancellationError")
+        } catch {
+            #expect(error is CancellationError)
+        }
+        #expect(attemptCount.withLock { $0 } == 1)
     }
 }

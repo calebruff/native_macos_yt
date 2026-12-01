@@ -36,7 +36,7 @@ struct VideoGridView: View {
                         description: Text(error)
                     )
                     Button("Повторить") {
-                        Task { await store.refresh(using: client) }
+                        Task { await store.refresh(using: client, force: true) }
                     }
                     .buttonStyle(.bordered)
                     .tint(.primary)
@@ -61,6 +61,45 @@ struct VideoGridView: View {
                 .frame(maxWidth: .infinity, minHeight: 360)
                 .padding()
             } else {
+                if let refreshError = store.refreshErrorMessage {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .foregroundStyle(.secondary)
+                        Text(refreshError)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Повторить") {
+                            Task { await store.refresh(using: client, force: true) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.primary)
+                        Button {
+                            store.dismissRefreshError()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Скрыть")
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.secondary.opacity(0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                    )
+                    .padding(.horizontal, 20)
+                    .padding(.top, 14)
+                }
+
                 LazyVGrid(columns: columns, spacing: 24) {
                     ForEach(store.items) { video in
                         VideoCardView(

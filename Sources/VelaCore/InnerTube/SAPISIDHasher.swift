@@ -116,6 +116,62 @@ public struct AuthCredentials: Sendable, Equatable {
             .joined(separator: "; ")
     }
 
+    public func mergingResponseCookies(
+        _ responseCookies: [HTTPCookie],
+        for responseURL: URL,
+        targetURL: URL = AuthCredentials.defaultInnerTubeURL,
+        now: Date = Date()
+    ) -> AuthCredentials {
+        guard !responseCookies.isEmpty, !cookies.isEmpty,
+              let responseHost = responseURL.host, !responseHost.isEmpty,
+              let targetHost = targetURL.host, !targetHost.isEmpty else {
+            return self
+        }
+
+        var merged = cookies
+        for cookie in responseCookies {
+            let authCookie = AuthCookie(
+                name: cookie.name,
+                value: cookie.value,
+                domain: cookie.domain,
+                path: cookie.path,
+                isSecure: cookie.isSecure,
+                expiresDate: cookie.expiresDate,
+                isHostOnly: !cookie.domain.hasPrefix(".")
+            )
+            guard authCookie.matchesDomain(host: responseHost),
+                  authCookie.matchesDomain(host: targetHost) else {
+                continue
+            }
+
+            merged.removeAll { existing in
+                existing.name == authCookie.name
+                    && existing.normalizedDomain == authCookie.normalizedDomain
+                    && existing.path == authCookie.path
+                    && existing.isHostOnly == authCookie.isHostOnly
+            }
+
+            let isUnexpired = authCookie.expiresDate.map { $0 > now } ?? true
+            if isUnexpired && !authCookie.value.isEmpty {
+                merged.append(authCookie)
+            }
+        }
+
+        let matched = Self.matchingCookies(merged, for: targetURL, now: now)
+        let header = matched
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
+
+        return AuthCredentials(
+            cookieHeader: header,
+            sapisid: matched.first(where: { $0.name == "SAPISID" })?.value ?? sapisid,
+            sapisid1p: matched.first(where: { $0.name == "__Secure-1PAPISID" })?.value ?? sapisid1p,
+            sapisid3p: matched.first(where: { $0.name == "__Secure-3PAPISID" })?.value ?? sapisid3p,
+            visitorData: matched.first(where: { $0.name == "VISITOR_INFO1_LIVE" })?.value ?? visitorData,
+            cookies: merged
+        )
+    }
+
     public static func matchingCookies(
         _ cookies: [AuthCookie],
         for url: URL,

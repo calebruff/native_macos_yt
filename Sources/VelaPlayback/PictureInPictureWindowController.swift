@@ -4,12 +4,19 @@ import WebKit
 
 @MainActor
 final class PictureInPictureWindowController: NSObject, NSWindowDelegate {
+    internal static let minimumPanelSize = NSSize(width: 128, height: 72)
+    internal static let maximumPanelSize = NSSize(width: 960, height: 540)
+    internal static let compactLayoutWidthThreshold: CGFloat = 220
+
     var onRestoreRequested: (@MainActor () -> Void)?
     var onCloseRequested: (@MainActor () -> Void)?
     var onDidResize: (@MainActor () -> Void)?
 
     private var panel: PiPPanel?
     private var rootView: PiPContentNSView?
+
+    internal var activePanel: NSPanel? { panel }
+    internal var isCompactHoverBarActive: Bool { rootView?.isCompactLayout ?? false }
 
     func show(webView: WKWebView, title: String) {
         let panel = ensurePanel()
@@ -65,8 +72,9 @@ final class PictureInPictureWindowController: NSObject, NSWindowDelegate {
         created.hasShadow = true
         created.isMovableByWindowBackground = true
         created.isReleasedWhenClosed = false
-        created.minSize = NSSize(width: 320, height: 180)
-        created.maxSize = NSSize(width: 960, height: 540)
+        created.minSize = Self.minimumPanelSize
+        created.contentMinSize = Self.minimumPanelSize
+        created.maxSize = Self.maximumPanelSize
         created.contentAspectRatio = NSSize(width: 16, height: 9)
         created.delegate = self
 
@@ -118,6 +126,9 @@ private final class PiPContentNSView: NSView {
     private let playerContainer = PlayerContainerNSView()
     private let hoverBar = PiPHoverBarNSView()
     private var trackingArea: NSTrackingArea?
+    private var hoverBarHeightConstraint: NSLayoutConstraint!
+    private var appliedCompactLayout: Bool?
+    private(set) var isCompactLayout = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -142,6 +153,8 @@ private final class PiPContentNSView: NSView {
         addSubview(playerContainer)
         addSubview(hoverBar)
 
+        hoverBarHeightConstraint = hoverBar.heightAnchor.constraint(equalToConstant: 36)
+
         NSLayoutConstraint.activate([
             playerContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
             playerContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -151,13 +164,30 @@ private final class PiPContentNSView: NSView {
             hoverBar.leadingAnchor.constraint(equalTo: leadingAnchor),
             hoverBar.trailingAnchor.constraint(equalTo: trailingAnchor),
             hoverBar.topAnchor.constraint(equalTo: topAnchor),
-            hoverBar.heightAnchor.constraint(equalToConstant: 36)
+            hoverBarHeightConstraint
         ])
+
+        updateLayoutForCurrentSize()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        updateLayoutForCurrentSize()
+        super.layout()
+    }
+
+    private func updateLayoutForCurrentSize() {
+        let compact = bounds.width < PictureInPictureWindowController.compactLayoutWidthThreshold
+        guard appliedCompactLayout != compact else { return }
+        appliedCompactLayout = compact
+        isCompactLayout = compact
+        hoverBarHeightConstraint.constant = compact ? 24 : 36
+        layer?.cornerRadius = compact ? 8 : 12
+        hoverBar.setCompactLayout(compact)
     }
 
     func attach(webView: WKWebView) {
@@ -218,6 +248,16 @@ private final class PiPHoverBarNSView: NSView {
     private let restoreButton = FirstMouseButton()
     private let closeButton = FirstMouseButton()
 
+    private var closeTrailingConstraint: NSLayoutConstraint!
+    private var closeTopConstraint: NSLayoutConstraint!
+    private var closeWidthConstraint: NSLayoutConstraint!
+    private var closeHeightConstraint: NSLayoutConstraint!
+    private var restoreTrailingConstraint: NSLayoutConstraint!
+    private var restoreTopConstraint: NSLayoutConstraint!
+    private var restoreWidthConstraint: NSLayoutConstraint!
+    private var restoreHeightConstraint: NSLayoutConstraint!
+    private var currentCompactLayout: Bool?
+
     override var mouseDownCanMoveWindow: Bool { true }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
@@ -261,22 +301,34 @@ private final class PiPHoverBarNSView: NSView {
         addSubview(restoreButton)
         addSubview(closeButton)
 
+        closeTrailingConstraint = closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
+        closeTopConstraint = closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 6)
+        closeWidthConstraint = closeButton.widthAnchor.constraint(equalToConstant: 24)
+        closeHeightConstraint = closeButton.heightAnchor.constraint(equalToConstant: 24)
+
+        restoreTrailingConstraint = restoreButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6)
+        restoreTopConstraint = restoreButton.topAnchor.constraint(equalTo: topAnchor, constant: 6)
+        restoreWidthConstraint = restoreButton.widthAnchor.constraint(equalToConstant: 24)
+        restoreHeightConstraint = restoreButton.heightAnchor.constraint(equalToConstant: 24)
+
         NSLayoutConstraint.activate([
             gripView.centerXAnchor.constraint(equalTo: centerXAnchor),
             gripView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
             gripView.widthAnchor.constraint(equalToConstant: 36),
             gripView.heightAnchor.constraint(equalToConstant: 4),
 
-            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            closeButton.widthAnchor.constraint(equalToConstant: 24),
-            closeButton.heightAnchor.constraint(equalToConstant: 24),
+            closeTrailingConstraint,
+            closeTopConstraint,
+            closeWidthConstraint,
+            closeHeightConstraint,
 
-            restoreButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
-            restoreButton.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            restoreButton.widthAnchor.constraint(equalToConstant: 24),
-            restoreButton.heightAnchor.constraint(equalToConstant: 24)
+            restoreTrailingConstraint,
+            restoreTopConstraint,
+            restoreWidthConstraint,
+            restoreHeightConstraint
         ])
+
+        setCompactLayout(false)
     }
 
     @available(*, unavailable)
@@ -287,6 +339,36 @@ private final class PiPHoverBarNSView: NSView {
     override func layout() {
         super.layout()
         gradientLayer.frame = bounds
+    }
+
+    func setCompactLayout(_ compact: Bool) {
+        guard currentCompactLayout != compact else { return }
+        currentCompactLayout = compact
+
+        gripView.isHidden = compact
+
+        let buttonSize: CGFloat = compact ? 18 : 24
+        let cornerRadius: CGFloat = compact ? 9 : 12
+        let symbolSize: CGFloat = compact ? 9.5 : 11.5
+        let config = NSImage.SymbolConfiguration(pointSize: symbolSize, weight: .semibold)
+
+        closeWidthConstraint.constant = buttonSize
+        closeHeightConstraint.constant = buttonSize
+        restoreWidthConstraint.constant = buttonSize
+        restoreHeightConstraint.constant = buttonSize
+
+        closeTrailingConstraint.constant = compact ? -5 : -8
+        closeTopConstraint.constant = compact ? 3 : 6
+        restoreTrailingConstraint.constant = compact ? -4 : -6
+        restoreTopConstraint.constant = compact ? 3 : 6
+
+        closeButton.layer?.cornerRadius = cornerRadius
+        restoreButton.layer?.cornerRadius = cornerRadius
+
+        restoreButton.image = NSImage(systemSymbolName: "pip.exit", accessibilityDescription: "Вернуть в окно")?
+            .withSymbolConfiguration(config)
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Закрыть «Картинку в картинке»")?
+            .withSymbolConfiguration(config)
     }
 
     private func configureActionButton(

@@ -21,36 +21,50 @@ public enum InnerTubeError: Error, LocalizedError, Sendable {
 }
 
 public actor InnerTubeClient: InnerTubeService {
-    private let session: URLSession
+    public typealias SessionRecoveryHandler = @Sendable () async -> AuthCredentials?
+
+    private var session: URLSession
+    private let ownsSession: Bool
     private var credentials: AuthCredentials
     private var credentialGeneration: UInt64 = 0
     private var clientVersion: String
     private var visitorData: String?
     private var cachedTopbarPremium: Bool?
     private var cachedTopbarAvatarURL: URL?
+    private var sessionRecoveryHandler: SessionRecoveryHandler?
+    private var lastContextBootstrapAt: Date?
+    private var inFlightRecovery: (id: UUID, task: Task<Bool, Never>)?
     private let languageCode: String
     private let regionCode: String
 
     private static let baseEndpoint = URL(string: "https://www.youtube.com/youtubei/v1/")!
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15"
 
+    private static func makeDefaultSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }
+
     public init(
         credentials: AuthCredentials = AuthCredentials(cookieHeader: ""),
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        sessionRecoveryHandler: SessionRecoveryHandler? = nil
     ) {
         if let session {
             self.session = session
+            self.ownsSession = false
         } else {
-            let config = URLSessionConfiguration.ephemeral
-            config.httpMaximumConnectionsPerHost = 6
-            config.timeoutIntervalForRequest = 15
-            config.timeoutIntervalForResource = 30
-            config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            config.httpShouldSetCookies = false
-            self.session = URLSession(configuration: config)
+            self.session = Self.makeDefaultSession()
+            self.ownsSession = true
         }
 
         self.credentials = credentials
+        self.sessionRecoveryHandler = sessionRecoveryHandler
         self.clientVersion = "2.20261101.00.00"
         self.visitorData = credentials.visitorData
 
@@ -59,19 +73,44 @@ public actor InnerTubeClient: InnerTubeService {
         self.regionCode = Locale.current.region?.identifier ?? "US"
     }
 
+    public func setSessionRecoveryHandler(_ handler: SessionRecoveryHandler?) {
+        self.sessionRecoveryHandler = handler
+    }
+
     public func updateCredentials(_ newCredentials: AuthCredentials) {
-        let accountChanged = (self.credentials != newCredentials)
+        let accountChanged = (self.credentials.cacheNamespace != newCredentials.cacheNamespace)
         self.credentials = newCredentials
         if let vData = newCredentials.visitorData, !vData.isEmpty {
             self.visitorData = vData
-        } else {
+        } else if accountChanged || !newCredentials.isAuthenticated {
             self.visitorData = nil
         }
         if accountChanged || !newCredentials.isAuthenticated {
             credentialGeneration &+= 1
             self.cachedTopbarPremium = nil
             self.cachedTopbarAvatarURL = nil
+            self.lastContextBootstrapAt = nil
+            self.inFlightRecovery?.task.cancel()
+            self.inFlightRecovery = nil
         }
+    }
+
+    public func resetNetworkSession() async {
+        performSessionReset()
+    }
+
+    private func performSessionReset() {
+        guard ownsSession else { return }
+        let oldSession = session
+        session = Self.makeDefaultSession()
+        oldSession.finishTasksAndInvalidate()
+    }
+
+    public func bootstrapClientContextIfStale(maxAge: TimeInterval = 1800) async {
+        if let lastContextBootstrapAt, Date().timeIntervalSince(lastContextBootstrapAt) < maxAge {
+            return
+        }
+        await bootstrapClientContext()
     }
 
     /// Refreshes clientVersion and visitorData from YouTube's lightweight bootstrap response when online.
@@ -93,6 +132,9 @@ public actor InnerTubeClient: InnerTubeService {
                 return
             }
 
+            applyResponseCookies(from: http, url: url, requestGeneration: generation)
+            self.lastContextBootstrapAt = Date()
+
             if let versionMatch = Self.firstRegexCapture(#""INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)""#, in: rawText)
                 ?? Self.firstRegexCapture(#"2\.\d{8}\.\d{2}\.\d{2}"#, in: rawText, fullMatch: true) {
                 self.clientVersion = versionMatch
@@ -110,13 +152,13 @@ public actor InnerTubeClient: InnerTubeService {
 
     public func fetchHome(continuation: String? = nil) async throws -> FeedPage {
         let generation = credentialGeneration
-        var payload: [String: Any] = ["context": makeContext()]
+        var extra: [String: any Sendable] = [:]
         if let continuation {
-            payload["continuation"] = continuation
+            extra["continuation"] = continuation
         } else {
-            payload["browseId"] = "FEwhat_to_watch"
+            extra["browseId"] = "FEwhat_to_watch"
         }
-        let data = try await post(path: "browse", body: payload)
+        let data = try await post(path: "browse", extraBody: extra)
         if generation == credentialGeneration {
             if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
                 cachedTopbarPremium = topbarPremium
@@ -131,13 +173,13 @@ public actor InnerTubeClient: InnerTubeService {
     public func fetchSubscriptionsFeed(continuation: String? = nil) async throws -> FeedPage {
         try requireAuth()
         let generation = credentialGeneration
-        var payload: [String: Any] = ["context": makeContext()]
+        var extra: [String: any Sendable] = [:]
         if let continuation {
-            payload["continuation"] = continuation
+            extra["continuation"] = continuation
         } else {
-            payload["browseId"] = "FEsubscriptions"
+            extra["browseId"] = "FEsubscriptions"
         }
-        let data = try await post(path: "browse", body: payload)
+        let data = try await post(path: "browse", extraBody: extra)
         if generation == credentialGeneration {
             if let topbarPremium = InnerTubeParsers.parseIsPremiumFromTopbar(data: data) {
                 cachedTopbarPremium = topbarPremium
@@ -152,10 +194,8 @@ public actor InnerTubeClient: InnerTubeService {
     public func fetchSubscribedChannels() async throws -> [ChannelSummary] {
         try requireAuth()
 
-        let guideBody = try serializeBody()
-        let channelsBody = try serializeBody(["browseId": "FEchannels"])
-        async let guideTask = try? post(path: "guide", bodyData: guideBody)
-        async let channelsTask = try? post(path: "browse", bodyData: channelsBody)
+        async let guideTask = try? post(path: "guide")
+        async let channelsTask = try? post(path: "browse", extraBody: ["browseId": "FEchannels"])
 
         let (guideData, channelsData) = await (guideTask, channelsTask)
         if guideData == nil && channelsData == nil {
@@ -165,26 +205,26 @@ public actor InnerTubeClient: InnerTubeService {
     }
 
     public func fetchChannelVideos(channelId: String, continuation: String? = nil) async throws -> FeedPage {
-        var payload: [String: Any] = ["context": makeContext()]
+        var extra: [String: any Sendable] = [:]
         if let continuation {
-            payload["continuation"] = continuation
+            extra["continuation"] = continuation
         } else {
-            payload["browseId"] = channelId
-            payload["params"] = "EgZ2aWRlb3PyBgQKAjoA" // Videos tab only (excludes Shorts & Community tabs)
+            extra["browseId"] = channelId
+            extra["params"] = "EgZ2aWRlb3PyBgQKAjoA" // Videos tab only (excludes Shorts & Community tabs)
         }
-        let data = try await post(path: "browse", body: payload)
+        let data = try await post(path: "browse", extraBody: extra)
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
     }
 
     public func fetchHistory(continuation: String? = nil) async throws -> FeedPage {
         try requireAuth()
-        var payload: [String: Any] = ["context": makeContext()]
+        var extra: [String: any Sendable] = [:]
         if let continuation {
-            payload["continuation"] = continuation
+            extra["continuation"] = continuation
         } else {
-            payload["browseId"] = "FEhistory"
+            extra["browseId"] = "FEhistory"
         }
-        let data = try await post(path: "browse", body: payload)
+        let data = try await post(path: "browse", extraBody: extra)
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
     }
 
@@ -192,23 +232,21 @@ public actor InnerTubeClient: InnerTubeService {
         if playlistId == "WL" || playlistId == "LL" {
             try requireAuth()
         }
-        var payload: [String: Any] = ["context": makeContext()]
+        var extra: [String: any Sendable] = [:]
         if let continuation {
-            payload["continuation"] = continuation
+            extra["continuation"] = continuation
         } else {
-            payload["browseId"] = playlistId.hasPrefix("VL") ? playlistId : "VL\(playlistId)"
+            extra["browseId"] = playlistId.hasPrefix("VL") ? playlistId : "VL\(playlistId)"
         }
-        let data = try await post(path: "browse", body: payload)
+        let data = try await post(path: "browse", extraBody: extra)
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
     }
 
     public func fetchUserPlaylists() async throws -> [PlaylistSummary] {
         try requireAuth()
 
-        let browseBody = try serializeBody(["browseId": "FEplaylist_aggregation"])
-        let guideBody = try serializeBody()
-        async let browseResult = postResult(path: "browse", bodyData: browseBody)
-        async let guideResult = postResult(path: "guide", bodyData: guideBody)
+        async let browseResult = postResult(path: "browse", extraBody: ["browseId": "FEplaylist_aggregation"])
+        async let guideResult = postResult(path: "guide")
 
         let (browseRes, guideRes) = await (browseResult, guideResult)
         let browseData = try? browseRes.get()
@@ -229,24 +267,19 @@ public actor InnerTubeClient: InnerTubeService {
 
     public func fetchPlaylistLatestThumbnail(playlistId: String) async throws -> URL? {
         let browseId = playlistId.hasPrefix("VL") ? playlistId : "VL\(playlistId)"
-        let data = try await post(path: "browse", body: [
-            "context": makeContext(),
-            "browseId": browseId
-        ])
+        let data = try await post(path: "browse", extraBody: ["browseId": browseId])
         return try InnerTubeParsers.parsePlaylistLatestThumbnail(data: data)
     }
 
     public func fetchAccountInfo() async throws -> AccountInfo {
         try requireAuth()
         let generation = credentialGeneration
-        let menuBody = try serializeBody()
-        async let menuResult = postResult(path: "account/account_menu", bodyData: menuBody)
+        async let menuResult = postResult(path: "account/account_menu")
 
         var topbarData: Data?
         var topbarError: Error?
         if cachedTopbarPremium == nil || cachedTopbarAvatarURL == nil {
-            let homeBody = try serializeBody(["browseId": "FEwhat_to_watch"])
-            switch await postResult(path: "browse", bodyData: homeBody) {
+            switch await postResult(path: "browse", extraBody: ["browseId": "FEwhat_to_watch"]) {
             case .success(let data):
                 topbarData = data
                 if generation == credentialGeneration {
@@ -287,34 +320,26 @@ public actor InnerTubeClient: InnerTubeService {
     }
 
     public func searchVideos(query: String, continuation: String? = nil) async throws -> FeedPage {
-        var payload: [String: Any] = ["context": makeContext()]
+        var extra: [String: any Sendable] = [:]
         if let continuation {
-            payload["continuation"] = continuation
+            extra["continuation"] = continuation
         } else {
-            payload["query"] = query
-            payload["params"] = "EgIQAQ==" // Filter: Videos only
+            extra["query"] = query
+            extra["params"] = "EgIQAQ==" // Filter: Videos only
         }
-        let data = try await post(path: "search", body: payload)
+        let data = try await post(path: "search", extraBody: extra)
         return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
     }
 
     // MARK: - Watch Page & Comments
 
     public func fetchWatchDetails(videoId: String) async throws -> WatchDetails {
-        let payload: [String: Any] = [
-            "context": makeContext(),
-            "videoId": videoId
-        ]
-        let data = try await post(path: "next", body: payload)
+        let data = try await post(path: "next", extraBody: ["videoId": videoId])
         return try InnerTubeParsers.parseWatchDetails(videoId: videoId, data: data)
     }
 
     public func fetchComments(continuation: String) async throws -> CommentsPage {
-        let payload: [String: Any] = [
-            "context": makeContext(),
-            "continuation": continuation
-        ]
-        let data = try await post(path: "next", body: payload)
+        let data = try await post(path: "next", extraBody: ["continuation": continuation])
         return try InnerTubeParsers.parseComments(data: data)
     }
 
@@ -323,11 +348,11 @@ public actor InnerTubeClient: InnerTubeService {
     public func setLikeStatus(videoId: String, liked: Bool) async throws {
         try requireAuth()
         let path = liked ? "like/like" : "like/removelike"
-        let payload: [String: Any] = [
-            "context": makeContext(),
-            "target": ["videoId": videoId]
-        ]
-        let data = try await post(path: path, body: payload)
+        let data = try await post(
+            path: path,
+            extraBody: ["target": ["videoId": videoId]],
+            allowLoggedOutRetry: false
+        )
         guard !data.isEmpty, (try? JSONNode.parse(data: data))?.keys != nil else {
             throw InnerTubeError.invalidResponse
         }
@@ -335,15 +360,17 @@ public actor InnerTubeClient: InnerTubeService {
 
     public func editWatchLater(videoId: String, add: Bool) async throws {
         try requireAuth()
-        let action: [String: Any] = add
+        let action: [String: String] = add
             ? ["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId]
             : ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": videoId]
-        let payload: [String: Any] = [
-            "context": makeContext(),
-            "playlistId": "WL",
-            "actions": [action]
-        ]
-        let data = try await post(path: "browse/edit_playlist", body: payload)
+        let data = try await post(
+            path: "browse/edit_playlist",
+            extraBody: [
+                "playlistId": "WL",
+                "actions": [action]
+            ],
+            allowLoggedOutRetry: false
+        )
         guard !data.isEmpty,
               let root = try? JSONNode.parse(data: data),
               root["status"]?.string == "STATUS_SUCCEEDED" else {
@@ -354,11 +381,11 @@ public actor InnerTubeClient: InnerTubeService {
     public func setSubscription(channelId: String, subscribe: Bool) async throws {
         try requireAuth()
         let path = subscribe ? "subscription/subscribe" : "subscription/unsubscribe"
-        let payload: [String: Any] = [
-            "context": makeContext(),
-            "channelIds": [channelId]
-        ]
-        let data = try await post(path: path, body: payload)
+        let data = try await post(
+            path: path,
+            extraBody: ["channelIds": [channelId]],
+            allowLoggedOutRetry: false
+        )
         guard !data.isEmpty, (try? JSONNode.parse(data: data))?.keys != nil else {
             throw InnerTubeError.invalidResponse
         }
@@ -391,26 +418,29 @@ public actor InnerTubeClient: InnerTubeService {
         ]
     }
 
-    private func serializeBody(_ extra: [String: Any] = [:]) throws -> Data {
-        var payload = extra
+    private func serializeBody(_ extra: [String: any Sendable] = [:]) throws -> Data {
+        var payload: [String: Any] = extra
         payload["context"] = makeContext()
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
-    private func postResult(path: String, bodyData: Data) async -> Result<Data, Error> {
+    private func postResult(
+        path: String,
+        extraBody: [String: any Sendable] = [:],
+        allowLoggedOutRetry: Bool = true
+    ) async -> Result<Data, Error> {
         do {
-            return .success(try await post(path: path, bodyData: bodyData))
+            return .success(try await post(path: path, extraBody: extraBody, allowLoggedOutRetry: allowLoggedOutRetry))
         } catch {
             return .failure(error)
         }
     }
 
-    private func post(path: String, body: [String: Any]) async throws -> Data {
-        let bodyData = try JSONSerialization.data(withJSONObject: body, options: [])
-        return try await post(path: path, bodyData: bodyData)
-    }
-
-    private func post(path: String, bodyData: Data) async throws -> Data {
+    private func post(
+        path: String,
+        extraBody: [String: any Sendable] = [:],
+        allowLoggedOutRetry: Bool = true
+    ) async throws -> Data {
         guard var components = URLComponents(
             url: Self.baseEndpoint.appendingPathComponent(path),
             resolvingAgainstBaseURL: false
@@ -422,44 +452,206 @@ public actor InnerTubeClient: InnerTubeService {
             throw InnerTubeError.invalidResponse
         }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.httpBody = bodyData
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            let requestGeneration = credentialGeneration
+            let wasAuthenticated = credentials.isAuthenticated
+            let bodyData = try serializeBody(extraBody)
 
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
-        request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
-        request.setValue("1", forHTTPHeaderField: "X-YouTube-Client-Name")
-        request.setValue(clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.httpBody = bodyData
 
-        let cookieHeader = credentials.cookieHeader(for: url)
-        if !cookieHeader.isEmpty {
-            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-        }
-        if let authHeader = SAPISIDHasher.authorizationHeader(credentials: credentials) {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-            request.setValue("https://www.youtube.com", forHTTPHeaderField: "X-Origin")
-        }
-        if let visitorData, !visitorData.isEmpty {
-            request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
-        }
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+            request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
+            request.setValue("1", forHTTPHeaderField: "X-YouTube-Client-Name")
+            request.setValue(clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+            request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw InnerTubeError.networkError(error.localizedDescription)
-        }
+            let cookieHeader = credentials.cookieHeader(for: url)
+            if !cookieHeader.isEmpty {
+                request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            }
+            if let authHeader = SAPISIDHasher.authorizationHeader(credentials: credentials) {
+                request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+                request.setValue("https://www.youtube.com", forHTTPHeaderField: "X-Origin")
+            }
+            if let visitorData, !visitorData.isEmpty {
+                request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+            }
 
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw InnerTubeError.invalidResponse
-        }
-        guard (200..<300).contains(httpResponse.statusCode) else {
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                if attempt == 0 && Self.isRecoverableTransportError(error) {
+                    performSessionReset()
+                    continue
+                }
+                throw InnerTubeError.networkError(error.localizedDescription)
+            }
+
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw InnerTubeError.invalidResponse
+            }
+
+            if (200..<300).contains(httpResponse.statusCode) {
+                applyResponseCookies(from: httpResponse, url: url, requestGeneration: requestGeneration)
+                if allowLoggedOutRetry && wasAuthenticated && Self.responseIndicatesLoggedOut(data: data) {
+                    if attempt == 0, await recoverSession(forGeneration: requestGeneration) {
+                        continue
+                    }
+                    throw InnerTubeError.notAuthenticated
+                }
+                return data
+            }
+
+            if (httpResponse.statusCode == 401 || httpResponse.statusCode == 403)
+                && wasAuthenticated
+                && attempt == 0,
+               await recoverSession(forGeneration: requestGeneration) {
+                continue
+            }
+
             throw InnerTubeError.httpError(httpResponse.statusCode)
         }
-        return data
+
+        throw InnerTubeError.invalidResponse
+    }
+
+    private func applyResponseCookies(from response: HTTPURLResponse, url: URL, requestGeneration: UInt64) {
+        guard requestGeneration == credentialGeneration else { return }
+        var headers: [String: String] = [:]
+        headers.reserveCapacity(response.allHeaderFields.count)
+        for (key, value) in response.allHeaderFields {
+            if let keyString = key as? String, let valueString = value as? String {
+                headers[keyString] = valueString
+            }
+        }
+        guard !headers.isEmpty else { return }
+        let parsed = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+        if !parsed.isEmpty {
+            self.credentials = self.credentials.mergingResponseCookies(parsed, for: url)
+        }
+    }
+
+    private func recoverSession(forGeneration generation: UInt64) async -> Bool {
+        guard generation == credentialGeneration, credentials.isAuthenticated else {
+            return false
+        }
+        if let existing = inFlightRecovery {
+            let result = await existing.task.value
+            return result && generation == credentialGeneration
+        }
+
+        let handler = sessionRecoveryHandler
+        let hadHandler = (handler != nil)
+        let expectedNamespace = credentials.cacheNamespace
+        let recoveryID = UUID()
+
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            let refreshed = await handler?()
+            guard !Task.isCancelled else { return false }
+            let applied = await self.applyRecoveredCredentials(
+                refreshed,
+                hadHandler: hadHandler,
+                expectedNamespace: expectedNamespace,
+                generation: generation
+            )
+            guard applied, !Task.isCancelled else { return false }
+            await self.finishSessionRecoveryReset(generation: generation)
+            return await self.isRecoveryStillValid(expectedNamespace: expectedNamespace, generation: generation)
+        }
+
+        inFlightRecovery = (recoveryID, task)
+        let result = await task.value
+        if inFlightRecovery?.id == recoveryID {
+            inFlightRecovery = nil
+        }
+        return result && generation == credentialGeneration
+    }
+
+    private func applyRecoveredCredentials(
+        _ refreshed: AuthCredentials?,
+        hadHandler: Bool,
+        expectedNamespace: String?,
+        generation: UInt64
+    ) -> Bool {
+        guard generation == credentialGeneration,
+              credentials.isAuthenticated,
+              credentials.cacheNamespace == expectedNamespace else {
+            return false
+        }
+        if let refreshed {
+            guard refreshed.isAuthenticated, refreshed.cacheNamespace == expectedNamespace else {
+                return false
+            }
+            self.credentials = refreshed
+            if let vData = refreshed.visitorData, !vData.isEmpty {
+                self.visitorData = vData
+            }
+            return true
+        }
+        return !hadHandler
+    }
+
+    private func finishSessionRecoveryReset(generation: UInt64) async {
+        guard generation == credentialGeneration else { return }
+        performSessionReset()
+        await bootstrapClientContext()
+    }
+
+    private func isRecoveryStillValid(expectedNamespace: String?, generation: UInt64) -> Bool {
+        generation == credentialGeneration
+            && credentials.isAuthenticated
+            && credentials.cacheNamespace == expectedNamespace
+    }
+
+    private static func isRecoverableTransportError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .networkConnectionLost,
+             .timedOut,
+             .cannotConnectToHost,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .secureConnectionFailed,
+             .cannotLoadFromNetwork:
+            return true
+        default:
+            return false
+        }
+    }
+
+    internal static func responseIndicatesLoggedOut(data: Data) -> Bool {
+        guard data.range(of: Data("logged_in".utf8)) != nil,
+              let root = try? JSONNode.parse(data: data),
+              let services = root["responseContext"]?["serviceTrackingParams"]?.array else {
+            return false
+        }
+        var sawZero = false
+        var sawOne = false
+        for service in services {
+            for param in service["params"]?.array ?? [] {
+                guard param["key"]?.string == "logged_in",
+                      let value = param["value"]?.string else {
+                    continue
+                }
+                if value == "0" {
+                    sawZero = true
+                } else if value == "1" {
+                    sawOne = true
+                }
+            }
+        }
+        return sawZero && !sawOne
     }
 
     private static func firstRegexCapture(_ pattern: String, in text: String, fullMatch: Bool = false) -> String? {

@@ -12,6 +12,8 @@ public final class FeedStore {
     public private(set) var isLoading = false
     public private(set) var isLoadingMore = false
     public private(set) var errorMessage: String?
+    public private(set) var refreshErrorMessage: String?
+    public private(set) var lastRefreshedAt: Date?
 
     @ObservationIgnored private var hasLoadedOnce = false
     @ObservationIgnored private var requestGeneration: UInt64 = 0
@@ -71,8 +73,13 @@ public final class FeedStore {
         await refresh(using: client)
     }
 
-    public func refresh(using client: any InnerTubeService) async {
-        guard !isLoading, isSessionStillActive() else { return }
+    public func refresh(using client: any InnerTubeService, force: Bool = false) async {
+        guard isSessionStillActive() else { return }
+        if isLoading {
+            guard force else { return }
+            activeRefreshTask?.cancel()
+            activeRefreshTask = nil
+        }
         requestGeneration &+= 1
         let generation = requestGeneration
         activeLoadMoreTask?.cancel()
@@ -80,6 +87,7 @@ public final class FeedStore {
         isLoadingMore = false
         isLoading = true
         errorMessage = nil
+        refreshErrorMessage = nil
 
         defer {
             if requestGeneration == generation {
@@ -113,6 +121,8 @@ public final class FeedStore {
             items = filtered
             continuation = nextToken
             hasLoadedOnce = true
+            lastRefreshedAt = Date()
+            refreshErrorMessage = nil
             onItemsLoaded?(items)
 
             if let snapshotKey, let cacheNamespace, isSessionStillActive() {
@@ -125,11 +135,31 @@ public final class FeedStore {
             guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
             prefetchThumbnails(for: items.prefix(12))
         } catch {
-            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
+            if error is CancellationError || Task.isCancelled {
+                return
+            }
+            guard requestGeneration == generation, isSessionStillActive() else { return }
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             if items.isEmpty {
-                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                errorMessage = message
+            } else {
+                refreshErrorMessage = message
             }
         }
+    }
+
+    public func dismissRefreshError() {
+        refreshErrorMessage = nil
+    }
+
+    public func markStale() {
+        lastRefreshedAt = .distantPast
+    }
+
+    public func isStale(maxAge: TimeInterval, now: Date = Date()) -> Bool {
+        guard hasLoadedOnce else { return false }
+        guard let lastRefreshedAt else { return true }
+        return now.timeIntervalSince(lastRefreshedAt) >= maxAge
     }
 
     public func loadMoreIfNeeded(currentItem: VideoItem, using client: any InnerTubeService) async {
@@ -207,6 +237,8 @@ public final class FeedStore {
         items = []
         continuation = nil
         errorMessage = nil
+        refreshErrorMessage = nil
+        lastRefreshedAt = nil
         hasLoadedOnce = false
     }
 
