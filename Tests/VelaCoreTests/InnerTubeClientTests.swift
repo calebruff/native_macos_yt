@@ -4,70 +4,10 @@ import Testing
 
 private final class StubInnerTubeURLProtocol: URLProtocol {
     typealias ResultHandler = @Sendable (URLRequest) -> Result<(statusCode: Int, headers: [String: String], data: Data), Error>
+    typealias ResponseHandler = @Sendable (URLRequest) -> Result<(url: URL?, statusCode: Int, headers: [String: String], data: Data), Error>
+    typealias AsyncResultHandler = @Sendable (URLRequest, DeliveryBox) -> Void
 
-    final class Registry: @unchecked Sendable {
-        static let shared = Registry()
-        private let lock = NSLock()
-        private var handler: ((URLRequest) -> (statusCode: Int, data: Data))?
-        private var asyncHandler: (@Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?
-        private var resultHandler: ResultHandler?
-        private var recordedRequests: [URLRequest] = []
-
-        func configure(_ handler: @escaping (URLRequest) -> (statusCode: Int, data: Data)) {
-            lock.withLock {
-                self.handler = handler
-                self.asyncHandler = nil
-                self.resultHandler = nil
-                self.recordedRequests = []
-            }
-        }
-
-        func configureResult(_ handler: @escaping ResultHandler) {
-            lock.withLock {
-                self.handler = nil
-                self.asyncHandler = nil
-                self.resultHandler = handler
-                self.recordedRequests = []
-            }
-        }
-
-        func configureAsync(_ handler: @escaping @Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void) {
-            lock.withLock {
-                self.handler = nil
-                self.asyncHandler = handler
-                self.resultHandler = nil
-                self.recordedRequests = []
-            }
-        }
-
-        func clear() {
-            lock.withLock {
-                self.handler = nil
-                self.asyncHandler = nil
-                self.resultHandler = nil
-                self.recordedRequests = []
-            }
-        }
-
-        func recordAndTakeHandler(_ request: URLRequest) -> (
-            sync: ((URLRequest) -> (statusCode: Int, data: Data))?,
-            async: (@Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?,
-            result: ResultHandler?
-        ) {
-            lock.withLock {
-                recordedRequests.append(request)
-                return (handler, asyncHandler, resultHandler)
-            }
-        }
-
-        func requests() -> [URLRequest] {
-            lock.withLock {
-                recordedRequests
-            }
-        }
-    }
-
-    private final class DeliveryBox: @unchecked Sendable {
+    final class DeliveryBox: @unchecked Sendable {
         let proto: StubInnerTubeURLProtocol
         let url: URL
         private let lock = NSLock()
@@ -84,20 +24,128 @@ private final class StubInnerTubeURLProtocol: URLProtocol {
             lock.unlock()
         }
 
-        func deliver(statusCode: Int, data: Data) {
+        func deliver(statusCode: Int, data: Data, responseURL: URL? = nil, headers: [String: String] = [:]) {
             lock.lock()
             let isCancelled = cancelled
             lock.unlock()
             guard !isCancelled, let client = proto.client else { return }
+            var mergedHeaders = headers
+            if mergedHeaders["Content-Type"] == nil {
+                mergedHeaders["Content-Type"] = "application/json"
+            }
             let response = HTTPURLResponse(
-                url: url,
+                url: responseURL ?? url,
                 statusCode: statusCode,
                 httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
+                headerFields: mergedHeaders
             )!
             client.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
             client.urlProtocol(proto, didLoad: data)
             client.urlProtocolDidFinishLoading(proto)
+        }
+
+        func fail(with error: Error) {
+            lock.lock()
+            let isCancelled = cancelled
+            lock.unlock()
+            guard !isCancelled, let client = proto.client else { return }
+            client.urlProtocol(proto, didFailWithError: error)
+        }
+    }
+
+    final class Registry: @unchecked Sendable {
+        static let shared = Registry()
+        private let lock = NSLock()
+        private var handler: ((URLRequest) -> (statusCode: Int, data: Data))?
+        private var asyncHandler: (@Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?
+        private var asyncResultHandler: AsyncResultHandler?
+        private var resultHandler: ResultHandler?
+        private var responseHandler: ResponseHandler?
+        private var recordedRequests: [URLRequest] = []
+
+        func configure(_ handler: @escaping (URLRequest) -> (statusCode: Int, data: Data)) {
+            lock.withLock {
+                self.handler = handler
+                self.asyncHandler = nil
+                self.asyncResultHandler = nil
+                self.resultHandler = nil
+                self.responseHandler = nil
+                self.recordedRequests = []
+            }
+        }
+
+        func configureResult(_ handler: @escaping ResultHandler) {
+            lock.withLock {
+                self.handler = nil
+                self.asyncHandler = nil
+                self.asyncResultHandler = nil
+                self.resultHandler = handler
+                self.responseHandler = nil
+                self.recordedRequests = []
+            }
+        }
+
+        func configureResponse(_ handler: @escaping ResponseHandler) {
+            lock.withLock {
+                self.handler = nil
+                self.asyncHandler = nil
+                self.asyncResultHandler = nil
+                self.resultHandler = nil
+                self.responseHandler = handler
+                self.recordedRequests = []
+            }
+        }
+
+        func configureAsync(_ handler: @escaping @Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void) {
+            lock.withLock {
+                self.handler = nil
+                self.asyncHandler = handler
+                self.asyncResultHandler = nil
+                self.resultHandler = nil
+                self.responseHandler = nil
+                self.recordedRequests = []
+            }
+        }
+
+        func configureAsyncBox(_ handler: @escaping AsyncResultHandler) {
+            lock.withLock {
+                self.handler = nil
+                self.asyncHandler = nil
+                self.asyncResultHandler = handler
+                self.resultHandler = nil
+                self.responseHandler = nil
+                self.recordedRequests = []
+            }
+        }
+
+        func clear() {
+            lock.withLock {
+                self.handler = nil
+                self.asyncHandler = nil
+                self.asyncResultHandler = nil
+                self.resultHandler = nil
+                self.responseHandler = nil
+                self.recordedRequests = []
+            }
+        }
+
+        func recordAndTakeHandler(_ request: URLRequest) -> (
+            sync: ((URLRequest) -> (statusCode: Int, data: Data))?,
+            async: (@Sendable (URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?,
+            asyncResult: AsyncResultHandler?,
+            result: ResultHandler?,
+            response: ResponseHandler?
+        ) {
+            lock.withLock {
+                recordedRequests.append(request)
+                return (handler, asyncHandler, asyncResultHandler, resultHandler, responseHandler)
+            }
+        }
+
+        func requests() -> [URLRequest] {
+            lock.withLock {
+                recordedRequests
+            }
         }
     }
 
@@ -117,6 +165,27 @@ private final class StubInnerTubeURLProtocol: URLProtocol {
             return
         }
         let handlers = Registry.shared.recordAndTakeHandler(request)
+        if let responseHandler = handlers.response {
+            switch responseHandler(request) {
+            case .success(let result):
+                var fields = result.headers
+                if fields["Content-Type"] == nil {
+                    fields["Content-Type"] = "application/json"
+                }
+                let response = HTTPURLResponse(
+                    url: result.url ?? url,
+                    statusCode: result.statusCode,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: fields
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: result.data)
+                client?.urlProtocolDidFinishLoading(self)
+            case .failure(let error):
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+            return
+        }
         if let resultHandler = handlers.result {
             switch resultHandler(request) {
             case .success(let result):
@@ -135,6 +204,15 @@ private final class StubInnerTubeURLProtocol: URLProtocol {
                 client?.urlProtocolDidFinishLoading(self)
             case .failure(let error):
                 client?.urlProtocol(self, didFailWithError: error)
+            }
+            return
+        }
+        if let asyncResultHandler = handlers.asyncResult {
+            let box = DeliveryBox(proto: self, url: url)
+            activeDelivery = box
+            let req = request
+            DispatchQueue.global().async {
+                asyncResultHandler(req, box)
             }
             return
         }
@@ -787,5 +865,259 @@ struct InnerTubeClientTests {
             #expect(error is CancellationError)
         }
         #expect(attemptCount.withLock { $0 } == 1)
+    }
+
+    @Test("Mutations never retry on dropped responses and account switch mid-failure aborts read retry")
+    func mutationsNeverRetryAndAccountSwitchPreventsCrossAccountRetry() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let accountA = AuthCredentials(cookieHeader: "SAPISID=sapiA", sapisid: "sapiA")
+        let accountB = AuthCredentials(cookieHeader: "SAPISID=sapiB", sapisid: "sapiB")
+
+        StubInnerTubeURLProtocol.Registry.shared.configureResult { _ in
+            .failure(URLError(.networkConnectionLost))
+        }
+        let client = InnerTubeClient(credentials: accountA, session: Self.makeStubSession())
+
+        await #expect(throws: InnerTubeError.self) {
+            try await client.editWatchLater(videoId: "vid-wl", add: true)
+        }
+        await #expect(throws: InnerTubeError.self) {
+            try await client.setLikeStatus(videoId: "vid-like", liked: true)
+        }
+        await #expect(throws: InnerTubeError.self) {
+            try await client.setSubscription(channelId: "ch-sub", subscribe: true)
+        }
+        // Exactly 1 HTTP attempt per mutation — zero automatic retries when server outcome is unknown.
+        #expect(StubInnerTubeURLProtocol.Registry.shared.requests().count == 3)
+
+        // Now test a read request whose attempt 0 fails with .networkConnectionLost AFTER switching to Account B.
+        final class FirstFailBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var box: StubInnerTubeURLProtocol.DeliveryBox?
+            private var arrivedCont: CheckedContinuation<Void, Never>?
+            private var arrived = false
+
+            func hold(_ deliveryBox: StubInnerTubeURLProtocol.DeliveryBox) {
+                let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                    box = deliveryBox
+                    arrived = true
+                    let c = arrivedCont
+                    arrivedCont = nil
+                    return c
+                }
+                cont?.resume()
+            }
+
+            func waitForArrival() async {
+                await withCheckedContinuation { cont in
+                    let ready: Bool = lock.withLock {
+                        if arrived { return true }
+                        arrivedCont = cont
+                        return false
+                    }
+                    if ready { cont.resume() }
+                }
+            }
+
+            func failAttempt(_ error: Error) {
+                let target = lock.withLock { () -> StubInnerTubeURLProtocol.DeliveryBox? in
+                    let b = box
+                    box = nil
+                    return b
+                }
+                target?.fail(with: error)
+            }
+        }
+
+        let failBox = FirstFailBox()
+        let reqCounter = SendableBox(0)
+        StubInnerTubeURLProtocol.Registry.shared.configureAsyncBox { _, box in
+            let n = reqCounter.withLock { c -> Int in c += 1; return c }
+            if n == 1 {
+                failBox.hold(box)
+            } else {
+                box.deliver(statusCode: 200, data: Data("{\"items\":[]}".utf8))
+            }
+        }
+
+        let readTask = Task {
+            try await client.fetchHome()
+        }
+        await failBox.waitForArrival()
+
+        // Switch credentials to Account B while attempt 0 is in-flight, then drop attempt 0's connection.
+        await client.updateCredentials(accountB)
+        failBox.failAttempt(URLError(.networkConnectionLost))
+
+        await #expect(throws: InnerTubeError.self) {
+            _ = try await readTask.value
+        }
+        // Only the original Account A request was sent; never retried under Account B.
+        let sent = StubInnerTubeURLProtocol.Registry.shared.requests()
+        #expect(sent.count == 1)
+        #expect(sent[0].value(forHTTPHeaderField: "Cookie")?.contains("SAPISID=sapiA") == true)
+    }
+
+    @Test("Server deleting SAPISID clears session credentials, stops Authorization header, and fires onSessionExpired")
+    func serverDeletingSAPISIDExpiresSession() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let expiredNamespace = SendableBox<String?>(nil)
+        let initialCreds = AuthCredentials(
+            cookieHeader: "SAPISID=sapi_live; PREF=tz=UTC",
+            sapisid: "sapi_live",
+            cookies: [
+                AuthCookie(name: "SAPISID", value: "sapi_live", domain: ".youtube.com", path: "/", isSecure: true),
+                AuthCookie(name: "PREF", value: "tz=UTC", domain: ".youtube.com", path: "/", isSecure: true)
+            ]
+        )
+
+        let callCount = SendableBox(0)
+        StubInnerTubeURLProtocol.Registry.shared.configureResponse { _ in
+            let n = callCount.withLock { c -> Int in c += 1; return c }
+            if n == 1 {
+                return .success((
+                    url: nil,
+                    statusCode: 200,
+                    headers: [
+                        "Set-Cookie": "SAPISID=; Domain=.youtube.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                    ],
+                    data: Data("{\"items\":[]}".utf8)
+                ))
+            }
+            return .success((url: nil, statusCode: 200, headers: [:], data: Data("{\"items\":[]}".utf8)))
+        }
+
+        let client = InnerTubeClient(
+            credentials: initialCreds,
+            session: Self.makeStubSession(),
+            onSessionExpired: { namespace in
+                expiredNamespace.withLock { $0 = namespace }
+            }
+        )
+
+        _ = try await client.fetchHome()
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(expiredNamespace.withLock { $0 } == initialCreds.cacheNamespace)
+
+        // Authenticated requests must immediately fail with .notAuthenticated.
+        await #expect(throws: InnerTubeError.self) {
+            _ = try await client.fetchSubscriptionsFeed()
+        }
+
+        // Subsequent unauthenticated Home request omits both SAPISID cookie and Authorization header.
+        _ = try await client.fetchHome()
+        let requests = StubInnerTubeURLProtocol.Registry.shared.requests()
+        #expect(requests.count == 2)
+        #expect(requests[0].value(forHTTPHeaderField: "Authorization") != nil)
+        #expect(requests[1].value(forHTTPHeaderField: "Cookie")?.contains("SAPISID") == false)
+        #expect(requests[1].value(forHTTPHeaderField: "Authorization") == nil)
+    }
+
+    @Test("Set-Cookie without explicit Domain binds to redirected HTTPURLResponse.url rather than original request URL")
+    func setCookieBindsToRedirectedResponseURLHost() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let initialCreds = AuthCredentials(
+            cookieHeader: "SAPISID=sapi_ok",
+            sapisid: "sapi_ok",
+            cookies: [
+                AuthCookie(name: "SAPISID", value: "sapi_ok", domain: ".youtube.com", path: "/", isSecure: true)
+            ]
+        )
+
+        let callCount = SendableBox(0)
+        StubInnerTubeURLProtocol.Registry.shared.configureResponse { _ in
+            let n = callCount.withLock { c -> Int in c += 1; return c }
+            if n == 1 {
+                return .success((
+                    url: URL(string: "https://consent.example.com/check")!,
+                    statusCode: 200,
+                    headers: ["Set-Cookie": "SAPISID=hijacked; Path=/; Secure"],
+                    data: Data("{\"items\":[]}".utf8)
+                ))
+            }
+            return .success((url: nil, statusCode: 200, headers: [:], data: Data("{\"items\":[]}".utf8)))
+        }
+
+        let client = InnerTubeClient(credentials: initialCreds, session: Self.makeStubSession())
+        _ = try await client.fetchHome()
+        _ = try await client.fetchHome()
+
+        let requests = StubInnerTubeURLProtocol.Registry.shared.requests()
+        #expect(requests.count == 2)
+        let secondCookie = requests[1].value(forHTTPHeaderField: "Cookie") ?? ""
+        #expect(secondCookie.contains("SAPISID=sapi_ok"))
+        #expect(!secondCookie.contains("hijacked"))
+    }
+
+    @Test("HTTP 401 and 403 Set-Cookie deleting SAPISID clears credentials without calling recovery handler or sending stale Authorization")
+    func http401And403DeletingSAPISIDExpiresSessionBeforeRecovery() async throws {
+        for statusCode in [401, 403] {
+            defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+            let expiredNamespace = SendableBox<String?>(nil)
+            let recoveryCalls = SendableBox(0)
+            let initialCreds = AuthCredentials(
+                cookieHeader: "SAPISID=sapi_revoked; PREF=tz=UTC",
+                sapisid: "sapi_revoked",
+                cookies: [
+                    AuthCookie(name: "SAPISID", value: "sapi_revoked", domain: ".youtube.com", path: "/", isSecure: true),
+                    AuthCookie(name: "PREF", value: "tz=UTC", domain: ".youtube.com", path: "/", isSecure: true)
+                ]
+            )
+
+            let callCount = SendableBox(0)
+            StubInnerTubeURLProtocol.Registry.shared.configureResponse { _ in
+                let n = callCount.withLock { c -> Int in c += 1; return c }
+                if n == 1 {
+                    return .success((
+                        url: nil,
+                        statusCode: statusCode,
+                        headers: [
+                            "Set-Cookie": "SAPISID=; Domain=.youtube.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                        ],
+                        data: Data("{\"error\":{\"code\":\(statusCode)}}".utf8)
+                    ))
+                }
+                return .success((url: nil, statusCode: 200, headers: [:], data: Data("{\"items\":[]}".utf8)))
+            }
+
+            let client = InnerTubeClient(
+                credentials: initialCreds,
+                session: Self.makeStubSession(),
+                sessionRecoveryHandler: {
+                    recoveryCalls.withLock { $0 += 1 }
+                    return initialCreds
+                },
+                onSessionExpired: { namespace in
+                    expiredNamespace.withLock { $0 = namespace }
+                }
+            )
+
+            await #expect(throws: InnerTubeError.self) {
+                _ = try await client.fetchHome()
+            }
+            try await Task.sleep(for: .milliseconds(25))
+            #expect(recoveryCalls.withLock { $0 } == 0)
+            #expect(expiredNamespace.withLock { $0 } == initialCreds.cacheNamespace)
+
+            // Authenticated endpoints must immediately fail without calling network or recovery.
+            await #expect(throws: InnerTubeError.self) {
+                _ = try await client.fetchSubscriptionsFeed()
+            }
+            #expect(recoveryCalls.withLock { $0 } == 0)
+
+            // Subsequent unauthenticated Home call must omit Authorization and deleted SAPISID.
+            _ = try await client.fetchHome()
+            let requests = StubInnerTubeURLProtocol.Registry.shared.requests()
+            #expect(requests.count == 2)
+            #expect(requests[0].value(forHTTPHeaderField: "Authorization") != nil)
+            #expect(requests[1].value(forHTTPHeaderField: "Authorization") == nil)
+            let followUpCookie = requests[1].value(forHTTPHeaderField: "Cookie") ?? ""
+            #expect(!followUpCookie.contains("SAPISID"))
+            StubInnerTubeURLProtocol.Registry.shared.clear()
+        }
     }
 }

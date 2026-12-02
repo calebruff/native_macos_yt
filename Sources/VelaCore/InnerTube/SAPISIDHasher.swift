@@ -164,9 +164,9 @@ public struct AuthCredentials: Sendable, Equatable {
 
         return AuthCredentials(
             cookieHeader: header,
-            sapisid: matched.first(where: { $0.name == "SAPISID" })?.value ?? sapisid,
-            sapisid1p: matched.first(where: { $0.name == "__Secure-1PAPISID" })?.value ?? sapisid1p,
-            sapisid3p: matched.first(where: { $0.name == "__Secure-3PAPISID" })?.value ?? sapisid3p,
+            sapisid: matched.first(where: { $0.name == "SAPISID" })?.value,
+            sapisid1p: matched.first(where: { $0.name == "__Secure-1PAPISID" })?.value,
+            sapisid3p: matched.first(where: { $0.name == "__Secure-3PAPISID" })?.value,
             visitorData: matched.first(where: { $0.name == "VISITOR_INFO1_LIVE" })?.value ?? visitorData,
             cookies: merged
         )

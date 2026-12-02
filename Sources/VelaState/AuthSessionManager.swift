@@ -30,6 +30,7 @@ public enum SessionCookieSyncResult: Sendable, Equatable {
     case unchanged
     case cookiesRefreshed
     case accountChanged
+    case sessionExpired
 }
 
 @MainActor
@@ -41,12 +42,24 @@ public protocol AuthSessionProviding: AnyObject, Observable {
 
     func restoreSession() async
     func syncSessionCookies() async -> SessionCookieSyncResult
+    @discardableResult
+    func expireSession(expectedNamespace: String?) async -> Bool
     func signOut() async
 }
 
 public extension AuthSessionProviding {
     func syncSessionCookies() async -> SessionCookieSyncResult {
         .unchanged
+    }
+
+    @discardableResult
+    func expireSession(expectedNamespace: String?) async -> Bool {
+        false
+    }
+
+    @discardableResult
+    func expireSession() async -> Bool {
+        await expireSession(expectedNamespace: nil)
     }
 }
 
@@ -65,6 +78,9 @@ public final class AuthSessionManager: AuthSessionProviding {
     @ObservationIgnored private let snapshotCache: SnapshotCache
     @ObservationIgnored private let thumbnailPipeline: ThumbnailPipeline
     @ObservationIgnored private let cookieStore: any CookieStoreProviding
+
+    @ObservationIgnored private static let revokedNamespacesKey = "revoked_session_namespaces"
+    @ObservationIgnored private static let maxStoredRevokedNamespaces = 32
 
     @ObservationIgnored private var sessionEpoch: UInt64 = 0
     @ObservationIgnored private var isSigningOut = false
@@ -94,11 +110,25 @@ public final class AuthSessionManager: AuthSessionProviding {
         }
 
         let allCookies = await cookieStore.allCookies()
+        let revokedNamespaces = await loadRevokedSessionNamespaces()
         guard sessionEpoch == epoch, !isSigningOut, !Task.isCancelled else {
             return
         }
 
         let parsed = Self.extractCredentials(from: allCookies)
+        if parsed.isAuthenticated,
+           let namespace = parsed.cacheNamespace,
+           revokedNamespaces.contains(namespace) {
+            let empty = AuthCredentials(cookieHeader: "")
+            self.credentials = empty
+            await innerTube.updateCredentials(empty)
+            await deleteAuthCookiesIfMatching(namespace: namespace, epoch: epoch)
+            if sessionEpoch != epoch || isSigningOut {
+                await innerTube.updateCredentials(self.credentials)
+            }
+            return
+        }
+
         self.credentials = parsed
         await innerTube.updateCredentials(parsed)
 
@@ -115,6 +145,7 @@ public final class AuthSessionManager: AuthSessionProviding {
         let previousNamespace = previousCredentials.cacheNamespace
 
         let allCookies = await cookieStore.allCookies()
+        let revokedNamespaces = await loadRevokedSessionNamespaces()
         guard sessionEpoch == epoch,
               !isSigningOut,
               !Task.isCancelled,
@@ -124,7 +155,14 @@ public final class AuthSessionManager: AuthSessionProviding {
 
         let parsed = Self.extractCredentials(from: allCookies)
         guard parsed.isAuthenticated else {
-            return .unchanged
+            let expired = await transitionToExpiredSession(revokingNamespace: nil)
+            return expired ? .sessionExpired : .unchanged
+        }
+
+        if let parsedNamespace = parsed.cacheNamespace,
+           revokedNamespaces.contains(parsedNamespace) {
+            let expired = await transitionToExpiredSession(revokingNamespace: parsedNamespace)
+            return expired ? .sessionExpired : .unchanged
         }
 
         if parsed.cacheNamespace != previousNamespace {
@@ -148,6 +186,71 @@ public final class AuthSessionManager: AuthSessionProviding {
         }
 
         return .unchanged
+    }
+
+    @discardableResult
+    public func expireSession(expectedNamespace: String? = nil) async -> Bool {
+        guard !isSigningOut else { return false }
+        if let expectedNamespace {
+            guard isAuthenticated, credentials.cacheNamespace == expectedNamespace else {
+                return false
+            }
+        }
+        let targetNamespace = credentials.cacheNamespace ?? expectedNamespace
+        return await transitionToExpiredSession(revokingNamespace: targetNamespace)
+    }
+
+    @discardableResult
+    private func transitionToExpiredSession(revokingNamespace: String?) async -> Bool {
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        isCheckingSession = false
+        let empty = AuthCredentials(cookieHeader: "")
+        self.credentials = empty
+
+        if let revokingNamespace, !revokingNamespace.isEmpty {
+            await recordRevokedSessionNamespace(revokingNamespace)
+            await deleteAuthCookiesIfMatching(namespace: revokingNamespace, epoch: epoch)
+        }
+
+        guard sessionEpoch == epoch, !isSigningOut else {
+            await innerTube.updateCredentials(self.credentials)
+            return false
+        }
+
+        await innerTube.updateCredentials(empty)
+        if sessionEpoch != epoch || isSigningOut {
+            await innerTube.updateCredentials(self.credentials)
+            return false
+        }
+        return true
+    }
+
+    private func loadRevokedSessionNamespaces() async -> [String] {
+        await snapshotCache.load([String].self, key: Self.revokedNamespacesKey) ?? []
+    }
+
+    private func recordRevokedSessionNamespace(_ namespace: String) async {
+        var namespaces = await loadRevokedSessionNamespaces()
+        namespaces.removeAll { $0 == namespace }
+        namespaces.append(namespace)
+        if namespaces.count > Self.maxStoredRevokedNamespaces {
+            namespaces.removeFirst(namespaces.count - Self.maxStoredRevokedNamespaces)
+        }
+        await snapshotCache.save(namespaces, key: Self.revokedNamespacesKey)
+    }
+
+    private func deleteAuthCookiesIfMatching(namespace: String, epoch: UInt64) async {
+        let currentCookies = await cookieStore.allCookies()
+        guard sessionEpoch == epoch, !isSigningOut else { return }
+        let currentCredentials = Self.extractCredentials(from: currentCookies)
+        guard currentCredentials.cacheNamespace == namespace else { return }
+        for cookie in currentCookies {
+            guard sessionEpoch == epoch, !isSigningOut else { return }
+            if Self.isAuthSessionCookieDomain(cookie.domain) {
+                await cookieStore.deleteCookie(cookie)
+            }
+        }
     }
 
     public func signOut() async {

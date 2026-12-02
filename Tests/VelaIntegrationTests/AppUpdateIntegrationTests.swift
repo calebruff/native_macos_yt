@@ -987,4 +987,106 @@ struct AppUpdateIntegrationTests {
         let staleFiles2 = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.contains("VelaRollback.app.vela-") }
         #expect(staleFiles2.isEmpty)
     }
+
+    @Test("apply_update.sh restores missing target and preserves backup copy if rollback swap fails")
+    func applyUpdateScriptPreservesBackupWhenRollbackFailsOrTargetMoved() async throws {
+        final class UncheckedProcessBox: @unchecked Sendable {
+            let process: Process
+            init(_ process: Process) { self.process = process }
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-rollback-safety-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let targetMoved = root.appendingPathComponent("VelaMoved.app", isDirectory: true)
+        let targetLocked = root.appendingPathComponent("VelaLocked.app", isDirectory: true)
+        defer {
+            let unlock = Process()
+            unlock.executableURL = URL(fileURLWithPath: "/usr/bin/chflags")
+            unlock.arguments = ["-R", "nouchg", root.path]
+            try? unlock.run()
+            unlock.waitUntilExit()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let scriptSource = DefaultAppUpdateInstaller.makeApplyUpdateScript()
+
+        // Case A: Target .app is moved away before rollback -> rollback moves backup copy back to TARGET_APP.
+        try FileManager.default.createDirectory(at: targetMoved.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data("original-moved".utf8).write(to: targetMoved.appendingPathComponent("Contents/Info.plist"))
+
+        let workDirA = root.appendingPathComponent("workA", isDirectory: true)
+        let stagedA = workDirA.appendingPathComponent("Vela.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagedA.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data("new-failed".utf8).write(to: stagedA.appendingPathComponent("Contents/Info.plist"))
+
+        let scriptA = workDirA.appendingPathComponent("apply_update.sh")
+        try scriptSource.write(to: scriptA, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptA.path)
+
+        let moveLauncher = root.appendingPathComponent("move_launcher.sh")
+        let movedAsidePath = root.appendingPathComponent("MovedAside.app").path
+        try Data("#!/bin/sh\n/bin/mv \"$1\" \"\(movedAsidePath)\"\nexit 1\n".utf8).write(to: moveLauncher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: moveLauncher.path)
+
+        let procA = Process()
+        procA.executableURL = URL(fileURLWithPath: "/bin/sh")
+        procA.arguments = [scriptA.path, "99999999", targetMoved.path, stagedA.path, workDirA.path]
+        var envA = ProcessInfo.processInfo.environment
+        envA["VELA_UPDATE_LAUNCH_CMD"] = moveLauncher.path
+        envA["VELA_UPDATE_LAUNCH_TICKS"] = "2"
+        procA.environment = envA
+
+        let boxA = UncheckedProcessBox(procA)
+        let exitA = try await Task.detached {
+            try boxA.process.run()
+            boxA.process.waitUntilExit()
+            return boxA.process.terminationStatus
+        }.value
+        #expect(exitA == 1)
+        #expect(try String(contentsOf: targetMoved.appendingPathComponent("Contents/Info.plist"), encoding: .utf8) == "original-moved")
+        #expect(!FileManager.default.fileExists(atPath: workDirA.path))
+
+        // Case B: Target .app becomes immutable so atomic_swap fails on rollback -> last working backup copy MUST NOT be deleted.
+        try FileManager.default.createDirectory(at: targetLocked.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data("original-locked".utf8).write(to: targetLocked.appendingPathComponent("Contents/Info.plist"))
+
+        let workDirB = root.appendingPathComponent("workB", isDirectory: true)
+        let stagedB = workDirB.appendingPathComponent("Vela.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagedB.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data("new-locked".utf8).write(to: stagedB.appendingPathComponent("Contents/Info.plist"))
+
+        let scriptB = workDirB.appendingPathComponent("apply_update.sh")
+        try scriptSource.write(to: scriptB, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptB.path)
+
+        let lockLauncher = root.appendingPathComponent("lock_launcher.sh")
+        try Data("#!/bin/sh\n/usr/bin/chflags uchg \"$1\"\nexit 1\n".utf8).write(to: lockLauncher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockLauncher.path)
+
+        let procB = Process()
+        procB.executableURL = URL(fileURLWithPath: "/bin/sh")
+        procB.arguments = [scriptB.path, "99999999", targetLocked.path, stagedB.path, workDirB.path]
+        var envB = ProcessInfo.processInfo.environment
+        envB["VELA_UPDATE_LAUNCH_CMD"] = lockLauncher.path
+        envB["VELA_UPDATE_LAUNCH_TICKS"] = "2"
+        procB.environment = envB
+
+        let boxB = UncheckedProcessBox(procB)
+        let exitB = try await Task.detached {
+            try boxB.process.run()
+            boxB.process.waitUntilExit()
+            return boxB.process.terminationStatus
+        }.value
+        #expect(exitB == 1)
+
+        let backupNames = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            .filter { $0.hasPrefix("VelaLocked.app.vela-new.") }
+        #expect(backupNames.count == 1)
+        if let backupName = backupNames.first {
+            let preservedPlist = root.appendingPathComponent(backupName).appendingPathComponent("Contents/Info.plist")
+            #expect(try String(contentsOf: preservedPlist, encoding: .utf8) == "original-locked")
+        }
+    }
 }

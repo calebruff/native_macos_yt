@@ -1856,4 +1856,441 @@ struct ReviewRegressionTests {
         let leftEdge = try makeMouseEvent(.leftMouseDown, point: NSPoint(x: 3, y: 36), eventNumber: 2)
         #expect(playerWebView.handleLocalEvent(leftEdge) === leftEdge)
     }
+
+    @Test("Returning to an account drains two rapid searches submitted while onAuthenticated awaits the first save")
+    func twoRapidSearchesDuringOnAuthenticatedSurviveInMemoryAndOnDisk() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let credsA = AuthCredentials(cookieHeader: "SID=rapidA; SAPISID=sapiRapidA", sapisid: "sapiRapidA")
+        let credsB = AuthCredentials(cookieHeader: "SID=rapidB; SAPISID=sapiRapidB", sapisid: "sapiRapidB")
+        await snapshots.save(SearchHistory(queries: ["alpha", "beta"]), key: "search_history", namespace: credsA.cacheNamespace)
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(credentials: credsB, snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState.onAuthenticated()
+        #expect(appState.searchHistory.queries.isEmpty)
+
+        // Return to Account A, submit first rapid search, start onAuthenticated(), and submit second rapid search mid-await.
+        auth.credentials = credsA
+        appState.submitSearch(query: "rapid-first")
+        let authTask = Task { @MainActor in
+            await appState.onAuthenticated()
+        }
+        await Task.yield()
+        appState.submitSearch(query: "rapid-second")
+        await authTask.value
+
+        #expect(appState.searchHistory.queries == ["rapid-second", "rapid-first", "alpha", "beta"])
+        let persisted = await snapshots.load(SearchHistory.self, key: "search_history", namespace: credsA.cacheNamespace)
+        #expect(persisted?.queries == ["rapid-second", "rapid-first", "alpha", "beta"])
+    }
+
+    @Test("Disappearing WebKit auth cookies transitions AuthSessionManager and AppState out of authenticated state")
+    func missingWebKitAuthCookiesExpiresSessionInAuthManagerAndAppState() async throws {
+        @MainActor
+        final class VanishingCookieStore: CookieStoreProviding {
+            var stored: [HTTPCookie]
+            init(stored: [HTTPCookie]) { self.stored = stored }
+            func allCookies() async -> [HTTPCookie] { stored }
+            func deleteCookie(_ cookie: HTTPCookie) async { stored.removeAll { $0 === cookie } }
+        }
+
+        enum CookieErr: Error { case invalid }
+        func makeCookie(name: String, value: String) throws -> HTTPCookie {
+            guard let cookie = HTTPCookie(properties: [
+                .domain: ".youtube.com",
+                .path: "/",
+                .name: name,
+                .value: value,
+                .secure: "TRUE"
+            ]) else {
+                throw CookieErr.invalid
+            }
+            return cookie
+        }
+
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        await service.setPlaylistsHandler { [PlaylistSummary(id: "PL-EXP", title: "Private")] }
+        let cookieStore = VanishingCookieStore(stored: [
+            try makeCookie(name: "SAPISID", value: "sapi-exp"),
+            try makeCookie(name: "SIDCC", value: "cc-exp")
+        ])
+
+        let auth = AuthSessionManager(
+            innerTube: service,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            cookieStore: cookieStore
+        )
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState.bootstrap()
+        #expect(auth.isAuthenticated == true)
+        #expect(appState.userPlaylists.map(\.id) == ["PL-EXP"])
+
+        // Simulate WebKit losing all authentication cookies while session was active.
+        cookieStore.stored = [try makeCookie(name: "PREF", value: "tz=UTC")]
+        let directSync = await auth.syncSessionCookies()
+        #expect(directSync == .sessionExpired)
+        #expect(auth.isAuthenticated == false)
+        #expect(auth.credentials.cookieHeader.isEmpty)
+        #expect(await service.lastUpdatedCredentials?.isAuthenticated == false)
+
+        // Verify AppState.syncSessionCookiesIfNeeded() also tears down personal session state on .sessionExpired.
+        cookieStore.stored = [try makeCookie(name: "SAPISID", value: "sapi-exp-2")]
+        await auth.restoreSession()
+        await appState.onAuthenticated()
+        appState.submitSearch(query: "temp-search")
+        #expect(auth.isAuthenticated == true)
+        #expect(appState.userPlaylists.map(\.id) == ["PL-EXP"])
+        #expect(appState.searchHistory.queries == ["temp-search"])
+
+        cookieStore.stored = []
+        await appState.syncSessionCookiesIfNeeded()
+        #expect(auth.isAuthenticated == false)
+        #expect(appState.userPlaylists.isEmpty)
+        #expect(appState.searchHistory.queries.isEmpty)
+    }
+
+    @Test("Server-expired session is not restored across restart even with leftover cookies and hides offline cache until fresh login")
+    func serverExpiredSessionBlocksRestartRestoreAndOfflineCache() async throws {
+        @MainActor
+        final class PersistentStubCookieStore: CookieStoreProviding {
+            var stored: [HTTPCookie]
+            var deletedNames: [String] = []
+            init(stored: [HTTPCookie]) { self.stored = stored }
+            func allCookies() async -> [HTTPCookie] { stored }
+            func deleteCookie(_ cookie: HTTPCookie) async {
+                deletedNames.append(cookie.name)
+                stored.removeAll { $0 === cookie || ($0.name == cookie.name && $0.domain == cookie.domain) }
+            }
+        }
+
+        enum CookieErr: Error { case invalid }
+        func makeCookie(name: String, value: String, domain: String = ".youtube.com") throws -> HTTPCookie {
+            guard let cookie = HTTPCookie(properties: [
+                .domain: domain,
+                .path: "/",
+                .name: name,
+                .value: value,
+                .secure: "TRUE"
+            ]) else {
+                throw CookieErr.invalid
+            }
+            return cookie
+        }
+
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let oldSAPISID = try makeCookie(name: "SAPISID", value: "sapi-revoked-A")
+        let oldSIDCC = try makeCookie(name: "SIDCC", value: "cc-revoked-A")
+        let thirdPartyCookie = try makeCookie(name: "THEME", value: "dark", domain: "example.com")
+        let credsA = AuthSessionManager.extractCredentials(from: [oldSAPISID, oldSIDCC])
+
+        let service1 = MockInnerTubeService()
+        await service1.setAccountHandler { AccountInfo(displayName: "Revoked A") }
+        await service1.setChannelsHandler { [ChannelSummary(id: "CH-A", title: "Channel A")] }
+        await service1.setPlaylistsHandler { [PlaylistSummary(id: "PL-PRIV-A", title: "Private A")] }
+        await service1.setHomeHandler { _ in
+            FeedPage(items: [VideoItem(id: "vid-priv-A", title: "Private Video A", channelName: "Channel A")])
+        }
+
+        let cookieStore = PersistentStubCookieStore(stored: [oldSAPISID, oldSIDCC, thirdPartyCookie])
+        let auth1 = AuthSessionManager(
+            innerTube: service1,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            cookieStore: cookieStore
+        )
+        let appState1 = AppState(
+            innerTube: service1,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth1,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState1.bootstrap()
+        await appState1.feedStore(for: .home).loadIfNeeded(using: service1)
+        appState1.submitSearch(query: "private-search-A")
+        try await Task.sleep(for: .milliseconds(30))
+
+        #expect(auth1.isAuthenticated == true)
+        #expect(appState1.userPlaylists.map(\.id) == ["PL-PRIV-A"])
+        #expect(appState1.feedStore(for: .home).items.map(\.id) == ["vid-priv-A"])
+        #expect(appState1.searchHistory.queries == ["private-search-A"])
+
+        // Expire session A as on server revocation. Auth cookies are removed, third-party preserved.
+        let expired = await auth1.expireSession(expectedNamespace: credsA.cacheNamespace)
+        #expect(expired == true)
+        #expect(auth1.isAuthenticated == false)
+        #expect(auth1.isCheckingSession == false)
+        #expect(cookieStore.stored.map(\.domain) == ["example.com"])
+
+        // Simulate WebKit failing to flush deletions before relaunch while device is offline.
+        cookieStore.stored = [oldSAPISID, oldSIDCC, thirdPartyCookie]
+        let service2 = MockInnerTubeService()
+        await service2.setHomeHandler { _ in throw URLError(.notConnectedToInternet) }
+        await service2.setPlaylistsHandler { throw URLError(.notConnectedToInternet) }
+        await service2.setChannelsHandler { throw URLError(.notConnectedToInternet) }
+        await service2.setAccountHandler { throw URLError(.notConnectedToInternet) }
+
+        let auth2 = AuthSessionManager(
+            innerTube: service2,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            cookieStore: cookieStore
+        )
+        let appState2 = AppState(
+            innerTube: service2,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth2,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState2.bootstrap()
+        await appState2.feedStore(for: .home).loadIfNeeded(using: service2)
+
+        #expect(auth2.isAuthenticated == false)
+        #expect(auth2.isCheckingSession == false)
+        #expect(appState2.userPlaylists.isEmpty)
+        #expect(appState2.subscribedChannels.isEmpty)
+        #expect(appState2.searchHistory.queries.isEmpty)
+        #expect(appState2.feedStore(for: .home).items.isEmpty)
+        #expect(cookieStore.stored.map(\.domain) == ["example.com"])
+
+        // Fresh sign-in with new SAPISID still succeeds cleanly.
+        let freshSAPISID = try makeCookie(name: "SAPISID", value: "sapi-fresh-login")
+        cookieStore.stored = [freshSAPISID, thirdPartyCookie]
+        await service2.setPlaylistsHandler { [PlaylistSummary(id: "PL-FRESH", title: "Fresh")] }
+        await auth2.restoreSession()
+        await appState2.onAuthenticated()
+        #expect(auth2.isAuthenticated == true)
+        #expect(appState2.userPlaylists.map(\.id) == ["PL-FRESH"])
+    }
+
+    @Test("Expiring session during in-flight restoreSession blocks stale credential commit and clears isCheckingSession")
+    func expireDuringSuspendedRestoreSessionPreventsStaleCommitAndStuckLoading() async throws {
+        @MainActor
+        final class GatedCookieStore: CookieStoreProviding {
+            var stored: [HTTPCookie]
+            var suspendNextRead = false
+            private var arrivalContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+            private var didArrive = false
+
+            init(stored: [HTTPCookie]) { self.stored = stored }
+
+            func allCookies() async -> [HTTPCookie] {
+                if suspendNextRead {
+                    suspendNextRead = false
+                    let snapshot = stored
+                    didArrive = true
+                    arrivalContinuation?.resume()
+                    arrivalContinuation = nil
+                    await withCheckedContinuation { continuation in
+                        releaseContinuation = continuation
+                    }
+                    return snapshot
+                }
+                return stored
+            }
+
+            func deleteCookie(_ cookie: HTTPCookie) async {
+                stored.removeAll { $0 === cookie || ($0.name == cookie.name && $0.domain == cookie.domain) }
+            }
+
+            func waitUntilReadSuspended() async {
+                if didArrive { return }
+                await withCheckedContinuation { continuation in
+                    arrivalContinuation = continuation
+                }
+            }
+
+            func releaseSuspendedRead() {
+                didArrive = false
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+        }
+
+        enum CookieErr: Error { case invalid }
+        func makeSAPISID(_ value: String) throws -> HTTPCookie {
+            guard let cookie = HTTPCookie(properties: [
+                .domain: ".youtube.com",
+                .path: "/",
+                .name: "SAPISID",
+                .value: value,
+                .secure: "TRUE"
+            ]) else {
+                throw CookieErr.invalid
+            }
+            return cookie
+        }
+
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let cookieA = try makeSAPISID("sapi-race-A")
+        let cookieStore = GatedCookieStore(stored: [cookieA])
+        let auth = AuthSessionManager(
+            innerTube: service,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            cookieStore: cookieStore
+        )
+
+        // Sub-case 1: WebKit loses cookies while restoreSession() is mid-flight.
+        await auth.restoreSession()
+        #expect(auth.isAuthenticated == true)
+
+        cookieStore.suspendNextRead = true
+        let restoreDuringCookieLoss = Task { @MainActor in
+            await auth.restoreSession()
+        }
+        await cookieStore.waitUntilReadSuspended()
+        #expect(auth.isCheckingSession == true)
+
+        cookieStore.stored = []
+        let syncResult = await auth.syncSessionCookies()
+        #expect(syncResult == .sessionExpired)
+        #expect(auth.isAuthenticated == false)
+        #expect(auth.isCheckingSession == false)
+
+        cookieStore.releaseSuspendedRead()
+        await restoreDuringCookieLoss.value
+        #expect(auth.isAuthenticated == false)
+        #expect(auth.credentials.cookieHeader.isEmpty)
+        #expect(auth.isCheckingSession == false)
+
+        // Sub-case 2: Server expires session while restoreSession() is mid-flight.
+        let cookieA2 = try makeSAPISID("sapi-race-A2")
+        let credsA2 = AuthSessionManager.extractCredentials(from: [cookieA2])
+        cookieStore.stored = [cookieA2]
+        await auth.restoreSession()
+        #expect(auth.isAuthenticated == true)
+
+        cookieStore.suspendNextRead = true
+        let restoreDuringServerExpire = Task { @MainActor in
+            await auth.restoreSession()
+        }
+        await cookieStore.waitUntilReadSuspended()
+        #expect(auth.isCheckingSession == true)
+
+        let expired = await auth.expireSession(expectedNamespace: credsA2.cacheNamespace)
+        #expect(expired == true)
+        #expect(auth.isAuthenticated == false)
+        #expect(auth.isCheckingSession == false)
+
+        cookieStore.releaseSuspendedRead()
+        await restoreDuringServerExpire.value
+        #expect(auth.isAuthenticated == false)
+        #expect(auth.credentials.cookieHeader.isEmpty)
+        #expect(auth.isCheckingSession == false)
+    }
+
+    @Test("Delayed server expiration for old account does not clear newly switched account state or cookies")
+    func delayedServerExpirationIgnoresSwitchedAccount() async throws {
+        @MainActor
+        final class AccountCookieStore: CookieStoreProviding {
+            var stored: [HTTPCookie]
+            init(stored: [HTTPCookie]) { self.stored = stored }
+            func allCookies() async -> [HTTPCookie] { stored }
+            func deleteCookie(_ cookie: HTTPCookie) async {
+                stored.removeAll { $0 === cookie || ($0.name == cookie.name && $0.domain == cookie.domain) }
+            }
+        }
+
+        enum CookieErr: Error { case invalid }
+        func makeSAPISID(_ value: String) throws -> HTTPCookie {
+            guard let cookie = HTTPCookie(properties: [
+                .domain: ".youtube.com",
+                .path: "/",
+                .name: "SAPISID",
+                .value: value,
+                .secure: "TRUE"
+            ]) else {
+                throw CookieErr.invalid
+            }
+            return cookie
+        }
+
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let cookieA = try makeSAPISID("sapi-switch-A")
+        let cookieB = try makeSAPISID("sapi-switch-B")
+        let credsA = AuthSessionManager.extractCredentials(from: [cookieA])
+        let credsB = AuthSessionManager.extractCredentials(from: [cookieB])
+
+        let service = MockInnerTubeService()
+        await service.setPlaylistsHandler { [PlaylistSummary(id: "PL-A", title: "Account A")] }
+        let cookieStore = AccountCookieStore(stored: [cookieA])
+
+        let auth = AuthSessionManager(
+            innerTube: service,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            cookieStore: cookieStore
+        )
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        await appState.bootstrap()
+        appState.submitSearch(query: "query-A")
+        #expect(auth.credentials.cacheNamespace == credsA.cacheNamespace)
+
+        // Switch active session to Account B.
+        cookieStore.stored = [cookieB]
+        await service.setPlaylistsHandler { [PlaylistSummary(id: "PL-B", title: "Account B")] }
+        await auth.restoreSession()
+        await appState.onAuthenticated()
+        appState.submitSearch(query: "query-B")
+
+        #expect(auth.credentials.cacheNamespace == credsB.cacheNamespace)
+        #expect(appState.userPlaylists.map(\.id) == ["PL-B"])
+        #expect(appState.searchHistory.queries == ["query-B"])
+
+        // Delayed expiration event queued for Account A arrives after switching to Account B.
+        await appState.handleServerSessionExpired(expiredNamespace: credsA.cacheNamespace)
+
+        #expect(auth.isAuthenticated == true)
+        #expect(auth.credentials.cacheNamespace == credsB.cacheNamespace)
+        #expect(auth.isCheckingSession == false)
+        #expect(appState.userPlaylists.map(\.id) == ["PL-B"])
+        #expect(appState.searchHistory.queries == ["query-B"])
+        #expect(cookieStore.stored.map(\.value) == ["sapi-switch-B"])
+
+        // Expiration scoped to the active Account B namespace does expire B.
+        await appState.handleServerSessionExpired(expiredNamespace: credsB.cacheNamespace)
+        #expect(auth.isAuthenticated == false)
+        #expect(appState.userPlaylists.isEmpty)
+        #expect(appState.searchHistory.queries.isEmpty)
+    }
 }

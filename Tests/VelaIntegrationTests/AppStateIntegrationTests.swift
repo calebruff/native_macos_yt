@@ -230,6 +230,17 @@ final class MockAuthSession: AuthSessionProviding {
         await syncSessionCookiesHandler?() ?? .unchanged
     }
 
+    @discardableResult
+    func expireSession(expectedNamespace: String?) async -> Bool {
+        if let expectedNamespace,
+           (!isAuthenticated || credentials.cacheNamespace != expectedNamespace) {
+            return false
+        }
+        credentials = AuthCredentials(cookieHeader: "")
+        isCheckingSession = false
+        return true
+    }
+
     func signOut() async {
         signOutCallCount += 1
         await signOutBeforeClearHandler?()

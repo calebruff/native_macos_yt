@@ -19,90 +19,25 @@ struct RootView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
         } detail: {
-            HStack(spacing: 0) {
-                if isSidebarCollapsed {
-                    CompactSidebarRailView(
-                        selectedDestination: appState.selectedDestination,
-                        onSelect: { destination in
-                            appState.handleSidebarDestinationActivated(destination)
-                        }
-                    )
-                    Divider()
-                }
-
-                NavigationStack(path: $appState.navigationPath) {
+            NavigationStack(path: $appState.navigationPath) {
+                detailShell {
                     detailContent
-                        .navigationDestination(for: DetailRoute.self) { route in
-                            switch route {
-                            case .watch(let watchRoute):
-                                WatchView(appState: appState, route: watchRoute)
-                            case .playlist(let playlist):
-                                LibraryFeedView(
-                                    appState: appState,
-                                    source: .playlist(playlist),
-                                    title: playlist.title,
-                                    requiresAuth: true
-                                )
-                            }
+                }
+                .navigationDestination(for: DetailRoute.self) { route in
+                    detailShell {
+                        switch route {
+                        case .watch(let watchRoute):
+                            WatchView(appState: appState, route: watchRoute)
+                        case .playlist(let playlist):
+                            LibraryFeedView(
+                                appState: appState,
+                                source: .playlist(playlist),
+                                title: playlist.title,
+                                requiresAuth: true
+                            )
                         }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .overlay(alignment: .topTrailing) {
-                let filteredHistory = appState.searchHistory.filtered(by: appState.searchText)
-                if appState.isSearchExpanded,
-                   isSearchHistoryPopoverVisible,
-                   !appState.searchHistory.queries.isEmpty,
-                   !filteredHistory.isEmpty {
-                    SearchHistoryPopoverView(
-                        queries: filteredHistory,
-                        onSelectQuery: { query in
-                            appState.submitSearch(query: query)
-                            isSearchFocused = false
-                            isSearchHistoryPopoverVisible = false
-                        },
-                        onRemoveQuery: { query in
-                            appState.removeSearchHistoryItem(query)
-                        },
-                        onClearAll: {
-                            appState.clearSearchHistory()
-                            isSearchHistoryPopoverVisible = false
-                        }
-                    )
-                    .padding(.top, 8)
-                    .padding(.trailing, 16)
-                    .onHover { hovering in
-                        isHoveringSearchHistory = hovering
                     }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-            }
-            .toolbar {
-                ToolbarItem(placement: .automatic) {
-                    YouTubeBrandBadge(
-                        isPremium: appState.auth.isAuthenticated && appState.accountInfo?.isPremium == true
-                    )
-                }
-                .sharedBackgroundVisibility(.hidden)
-
-                ToolbarSpacer(.flexible)
-
-                ToolbarItemGroup(placement: .primaryAction) {
-                    collapsibleSearchControl
-
-                    Button {
-                        Task { await appState.refreshActiveFeed() }
-                    } label: {
-                        Label("Обновить", systemImage: "arrow.clockwise")
-                            .opacity(appState.isActiveFeedRefreshing ? 0.45 : 1.0)
-                    }
-                    .help("Обновить (⌘R)")
-                }
-
-                ToolbarItem(placement: .primaryAction) {
-                    accountMenu
-                }
-                .sharedBackgroundVisibility(.hidden)
             }
         }
         .navigationSplitViewStyle(.balanced)
@@ -170,6 +105,90 @@ struct RootView: View {
         .task {
             await appState.bootstrap()
         }
+    }
+
+    @ViewBuilder
+    private func detailShell<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 0) {
+            if isSidebarCollapsed {
+                CompactSidebarRailView(
+                    selectedDestination: appState.selectedDestination,
+                    onSelect: { destination in
+                        appState.handleSidebarDestinationActivated(destination)
+                    }
+                )
+                Divider()
+            }
+
+            content()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .overlay(alignment: .topTrailing) {
+            searchHistoryOverlay
+        }
+        .toolbar {
+            detailToolbarContent
+        }
+    }
+
+    @ViewBuilder
+    private var searchHistoryOverlay: some View {
+        let filteredHistory = appState.searchHistory.filtered(by: appState.searchText)
+        if appState.isSearchExpanded,
+           isSearchHistoryPopoverVisible,
+           !appState.searchHistory.queries.isEmpty,
+           !filteredHistory.isEmpty {
+            SearchHistoryPopoverView(
+                queries: filteredHistory,
+                onSelectQuery: { query in
+                    appState.submitSearch(query: query)
+                    isSearchFocused = false
+                    isSearchHistoryPopoverVisible = false
+                },
+                onRemoveQuery: { query in
+                    appState.removeSearchHistoryItem(query)
+                },
+                onClearAll: {
+                    appState.clearSearchHistory()
+                    isSearchHistoryPopoverVisible = false
+                }
+            )
+            .padding(.top, 8)
+            .padding(.trailing, 16)
+            .onHover { hovering in
+                isHoveringSearchHistory = hovering
+            }
+            .transition(.opacity.combined(with: .move(edge: .top)))
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var detailToolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .automatic) {
+            YouTubeBrandBadge(
+                isPremium: appState.auth.isAuthenticated && appState.accountInfo?.isPremium == true
+            )
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        ToolbarSpacer(.flexible)
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            collapsibleSearchControl
+
+            Button {
+                Task { await appState.refreshActiveFeed() }
+            } label: {
+                Label("Обновить", systemImage: "arrow.clockwise")
+                    .opacity(appState.isActiveFeedRefreshing ? 0.45 : 1.0)
+            }
+            .help("Обновить (⌘R)")
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            accountMenu
+        }
+        .sharedBackgroundVisibility(.hidden)
     }
 
     @ViewBuilder

@@ -158,7 +158,9 @@ public final class AppState {
     @ObservationIgnored private var avatarLoadTask: Task<Void, Never>?
     @ObservationIgnored private var destinationRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var searchHistorySaveTask: Task<Void, Never>?
+    @ObservationIgnored private var searchHistorySaveTaskID: UInt64 = 0
     @ObservationIgnored private var watchLaterSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var watchLaterSaveTaskID: UInt64 = 0
     @ObservationIgnored private var sidebarMetadataRequestID: UInt64 = 0
     @ObservationIgnored private var playlistRefreshRequestID: UInt64 = 0
 
@@ -243,6 +245,10 @@ public final class AppState {
             guard let self else { return nil }
             return await self.recoverSessionCredentialsForInnerTube()
         }
+        await client.setSessionExpiredHandler { [weak self] expiredNamespace in
+            guard let self else { return }
+            await self.handleServerSessionExpired(expiredNamespace: expiredNamespace)
+        }
     }
 
     public func checkForUpdates() {
@@ -305,13 +311,24 @@ public final class AppState {
         guard !isSigningOut else { return }
         await attachInnerTubeRecoveryHandlerIfNeeded()
         guard !isSigningOut, !Task.isCancelled else { return }
-        if auth.isAuthenticated, let targetNamespace = currentCacheNamespace {
+        while !isSigningOut, !Task.isCancelled, auth.isAuthenticated, let targetNamespace = currentCacheNamespace {
             if searchHistoryOwnerNamespace == targetNamespace, let pendingHistorySave = searchHistorySaveTask {
+                let awaitedID = searchHistorySaveTaskID
                 await pendingHistorySave.value
+                if searchHistorySaveTaskID == awaitedID {
+                    searchHistorySaveTask = nil
+                }
+                continue
             }
             if watchLaterOwnerNamespace == targetNamespace, let pendingWatchLaterSave = watchLaterSaveTask {
+                let awaitedID = watchLaterSaveTaskID
                 await pendingWatchLaterSave.value
+                if watchLaterSaveTaskID == awaitedID {
+                    watchLaterSaveTask = nil
+                }
+                continue
             }
+            break
         }
         guard !isSigningOut, !Task.isCancelled else { return }
         resetSessionPresentationAndState()
@@ -415,16 +432,20 @@ public final class AppState {
 
     public func syncSessionCookiesIfNeeded() async {
         guard !isSigningOut, auth.isAuthenticated else { return }
+        let generation = sessionGeneration
         switch await auth.syncSessionCookies() {
         case .unchanged, .cookiesRefreshed:
             break
         case .accountChanged:
             await onAuthenticated()
+        case .sessionExpired:
+            await handleSessionExpired(expectedGeneration: generation)
         }
     }
 
     private func recoverSessionCredentialsForInnerTube() async -> AuthCredentials? {
         guard !isSigningOut, auth.isAuthenticated else { return nil }
+        let generation = sessionGeneration
         switch await auth.syncSessionCookies() {
         case .cookiesRefreshed, .unchanged:
             return auth.credentials
@@ -433,7 +454,32 @@ public final class AppState {
                 await self?.onAuthenticated()
             }
             return nil
+        case .sessionExpired:
+            Task { @MainActor [weak self] in
+                await self?.handleSessionExpired(expectedGeneration: generation)
+            }
+            return nil
         }
+    }
+
+    func handleServerSessionExpired(expiredNamespace: String?) async {
+        guard !isSigningOut, auth.isAuthenticated else { return }
+        if let expiredNamespace, auth.credentials.cacheNamespace != expiredNamespace {
+            return
+        }
+        let generation = sessionGeneration
+        let expired = await auth.expireSession(expectedNamespace: expiredNamespace)
+        guard expired else { return }
+        await handleSessionExpired(expectedGeneration: generation)
+    }
+
+    private func handleSessionExpired(expectedGeneration: UInt64? = nil) async {
+        guard !isSigningOut, !auth.isAuthenticated else { return }
+        if let expectedGeneration, sessionGeneration != expectedGeneration {
+            return
+        }
+        resetSessionPresentationAndState()
+        await innerTube.updateCredentials(AuthCredentials(cookieHeader: ""))
     }
 
     private func handleWebViewNavigationDidFinish() {
@@ -1099,6 +1145,7 @@ public final class AppState {
 
     private func persistSearchHistory(namespace explicitNamespace: String? = nil, mergeDiskCache: Bool = false) {
         searchHistorySaveTask?.cancel()
+        searchHistorySaveTaskID &+= 1
         guard let namespace = explicitNamespace ?? currentCacheNamespace else {
             searchHistorySaveTask = nil
             return
@@ -1113,7 +1160,13 @@ public final class AppState {
         let clearedSnapshot = searchHistoryClearedBeforeMerge
         let cache = snapshotCache
         let generation = sessionGeneration
+        let taskID = searchHistorySaveTaskID
         searchHistorySaveTask = Task { [weak self] in
+            defer {
+                if let self, self.searchHistorySaveTaskID == taskID {
+                    self.searchHistorySaveTask = nil
+                }
+            }
             var historyToSave = snapshot
             if shouldMergeDiskCache {
                 let cached = await cache.load(SearchHistory.self, key: "search_history", namespace: namespace)
@@ -1164,7 +1217,6 @@ public final class AppState {
                self.searchHistoryOwnerNamespace == namespace,
                self.searchHistoryMutationVersion == mutationVersionAtSave {
                 self.searchHistoryClearedBeforeMerge = false
-                self.searchHistorySaveTask = nil
             }
         }
     }
@@ -1272,6 +1324,7 @@ public final class AppState {
 
     private func persistWatchLaterIDs(namespace explicitNamespace: String? = nil, mergeDiskCache: Bool = false) {
         watchLaterSaveTask?.cancel()
+        watchLaterSaveTaskID &+= 1
         guard let namespace = explicitNamespace ?? currentCacheNamespace else {
             watchLaterSaveTask = nil
             return
@@ -1283,7 +1336,13 @@ public final class AppState {
         let snapshot = watchLaterVideoIDs
         let cache = snapshotCache
         let generation = sessionGeneration
+        let taskID = watchLaterSaveTaskID
         watchLaterSaveTask = Task { [weak self] in
+            defer {
+                if let self, self.watchLaterSaveTaskID == taskID {
+                    self.watchLaterSaveTask = nil
+                }
+            }
             var idsToSave = snapshot
             if shouldMergeDiskCache {
                 let cached = await cache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace) ?? []
@@ -1467,6 +1526,8 @@ public final class AppState {
         sessionGeneration &+= 1
         sidebarMetadataRequestID &+= 1
         playlistRefreshRequestID &+= 1
+        searchHistorySaveTaskID &+= 1
+        watchLaterSaveTaskID &+= 1
 
         sidebarMetadataTask?.cancel()
         sidebarMetadataTask = nil
