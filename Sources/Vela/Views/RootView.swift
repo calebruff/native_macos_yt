@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 import VelaCore
+import VelaPlayback
 import VelaState
 
 struct RootView: View {
@@ -20,11 +21,11 @@ struct RootView: View {
             sidebar
         } detail: {
             NavigationStack(path: $appState.navigationPath) {
-                detailShell {
+                detailShell(isTopNavigationLevel: appState.navigationPath.isEmpty) {
                     detailContent
                 }
                 .navigationDestination(for: DetailRoute.self) { route in
-                    detailShell {
+                    detailShell(isTopNavigationLevel: appState.navigationPath.last == route) {
                         switch route {
                         case .watch(let watchRoute):
                             WatchView(
@@ -114,7 +115,10 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private func detailShell<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    private func detailShell<Content: View>(
+        isTopNavigationLevel: Bool,
+        @ViewBuilder _ content: () -> Content
+    ) -> some View {
         HStack(spacing: 0) {
             if isSidebarCollapsed {
                 CompactSidebarRailView(
@@ -134,6 +138,18 @@ struct RootView: View {
 
                 ZStack {
                     let showingVideoTab = (appState.activeVideoTab != nil)
+                    let shouldParkActivePlayerInBackground = isTopNavigationLevel
+                        && appState.activePlayerTabID != nil
+                        && appState.activeVideoTabID != appState.activePlayerTabID
+                        && !appState.playerEngine.isPictureInPictureActive
+
+                    if shouldParkActivePlayerInBackground, let embedEngine = appState.embedPlayerEngine {
+                        VelaPlayerView(engine: embedEngine, isParkedInBackground: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(0.001)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
 
                     content()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -328,6 +344,19 @@ struct RootView: View {
                 Button("Войти через Google…") {
                     appState.auth.isShowingLoginSheet = true
                 }
+            }
+            Divider()
+            Toggle(isOn: Binding(
+                get: { appState.isAdBlockEnabled },
+                set: { appState.setAdBlockEnabled($0) }
+            )) {
+                Label("Блокировка рекламы", systemImage: appState.isAdBlockEnabled ? "shield.fill" : "shield.slash")
+            }
+            if appState.isAdBlockUsingPremiumDefault {
+                Text("Отключено по умолчанию (Premium)")
+            }
+            SettingsLink {
+                Label("Настройки…", systemImage: "gearshape")
             }
             Divider()
             Button("Проверить обновления…") {

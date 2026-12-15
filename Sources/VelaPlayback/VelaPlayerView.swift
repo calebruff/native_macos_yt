@@ -4,15 +4,18 @@ import WebKit
 
 public struct VelaPlayerView: NSViewRepresentable {
     public let engine: YouTubeEmbedPlayerEngine
+    public let isParkedInBackground: Bool
 
-    public init(engine: YouTubeEmbedPlayerEngine) {
+    public init(engine: YouTubeEmbedPlayerEngine, isParkedInBackground: Bool = false) {
         self.engine = engine
+        self.isParkedInBackground = isParkedInBackground
     }
 
     public func makeNSView(context: Context) -> PlayerContainerNSView {
         let container = PlayerContainerNSView()
+        configureCallbacks(on: container)
         if !engine.isPictureInPictureActive {
-            if container.attach(webView: engine.webView) {
+            if container.attach(webView: engine.webView, isParkedInBackground: isParkedInBackground), !isParkedInBackground {
                 engine.notifyPlayerReattached()
             }
         }
@@ -20,24 +23,46 @@ public struct VelaPlayerView: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: PlayerContainerNSView, context: Context) {
+        configureCallbacks(on: nsView)
         if engine.isPictureInPictureActive {
             nsView.detach()
         } else {
-            if nsView.attach(webView: engine.webView) {
+            if nsView.attach(webView: engine.webView, isParkedInBackground: isParkedInBackground), !isParkedInBackground {
                 engine.notifyPlayerReattached()
             }
         }
     }
 
     public static func dismantleNSView(_ nsView: PlayerContainerNSView, coordinator: ()) {
+        nsView.onBoundsSizeChanged = nil
+        nsView.onDidMoveToWindow = nil
         nsView.detach()
+    }
+
+    private func configureCallbacks(on container: PlayerContainerNSView) {
+        if isParkedInBackground {
+            container.onBoundsSizeChanged = nil
+            container.onDidMoveToWindow = nil
+        } else {
+            container.onBoundsSizeChanged = { [weak engine] in
+                engine?.notifyPlayerResized()
+            }
+            container.onDidMoveToWindow = { [weak engine] in
+                engine?.notifyPlayerAttachedToWindow()
+            }
+        }
     }
 }
 
 @MainActor
 public final class PlayerWKWebView: WKWebView {
+    public var scrollableMenuRects: [CGRect] = []
+
     public var isInPictureInPicture = false {
         didSet {
+            if isInPictureInPicture != oldValue {
+                scrollableMenuRects = []
+            }
             if !isInPictureInPicture {
                 pendingDragDownEvent = nil
                 draggedMouseEventNumber = nil
@@ -95,10 +120,26 @@ public final class PlayerWKWebView: WKWebView {
         return nil
     }
 
-    private func forwardScrollWheelIfInline(_ event: NSEvent) -> Bool {
+    public func shouldAllowWebViewScroll(at localPoint: NSPoint) -> Bool {
+        guard !scrollableMenuRects.isEmpty else { return false }
+        let topY = isFlipped ? localPoint.y : (bounds.height - localPoint.y)
+        let zoom = (pageZoom.isFinite && pageZoom > 0) ? pageZoom : 1.0
+        let viewportPoint = CGPoint(x: localPoint.x / zoom, y: topY / zoom)
+        return scrollableMenuRects.contains { rect in
+            rect.width > 0 && rect.height > 0 && rect.contains(viewportPoint)
+        }
+    }
+
+    private func forwardScrollWheelIfInline(_ event: NSEvent, locationInWindow: NSPoint? = nil) -> Bool {
         guard !isInPictureInPicture,
-              !isForwardingScrollWheel,
-              let scrollView = findEnclosingScrollView() else {
+              !isForwardingScrollWheel else {
+            return false
+        }
+        let localPoint = convert(locationInWindow ?? event.locationInWindow, from: nil)
+        if shouldAllowWebViewScroll(at: localPoint) {
+            return false
+        }
+        guard let scrollView = findEnclosingScrollView() else {
             return false
         }
         isForwardingScrollWheel = true
@@ -132,6 +173,16 @@ public final class PlayerWKWebView: WKWebView {
         return (bottomControlHeight, resizeMargin)
     }
 
+    func handleScrollWheelEvent(_ event: NSEvent, in window: NSWindow, locationInWindow: NSPoint) -> NSEvent? {
+        if !isInPictureInPicture,
+           let hitView = window.contentView?.hitTest(locationInWindow),
+           hitView.isDescendant(of: self),
+           forwardScrollWheelIfInline(event, locationInWindow: locationInWindow) {
+            return nil
+        }
+        return event
+    }
+
     func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
         if isPerformingWindowDrag || isReplayingDeferredClick {
             return event
@@ -147,13 +198,7 @@ public final class PlayerWKWebView: WKWebView {
 
         switch event.type {
         case .scrollWheel:
-            if !isInPictureInPicture,
-               let hitView = window.contentView?.hitTest(event.locationInWindow),
-               hitView.isDescendant(of: self),
-               forwardScrollWheelIfInline(event) {
-                return nil
-            }
-            return event
+            return handleScrollWheelEvent(event, in: window, locationInWindow: event.locationInWindow)
 
         case .leftMouseDown:
             draggedMouseEventNumber = nil
@@ -241,6 +286,9 @@ public final class PlayerWKWebView: WKWebView {
 @MainActor
 public final class PlayerContainerNSView: NSView {
     private weak var hostedWebView: WKWebView?
+    public var onBoundsSizeChanged: (() -> Void)?
+    public var onDidMoveToWindow: (() -> Void)?
+    private var lastNotifiedSize: NSSize = .zero
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -251,34 +299,57 @@ public final class PlayerContainerNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil && hostedWebView != nil {
+            onDidMoveToWindow?()
+        }
+    }
+
     public override func layout() {
         super.layout()
-        if let hostedWebView, hostedWebView.frame != bounds {
-            hostedWebView.frame = bounds
+        if bounds.width >= 1 && bounds.height >= 1 {
+            if let hostedWebView, hostedWebView.frame != bounds {
+                hostedWebView.frame = bounds
+            }
+            if bounds.size != lastNotifiedSize {
+                lastNotifiedSize = bounds.size
+                onBoundsSizeChanged?()
+            }
         }
     }
 
     @discardableResult
-    func attach(webView: WKWebView) -> Bool {
+    public func attach(webView: WKWebView, isParkedInBackground: Bool = false) -> Bool {
+        if isParkedInBackground,
+           let hostWindow = webView.window ?? window,
+           let first = hostWindow.firstResponder as? NSView,
+           first === webView || first.isDescendant(of: webView) {
+            hostWindow.makeFirstResponder(nil)
+        }
         if hostedWebView !== webView || webView.superview !== self {
             hostedWebView = webView
             webView.removeFromSuperview()
             webView.translatesAutoresizingMaskIntoConstraints = true
             webView.autoresizingMask = [.width, .height]
-            webView.frame = bounds
+            if bounds.width >= 1 && bounds.height >= 1 {
+                webView.frame = bounds
+                lastNotifiedSize = bounds.size
+            }
             addSubview(webView)
             return true
-        } else if webView.frame != bounds {
+        } else if bounds.width >= 1 && bounds.height >= 1 && webView.frame != bounds {
             webView.frame = bounds
         }
         return false
     }
 
-    func detach() {
+    public func detach() {
         guard let hostedWebView else { return }
         if hostedWebView.superview === self {
             hostedWebView.removeFromSuperview()
         }
         self.hostedWebView = nil
+        self.lastNotifiedSize = .zero
     }
 }

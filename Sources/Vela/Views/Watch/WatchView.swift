@@ -186,21 +186,21 @@ struct WatchView: View {
         let posterURL = tab.video.thumbnailURL ?? URL(string: "https://i.ytimg.com/vi/\(tab.video.id)/hqdefault.jpg")
         let hasParallelLiveTab = (appState.activePlayerTabID != nil && appState.activePlayerTabID != tab.id)
 
-        return ZStack {
-            ThumbnailImageView(url: posterURL, maxPixelSize: 1280)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
+        return Button {
+            appState.activatePlayback(for: tab.id)
+        } label: {
+            ZStack {
+                ThumbnailImageView(url: posterURL, maxPixelSize: 1280)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
 
-            LinearGradient(
-                colors: [Color.black.opacity(0.28), Color.black.opacity(0.68)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+                LinearGradient(
+                    colors: [Color.black.opacity(0.28), Color.black.opacity(0.68)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
 
-            VStack(spacing: 12) {
-                Button {
-                    appState.activatePlayback(for: tab.id)
-                } label: {
+                VStack(spacing: 12) {
                     HStack(spacing: 8) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 15, weight: .bold))
@@ -212,61 +212,58 @@ struct WatchView: View {
                     .padding(.vertical, 11)
                     .background(Capsule().fill(Color.white.opacity(0.95)))
                     .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
-                }
-                .buttonStyle(.plain)
 
-                if abs(tab.session.playbackRate - 1.0) > 0.01 || tab.session.isMuted {
-                    HStack(spacing: 8) {
-                        if abs(tab.session.playbackRate - 1.0) > 0.01 {
-                            Text(String(format: "%.2gx", tab.session.playbackRate))
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(Color.black.opacity(0.62)))
-                        }
-                        if tab.session.isMuted {
-                            Label("Без звука", systemImage: "speaker.slash.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(Color.black.opacity(0.62)))
-                        }
-                    }
-                }
-
-                if hasParallelLiveTab {
-                    Text("Другая вкладка сейчас активна — при запуске её позиция сохранится")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.84))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.black.opacity(0.5)))
-                }
-            }
-            .padding()
-
-            if progress > 0.01 {
-                VStack {
-                    Spacer()
-                    GeometryReader { barGeo in
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(Color.white.opacity(0.25))
-                            Rectangle()
-                                .fill(Color.red)
-                                .frame(width: barGeo.size.width * progress)
+                    if abs(tab.session.playbackRate - 1.0) > 0.01 || tab.session.isMuted {
+                        HStack(spacing: 8) {
+                            if abs(tab.session.playbackRate - 1.0) > 0.01 {
+                                Text(String(format: "%.2gx", tab.session.playbackRate))
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(Color.black.opacity(0.62)))
+                            }
+                            if tab.session.isMuted {
+                                Label("Без звука", systemImage: "speaker.slash.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(Color.black.opacity(0.62)))
+                            }
                         }
                     }
-                    .frame(height: 4)
+
+                    if hasParallelLiveTab {
+                        Text("Другая вкладка сейчас активна — при запуске её позиция сохранится")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.84))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.black.opacity(0.5)))
+                    }
+                }
+                .padding()
+
+                if progress > 0.01 {
+                    VStack {
+                        Spacer()
+                        GeometryReader { barGeo in
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(Color.white.opacity(0.25))
+                                Rectangle()
+                                    .fill(Color.red)
+                                    .frame(width: barGeo.size.width * progress)
+                            }
+                        }
+                        .frame(height: 4)
+                    }
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onTapGesture {
-            appState.activatePlayback(for: tab.id)
-        }
+        .buttonStyle(.plain)
     }
 
     private var headerAndActionsSection: some View {
@@ -383,8 +380,15 @@ struct WatchView: View {
                         }
                         Divider()
                         Button("Перезагрузить плеер", systemImage: "arrow.clockwise") {
-                            appState.activatePlayback(for: tab.id, preferredMode: currentMode)
+                            appState.reloadPlayback(for: tab.id)
                         }
+                        Toggle(
+                            "Блокировка рекламы",
+                            isOn: Binding(
+                                get: { appState.isAdBlockEnabled },
+                                set: { appState.setAdBlockEnabled($0) }
+                            )
+                        )
                         if currentMode == .minimalFallback {
                             Button("Режим embed", systemImage: "rectangle.inset.filled") {
                                 appState.activatePlayback(for: tab.id, preferredMode: .embed)

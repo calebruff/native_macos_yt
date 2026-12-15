@@ -110,6 +110,13 @@ struct VelaApp: App {
                 Button("Проверить обновления…") {
                     appState.checkForUpdates()
                 }
+                Toggle(
+                    "Блокировка рекламы",
+                    isOn: Binding(
+                        get: { appState.isAdBlockEnabled },
+                        set: { appState.setAdBlockEnabled($0) }
+                    )
+                )
             }
 
             CommandMenu("Навигация") {
@@ -180,6 +187,10 @@ struct VelaApp: App {
                 }
                 .keyboardShortcut("r", modifiers: .command)
             }
+        }
+
+        Settings {
+            SettingsView(appState: appState)
         }
     }
 }

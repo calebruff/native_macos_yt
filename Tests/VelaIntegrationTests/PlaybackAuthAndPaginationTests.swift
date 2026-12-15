@@ -1,5 +1,8 @@
+import AppKit
 import Foundation
+import JavaScriptCore
 import Testing
+import WebKit
 @testable import VelaCore
 @testable import VelaPlayback
 @testable import VelaState
@@ -365,5 +368,575 @@ struct PlaybackAuthAndPaginationTests {
         #expect(cappedStore.items.isEmpty)
         #expect(cappedStore.continuation == "c-3")
         #expect(await cappedService.fetchedHomeCount == 3)
+    }
+
+    private func makePlayerBridgeJSContext(
+        initialTime: Double,
+        initiallyPaused: Bool,
+        initialPlayerState: Int,
+        autoUnpauseOnPlay: Bool
+    ) throws -> JSContext {
+        let ctx = try #require(JSContext())
+        ctx.exceptionHandler = { _, exception in
+            Issue.record("Unexpected JS exception in playerBridgeUserScript test: \(String(describing: exception))")
+        }
+        ctx.evaluateScript("""
+        var window = this;
+        var postedMessages = [];
+        var timers = [];
+        var nextTimerId = 1;
+        var nowMs = 1000;
+        Date.now = function() { return nowMs; };
+        function setTimeout(fn, delay) {
+          var id = nextTimerId++;
+          timers.push({ id: id, fn: fn, runAt: nowMs + (delay || 0), interval: null });
+          return id;
+        }
+        function clearTimeout(id) {
+          timers = timers.filter(function(t) { return t.id !== id; });
+        }
+        function setInterval(fn, delay) {
+          var id = nextTimerId++;
+          timers.push({ id: id, fn: fn, runAt: nowMs + (delay || 0), interval: delay || 0 });
+          return id;
+        }
+        function clearInterval(id) {
+          timers = timers.filter(function(t) { return t.id !== id; });
+        }
+        function advanceTime(ms) {
+          var target = nowMs + ms;
+          while (true) {
+            timers.sort(function(a, b) { return a.runAt - b.runAt; });
+            var next = null;
+            for (var i = 0; i < timers.length; i++) {
+              if (timers[i].runAt <= target) {
+                next = timers[i];
+                break;
+              }
+            }
+            if (!next) break;
+            nowMs = next.runAt;
+            if (next.interval !== null) {
+              next.runAt = nowMs + next.interval;
+            } else {
+              timers = timers.filter(function(t) { return t.id !== next.id; });
+            }
+            next.fn();
+          }
+          nowMs = target;
+        }
+
+        function Event(type) { this.type = type; }
+        function URLSearchParams(search) {
+          this.get = function(k) { return k === 'v' ? 'vid-test' : null; };
+        }
+        function MutationObserver(cb) {
+          this.observe = function() {};
+        }
+
+        window.location = { protocol: 'https:', hostname: 'www.youtube.com', pathname: '/watch', search: '?v=vid-test' };
+        window.dispatchEvent = function() {};
+        window.addEventListener = function() {};
+        window.webkit = {
+          messageHandlers: {
+            velaPlayer: {
+              postMessage: function(msg) { postedMessages.push(msg); }
+            }
+          }
+        };
+
+        function makeEventTarget() {
+          var map = {};
+          return {
+            addEventListener: function(name, fn) {
+              if (!map[name]) map[name] = [];
+              map[name].push(fn);
+            },
+            dispatchEvent: function(evt) {
+              var list = map[evt.type] || [];
+              for (var i = 0; i < list.length; i++) {
+                list[i](evt);
+              }
+            }
+          };
+        }
+
+        var docTarget = makeEventTarget();
+        var videoTarget = makeEventTarget();
+
+        var videoEl = {
+          dataset: {},
+          paused: \(initiallyPaused ? "true" : "false"),
+          ended: false,
+          seeking: false,
+          readyState: 2,
+          currentTime: \(initialTime),
+          duration: 300,
+          playbackRate: 1,
+          muted: false,
+          playCount: 0,
+          pauseCount: 0,
+          autoUnpause: \(autoUnpauseOnPlay ? "true" : "false"),
+          addEventListener: videoTarget.addEventListener,
+          dispatchEvent: videoTarget.dispatchEvent,
+          play: function() {
+            this.playCount += 1;
+            if (this.autoUnpause) {
+              this.paused = false;
+            }
+            return Promise.resolve();
+          },
+          pause: function() {
+            this.pauseCount += 1;
+            this.paused = true;
+          }
+        };
+
+        var playerEl = {
+          classList: { contains: function() { return false; } },
+          playerState: \(initialPlayerState),
+          playVideoCount: 0,
+          pauseVideoCount: 0,
+          getPlayerState: function() { return this.playerState; },
+          getVideoData: function() { return { video_id: 'vid-test', title: 'Test Video', author: 'Tester' }; },
+          playVideo: function() {
+            this.playVideoCount += 1;
+            this.playerState = 1;
+            if (videoEl.autoUnpause) {
+              videoEl.paused = false;
+            }
+          },
+          pauseVideo: function() {
+            this.pauseVideoCount += 1;
+            this.playerState = 2;
+            videoEl.paused = true;
+          }
+        };
+
+        var styleEl = { id: 'vela-player-style', textContent: '' };
+        var document = {
+          visibilityState: 'visible',
+          documentElement: {},
+          head: { appendChild: function() {} },
+          body: { innerText: '' },
+          createElement: function() { return {}; },
+          getElementById: function(id) {
+            if (id === 'movie_player') return playerEl;
+            if (id === 'vela-player-style') return styleEl;
+            return null;
+          },
+          querySelector: function(sel) {
+            if (sel === '#movie_player video' || sel === 'video') return videoEl;
+            return null;
+          },
+          addEventListener: docTarget.addEventListener,
+          dispatchEvent: docTarget.dispatchEvent
+        };
+        """)
+        ctx.evaluateScript(YouTubeEmbedPlayerEngine.playerBridgeUserScript)
+        return ctx
+    }
+
+    @Test("Player bridge resumes paused playback at t > 0, recovers desynced UI state, respects user/bridge pauses, and suppresses superseded messages")
+    func playerBridgeWatchdogAndSupersedeBehavior() throws {
+        // 1. Resume at t = 45s (regression for old currentTime < 0.5 bug)
+        let resumeCtx = try makePlayerBridgeJSContext(
+            initialTime: 45,
+            initiallyPaused: true,
+            initialPlayerState: 5,
+            autoUnpauseOnPlay: true
+        )
+        let playVideoCountAtResume = resumeCtx.evaluateScript("playerEl.playVideoCount")?.toInt32()
+        let pausedAfterResume = resumeCtx.evaluateScript("videoEl.paused")?.toBool()
+        #expect(playVideoCountAtResume == 1)
+        #expect(pausedAfterResume == false)
+
+        // 2. Desynced UI state: playerState == 1 (Pause icon visible) while videoEl.paused == true
+        let desyncCtx = try makePlayerBridgeJSContext(
+            initialTime: 10,
+            initiallyPaused: true,
+            initialPlayerState: 1,
+            autoUnpauseOnPlay: false
+        )
+        #expect(desyncCtx.evaluateScript("videoEl.playCount")?.toInt32() == 1)
+        #expect(desyncCtx.evaluateScript("playerEl.pauseVideoCount")?.toInt32() == 0)
+
+        desyncCtx.evaluateScript("advanceTime(170);")
+        #expect(desyncCtx.evaluateScript("playerEl.pauseVideoCount")?.toInt32() == 1)
+
+        desyncCtx.evaluateScript("videoEl.autoUnpause = true; advanceTime(90);")
+        #expect(desyncCtx.evaluateScript("playerEl.playVideoCount")?.toInt32() == 1)
+        #expect(desyncCtx.evaluateScript("videoEl.paused")?.toBool() == false)
+
+        // 3. Trusted user interaction suppresses further auto-kick
+        let userPauseCtx = try makePlayerBridgeJSContext(
+            initialTime: 0,
+            initiallyPaused: true,
+            initialPlayerState: 5,
+            autoUnpauseOnPlay: false
+        )
+        #expect(userPauseCtx.evaluateScript("playerEl.playVideoCount")?.toInt32() == 1)
+        userPauseCtx.evaluateScript("document.dispatchEvent({ type: 'pointerdown', isTrusted: true });")
+        userPauseCtx.evaluateScript("advanceTime(1000);")
+        #expect(userPauseCtx.evaluateScript("playerEl.playVideoCount")?.toInt32() == 1)
+
+        // 4. Bridge pause (window.velaPause) and page supersede guard
+        let bridgeCtx = try makePlayerBridgeJSContext(
+            initialTime: 0,
+            initiallyPaused: true,
+            initialPlayerState: 5,
+            autoUnpauseOnPlay: false
+        )
+        #expect(bridgeCtx.evaluateScript("playerEl.playVideoCount")?.toInt32() == 1)
+        bridgeCtx.evaluateScript("window.velaPause(); advanceTime(1000);")
+        #expect(bridgeCtx.evaluateScript("playerEl.pauseVideoCount")?.toInt32() == 1)
+        #expect(bridgeCtx.evaluateScript("playerEl.playVideoCount")?.toInt32() == 1)
+
+        let beforeCount = bridgeCtx.evaluateScript("postedMessages.length")?.toInt32() ?? 0
+        bridgeCtx.evaluateScript("videoEl.dispatchEvent({ type: 'pause' });")
+        let afterPauseCount = bridgeCtx.evaluateScript("postedMessages.length")?.toInt32() ?? 0
+        #expect(afterPauseCount == beforeCount + 1)
+
+        bridgeCtx.evaluateScript("window.__velaPageSuperseded = true; videoEl.dispatchEvent({ type: 'ended' });")
+        let afterSupersedeCount = bridgeCtx.evaluateScript("postedMessages.length")?.toInt32() ?? 0
+        #expect(afterSupersedeCount == afterPauseCount)
+    }
+
+    @Test("PlayerContainerNSView preserves non-zero frame during zero-bounds attach and fires resize callback on layout")
+    func playerContainerPreservesFrameUntilLayout() {
+        let container = PlayerContainerNSView(frame: .zero)
+        var resizeNotificationCount = 0
+        container.onBoundsSizeChanged = {
+            resizeNotificationCount += 1
+        }
+
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
+        let didAttach = container.attach(webView: webView)
+
+        #expect(didAttach == true)
+        #expect(webView.superview === container)
+        #expect(webView.frame.size == NSSize(width: 800, height: 450))
+        #expect(resizeNotificationCount == 0)
+
+        container.frame = NSRect(x: 0, y: 0, width: 960, height: 540)
+        container.layout()
+        #expect(webView.frame.size == NSSize(width: 960, height: 540))
+        #expect(resizeNotificationCount == 1)
+
+        // Calling layout again with unchanged size does not spam resize notifications.
+        container.layout()
+        #expect(resizeNotificationCount == 1)
+    }
+
+    @Test("AppState reloadPlayback reloads active player preserving position and setAdBlockEnabled skips no-op writes")
+    func appStateReloadPlaybackAndAdBlockNoOpSuppression() throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        let suiteName = "app.vela.tests.reload.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let ruleStoreDir = root.appendingPathComponent("rules", isDirectory: true)
+        try FileManager.default.createDirectory(at: ruleStoreDir, withIntermediateDirectories: true)
+        let ruleStore = try #require(WKContentRuleListStore(url: ruleStoreDir))
+        let engine = YouTubeEmbedPlayerEngine(ruleListStore: ruleStore)
+
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: engine,
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            userDefaults: defaults
+        )
+
+        let video = VideoItem(id: "reload-vid-1", title: "Reload Test", channelName: "Chan")
+        appState.openVideo(video, startSeconds: 10)
+        let tabID = try #require(appState.activeVideoTabID)
+
+        // Simulate playback reaching 42s in playing state.
+        engine.handlePlayerEvent(type: "state", videoId: video.id, time: 42, stateCode: 1)
+        #expect(engine.state == .playing)
+        #expect(engine.currentTime == 42)
+
+        // Writing the already-active value (true) is a no-op and must not interrupt playback.
+        appState.setAdBlockEnabled(true)
+        #expect(engine.state == .playing)
+
+        // Explicit manual reload restarts loading while preserving position.
+        appState.reloadPlayback(for: tabID)
+        #expect(engine.state == .loading)
+        #expect(engine.currentTime == 42)
+
+        // Switching back to playing then toggling adBlock OFF triggers reload preserving position.
+        engine.handlePlayerEvent(type: "state", videoId: video.id, time: 42, stateCode: 1)
+        #expect(engine.state == .playing)
+        appState.setAdBlockEnabled(false)
+        #expect(engine.isAdBlockEnabled == false)
+        #expect(engine.state == .loading)
+
+        // MockPlaybackEngine path for reloadPlayback when embedPlayerEngine is nil.
+        let mockPlayer = MockPlaybackEngine()
+        let mockState = AppState(
+            innerTube: service,
+            playerEngine: mockPlayer,
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs,
+            userDefaults: defaults
+        )
+        mockState.openVideo(video, startSeconds: 15)
+        let mockTabID = try #require(mockState.activeVideoTabID)
+        #expect(mockPlayer.loadCallCount == 1)
+        mockState.reloadPlayback(for: mockTabID)
+        #expect(mockPlayer.loadCallCount == 2)
+    }
+
+    @Test("earlyStyleUserScript injects watch-page skeleton hiding CSS only on YouTube watch URLs and promotes style into head on DOMContentLoaded")
+    func earlyStyleHidesWatchSkeletonsOnYouTubeOnly() throws {
+        func runEarlyStyle(hostname: String, pathname: String) throws -> (css: String?, appendedToHead: Bool, appendCount: Int32) {
+            let ctx = try #require(JSContext())
+            ctx.exceptionHandler = { _, exception in
+                Issue.record("Unexpected JS exception in earlyStyleUserScript test: \(String(describing: exception))")
+            }
+            ctx.evaluateScript("""
+            var window = this;
+            var styleById = {};
+            var docListeners = {};
+            var headChildren = [];
+            var rootChildren = [];
+            var appendCount = 0;
+
+            window.location = { protocol: 'https:', hostname: '\(hostname)', pathname: '\(pathname)' };
+
+            var docEl = {
+              appendChild: function(el) {
+                appendCount += 1;
+                el.parentNode = docEl;
+                rootChildren.push(el);
+                if (el.id) styleById[el.id] = el;
+              }
+            };
+
+            var headEl = {
+              appendChild: function(el) {
+                appendCount += 1;
+                el.parentNode = headEl;
+                headChildren.push(el);
+                if (el.id) styleById[el.id] = el;
+              }
+            };
+
+            var document = {
+              documentElement: docEl,
+              head: null,
+              getElementById: function(id) { return styleById[id] || null; },
+              createElement: function(tag) { return { tagName: tag, id: '', textContent: '', parentNode: null }; },
+              addEventListener: function(name, fn) {
+                if (!docListeners[name]) docListeners[name] = [];
+                docListeners[name].push(fn);
+              },
+              dispatchEvent: function(evt) {
+                var list = docListeners[evt.type] || [];
+                for (var i = 0; i < list.length; i++) list[i](evt);
+              }
+            };
+            """)
+            ctx.evaluateScript(YouTubeEmbedPlayerEngine.earlyStyleUserScript)
+
+            // Simulate head appearing by DOMContentLoaded; style originally added to documentElement should move into head.
+            ctx.evaluateScript("""
+            document.head = headEl;
+            document.dispatchEvent({ type: 'DOMContentLoaded' });
+            """)
+
+            let css = ctx.evaluateScript("styleById['vela-player-style'] ? styleById['vela-player-style'].textContent : null")
+            let cssString = css?.isNull == true || css?.isUndefined == true ? nil : css?.toString()
+            let inHead = ctx.evaluateScript("styleById['vela-player-style'] ? (styleById['vela-player-style'].parentNode === headEl) : false")?.toBool() ?? false
+            let count = ctx.evaluateScript("appendCount")?.toInt32() ?? -1
+            return (cssString, inHead, count)
+        }
+
+        let ytResult = try runEarlyStyle(hostname: "www.youtube.com", pathname: "/watch")
+        let css = try #require(ytResult.css)
+        #expect(ytResult.appendedToHead == true)
+        #expect(ytResult.appendCount == 2)
+        #expect(css.contains("#watch-page-skeleton"))
+        #expect(css.contains(".watch-skeleton"))
+        #expect(css.contains("#info-skeleton"))
+        #expect(css.contains("#meta-skeleton"))
+        #expect(css.contains("#masthead-skeleton"))
+        #expect(css.contains("yt-page-navigation-progress"))
+
+        let googleResult = try runEarlyStyle(hostname: "accounts.google.com", pathname: "/watch")
+        #expect(googleResult.css == nil)
+        #expect(googleResult.appendedToHead == false)
+        #expect(googleResult.appendCount == 0)
+    }
+
+    @Test("PlayerWKWebView routes scroll wheel to WebKit inside scrollable player menus and forwards outside")
+    func playerWebViewRoutesScrollInsideScrollableMenusAndForwardsOutside() throws {
+        @MainActor
+        final class SpyScrollView: NSScrollView {
+            private(set) var forwardedScrollCount = 0
+
+            override func scrollWheel(with event: NSEvent) {
+                forwardedScrollCount += 1
+            }
+        }
+
+        let _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 640, height: 360),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let scrollView = SpyScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        let container = PlayerContainerNSView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        let webView = PlayerWKWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 360), configuration: WKWebViewConfiguration())
+        scrollView.documentView = container
+        container.attach(webView: webView)
+        window.contentView = scrollView
+        scrollView.layoutSubtreeIfNeeded()
+
+        let cgScroll = try #require(
+            CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -12, wheel2: 0, wheel3: 0)
+        )
+        let scrollEvent = try #require(NSEvent(cgEvent: cgScroll))
+
+        let insideMenuWindowPoint = NSPoint(x: 450, y: 120) // bottom-up NSWindow y=120 -> top-down viewport y=240
+        let outsideMenuWindowPoint = NSPoint(x: 100, y: 120)
+
+        #expect(webView.handleScrollWheelEvent(scrollEvent, in: window, locationInWindow: insideMenuWindowPoint) == nil)
+        #expect(scrollView.forwardedScrollCount == 1)
+
+        // Open menu covering CSS viewport x: 350..600, y: 160..320
+        webView.scrollableMenuRects = [CGRect(x: 350, y: 160, width: 250, height: 160)]
+
+        #expect(webView.shouldAllowWebViewScroll(at: webView.convert(insideMenuWindowPoint, from: nil)) == true)
+        #expect(webView.shouldAllowWebViewScroll(at: webView.convert(outsideMenuWindowPoint, from: nil)) == false)
+
+        let localResultInside = webView.handleScrollWheelEvent(scrollEvent, in: window, locationInWindow: insideMenuWindowPoint)
+        #expect(localResultInside === scrollEvent)
+        #expect(scrollView.forwardedScrollCount == 1)
+
+        #expect(webView.handleScrollWheelEvent(scrollEvent, in: window, locationInWindow: outsideMenuWindowPoint) == nil)
+        #expect(scrollView.forwardedScrollCount == 2)
+
+        // Verify pageZoom scaling transforms local view points into CSS viewport coordinates
+        webView.pageZoom = 2.0
+        webView.scrollableMenuRects = [CGRect(x: 100, y: 50, width: 100, height: 60)]
+        let zoomedLocalPoint = webView.isFlipped ? NSPoint(x: 300, y: 160) : NSPoint(x: 300, y: 200)
+        let unzoomedOutsidePoint = webView.isFlipped ? NSPoint(x: 150, y: 80) : NSPoint(x: 150, y: 280)
+        #expect(webView.shouldAllowWebViewScroll(at: zoomedLocalPoint) == true)
+        #expect(webView.shouldAllowWebViewScroll(at: unzoomedOutsidePoint) == false)
+    }
+
+    @Test("playerBridgeUserScript reports only visible scrollable player menus")
+    func playerBridgeReportsScrollableMenusOnlyWhenVisibleAndScrollable() throws {
+        let ctx = try makePlayerBridgeJSContext(
+            initialTime: 0,
+            initiallyPaused: false,
+            initialPlayerState: 1,
+            autoUnpauseOnPlay: true
+        )
+        ctx.evaluateScript("""
+        var popupVisible = true;
+        var panelMenuScrollHeight = 420;
+        var panelMenuClientHeight = 220;
+        var panelMenuOverflowY = 'auto';
+        var panelRect = { left: 320, top: 90, right: 570, bottom: 310, width: 250, height: 220 };
+        var popupRect = { left: 320, top: 80, right: 580, bottom: 320, width: 260, height: 240 };
+
+        var scrollablePanelMenu = {
+          tagName: 'DIV',
+          _style: { display: 'block', visibility: 'visible', opacity: '1' },
+          get style() { return this._style; },
+          get scrollHeight() { return panelMenuScrollHeight; },
+          get clientHeight() { return panelMenuClientHeight; },
+          getComputedStyleData: function() {
+            return {
+              display: this._style.display,
+              visibility: this._style.visibility,
+              opacity: this._style.opacity,
+              overflowY: panelMenuOverflowY,
+              overflow: 'hidden'
+            };
+          },
+          getBoundingClientRect: function() { return panelRect; }
+        };
+
+        var settingsPopup = {
+          tagName: 'DIV',
+          _style: { display: 'block', visibility: 'visible', opacity: '1' },
+          get style() {
+            return {
+              display: popupVisible ? 'block' : 'none',
+              visibility: 'visible',
+              opacity: '1'
+            };
+          },
+          scrollHeight: 240,
+          clientHeight: 240,
+          getComputedStyleData: function() {
+            return {
+              display: popupVisible ? 'block' : 'none',
+              visibility: 'visible',
+              opacity: '1',
+              overflowY: 'hidden',
+              overflow: 'hidden'
+            };
+          },
+          getBoundingClientRect: function() { return popupRect; },
+          querySelectorAll: function() { return [scrollablePanelMenu]; }
+        };
+
+        window.getComputedStyle = function(el) {
+          return typeof el.getComputedStyleData === 'function' ? el.getComputedStyleData() : { display: 'block', visibility: 'visible', opacity: '1', overflowY: 'visible', overflow: 'visible' };
+        };
+
+        playerEl.querySelectorAll = function(sel) {
+          if (sel.indexOf('.ytp-popup') !== -1) return [settingsPopup];
+          return [];
+        };
+        """)
+
+        func syncAndLastRects() -> [[String: Any]] {
+            ctx.evaluateScript("window.velaSyncScrollableMenus();")
+            let raw = ctx.evaluateScript("""
+            (function() {
+              for (var i = postedMessages.length - 1; i >= 0; i--) {
+                if (postedMessages[i].type === 'scrollableMenus') return postedMessages[i].rects;
+              }
+              return null;
+            })();
+            """)
+            return (raw?.toArray() as? [[String: Any]]) ?? []
+        }
+
+        // 1. Visible scrollable .ytp-panel-menu inside .ytp-settings-menu posts popup rect
+        let rectsVisible = syncAndLastRects()
+        #expect(rectsVisible.count == 1)
+        #expect(rectsVisible.first?["x"] as? Int == 320)
+        #expect(rectsVisible.first?["y"] as? Int == 80)
+        #expect(rectsVisible.first?["width"] as? Int == 260)
+        #expect(rectsVisible.first?["height"] as? Int == 240)
+
+        // 2. Non-scrollable menu (scrollHeight == clientHeight) posts empty rects
+        ctx.evaluateScript("panelMenuScrollHeight = 180; panelMenuClientHeight = 180;")
+        #expect(syncAndLastRects().isEmpty)
+
+        // 3. Off-screen inactive panel (e.g. slid left outside popup bounds) posts empty rects
+        ctx.evaluateScript("panelMenuScrollHeight = 420; panelMenuClientHeight = 220; panelRect = { left: 40, top: 90, right: 290, bottom: 310, width: 250, height: 220 };")
+        #expect(syncAndLastRects().isEmpty)
+
+        // 4. Hidden popup (display: none) posts empty rects
+        ctx.evaluateScript("panelRect = { left: 320, top: 90, right: 570, bottom: 310, width: 250, height: 220 }; popupVisible = false;")
+        #expect(syncAndLastRects().isEmpty)
     }
 }

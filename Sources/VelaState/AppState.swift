@@ -187,10 +187,18 @@ public final class AppState {
     public private(set) var isLoadingPlaylists = false
     public private(set) var sessionGeneration: UInt64 = 0
     public private(set) var isBootstrapping = false
+    public private(set) var isAdBlockEnabled: Bool = true
+    public private(set) var hasManualAdBlockOverride: Bool = false
+
+    public var isAdBlockUsingPremiumDefault: Bool {
+        auth.isAuthenticated && accountInfo?.isPremium == true && !hasManualAdBlockOverride
+    }
 
     @ObservationIgnored private let snapshotCache: SnapshotCache
     @ObservationIgnored private let thumbnailPipeline: ThumbnailPipeline
     @ObservationIgnored private let maxRetainedFeedStores: Int
+    @ObservationIgnored private let userDefaults: UserDefaults
+    private static let adBlockOverridesDefaultsKey = "vela.adBlockManualOverrideByAccount"
 
     @ObservationIgnored private var feedStores: [FeedSource: FeedStore] = [:]
     @ObservationIgnored private var feedStoreOrder: [FeedSource] = []
@@ -264,7 +272,8 @@ public final class AppState {
         snapshotCache: SnapshotCache = .shared,
         thumbnailPipeline: ThumbnailPipeline = .shared,
         maxRetainedFeedStores: Int = 6,
-        updater: AppUpdateManager? = nil
+        updater: AppUpdateManager? = nil,
+        userDefaults: UserDefaults = .standard
     ) {
         self.innerTube = innerTube
         self.playerEngine = playerEngine
@@ -273,6 +282,7 @@ public final class AppState {
         self.snapshotCache = snapshotCache
         self.thumbnailPipeline = thumbnailPipeline
         self.maxRetainedFeedStores = max(2, maxRetainedFeedStores)
+        self.userDefaults = userDefaults
         let resolvedUpdater = updater ?? AppUpdateManager()
         self.updater = resolvedUpdater
         let initialNamespace = auth.credentials.cacheNamespace
@@ -296,6 +306,7 @@ public final class AppState {
         resolvedUpdater.onWillRestartForUpdate = { [weak self] in
             self?.playerEngine.stop()
         }
+        syncAdBlockStateFromAccountContext()
         Task { [weak self] in
             await self?.attachInnerTubeRecoveryHandlerIfNeeded()
         }
@@ -317,6 +328,62 @@ public final class AppState {
         updater.checkForUpdates(presentSheet: true)
     }
 
+    private var adBlockAccountKey: String {
+        guard auth.isAuthenticated, !isSigningOut else {
+            return "guest"
+        }
+        return auth.credentials.cacheNamespace ?? "authenticated"
+    }
+
+    private var defaultAdBlockEnabledForCurrentAccount: Bool {
+        !(auth.isAuthenticated && !isSigningOut && accountInfo?.isPremium == true)
+    }
+
+    public func setAdBlockEnabled(_ enabled: Bool) {
+        let previous = isAdBlockEnabled
+        var overrides = (userDefaults.dictionary(forKey: Self.adBlockOverridesDefaultsKey) as? [String: Bool]) ?? [:]
+        if enabled == defaultAdBlockEnabledForCurrentAccount {
+            overrides.removeValue(forKey: adBlockAccountKey)
+        } else {
+            overrides[adBlockAccountKey] = enabled
+        }
+        if overrides.isEmpty {
+            userDefaults.removeObject(forKey: Self.adBlockOverridesDefaultsKey)
+        } else {
+            userDefaults.set(overrides, forKey: Self.adBlockOverridesDefaultsKey)
+        }
+
+        syncAdBlockStateFromAccountContext()
+        if isAdBlockEnabled != previous, embedPlayerEngine?.currentVideoId != nil {
+            embedPlayerEngine?.reloadCurrentVideoPreservingPosition()
+        }
+    }
+
+    public func resetAdBlockPreferenceToDefault() {
+        let previous = isAdBlockEnabled
+        var overrides = (userDefaults.dictionary(forKey: Self.adBlockOverridesDefaultsKey) as? [String: Bool]) ?? [:]
+        overrides.removeValue(forKey: adBlockAccountKey)
+        if overrides.isEmpty {
+            userDefaults.removeObject(forKey: Self.adBlockOverridesDefaultsKey)
+        } else {
+            userDefaults.set(overrides, forKey: Self.adBlockOverridesDefaultsKey)
+        }
+
+        syncAdBlockStateFromAccountContext()
+        if isAdBlockEnabled != previous, embedPlayerEngine?.currentVideoId != nil {
+            embedPlayerEngine?.reloadCurrentVideoPreservingPosition()
+        }
+    }
+
+    private func syncAdBlockStateFromAccountContext() {
+        let overrides = (userDefaults.dictionary(forKey: Self.adBlockOverridesDefaultsKey) as? [String: Bool]) ?? [:]
+        let override = overrides[adBlockAccountKey]
+        hasManualAdBlockOverride = (override != nil)
+        let effective = override ?? defaultAdBlockEnabledForCurrentAccount
+        isAdBlockEnabled = effective
+        playerEngine.setAdBlockEnabled(effective)
+    }
+
     public func bootstrap() async {
         bootstrapActiveCount += 1
         isBootstrapping = true
@@ -333,6 +400,7 @@ public final class AppState {
 
         await auth.restoreSession()
         guard startGeneration == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
+        syncAdBlockStateFromAccountContext()
 
         await innerTube.updateCredentials(auth.credentials)
         guard startGeneration == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
@@ -450,6 +518,7 @@ public final class AppState {
             accountInfo = nil
             accountAvatarImage = nil
         }
+        syncAdBlockStateFromAccountContext()
 
         let historyMutationVersionAtStart = searchHistoryMutationVersion
         let cachedHistory = await snapshotCache.load(SearchHistory.self, key: "search_history", namespace: namespace)
@@ -672,6 +741,7 @@ public final class AppState {
         if let account {
             accountInfo = account
             loadAccountAvatar(for: account, generation: generation)
+            syncAdBlockStateFromAccountContext()
             await snapshotCache.save(account, key: "account_info", namespace: namespace)
         }
     }
@@ -1163,6 +1233,20 @@ public final class AppState {
             isMuted: muted,
             preferredMode: mode
         )
+    }
+
+    public func reloadPlayback(for tabID: UUID) {
+        guard openVideoTabs.contains(where: { $0.id == tabID }) else { return }
+        if activePlayerTabID == tabID {
+            if let embedPlayerEngine, embedPlayerEngine.currentVideoId != nil {
+                embedPlayerEngine.reloadCurrentVideoPreservingPosition()
+            } else {
+                captureActivePlayerSession()
+                activatePlayback(for: tabID)
+            }
+        } else {
+            activatePlayback(for: tabID)
+        }
     }
 
     public func seekInTab(_ tabID: UUID, to seconds: TimeInterval) {
@@ -1971,6 +2055,7 @@ public final class AppState {
         pendingWatchLaterDiskMergeNamespace = nil
         watchLaterRemovedBeforeMergeIDs.removeAll()
         watchLaterLocalMutations.removeAll()
+        syncAdBlockStateFromAccountContext()
     }
 
     private func invalidateInFlightSessionWork() {

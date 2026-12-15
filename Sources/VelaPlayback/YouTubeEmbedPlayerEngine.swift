@@ -30,6 +30,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     public private(set) var playbackRate: Double = 1.0
     public private(set) var isMuted: Bool = false
     public private(set) var isPictureInPictureActive = false
+    public private(set) var isAdBlockEnabled: Bool = true
 
     public var onRestoreFromPictureInPicture: (@MainActor () -> Void)?
     public var onPictureInPictureClosed: (@MainActor () -> Void)?
@@ -49,6 +50,21 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     private var remoteTargetsConfigured = false
 
     @ObservationIgnored
+    private var compiledAdBlockRuleList: WKContentRuleList?
+
+    @ObservationIgnored
+    private var adBlockCompileTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var pendingNavigation: WKNavigation?
+
+    @ObservationIgnored
+    private var pendingReloadTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private let customRuleListStore: WKContentRuleListStore?
+
+    @ObservationIgnored
     private lazy var pipController = PictureInPictureWindowController()
 
     public var webView: WKWebView {
@@ -64,7 +80,12 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         return created
     }
 
-    public override init() {
+    public convenience override init() {
+        self.init(ruleListStore: nil)
+    }
+
+    public init(ruleListStore: WKContentRuleListStore?) {
+        self.customRuleListStore = ruleListStore
         super.init()
     }
 
@@ -73,19 +94,14 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         let weakHandler = WeakScriptMessageHandler(delegate: self)
         contentController.add(weakHandler, name: "velaPlayer")
 
-        let earlyStyleScript = WKUserScript(
-            source: Self.earlyStyleUserScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        )
-        contentController.addUserScript(earlyStyleScript)
-
-        let bridgeScript = WKUserScript(
-            source: Self.playerBridgeUserScript,
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
-        )
-        contentController.addUserScript(bridgeScript)
+        rebuildUserScripts(on: contentController)
+        if isAdBlockEnabled {
+            if let compiled = compiledAdBlockRuleList {
+                contentController.add(compiled)
+            } else {
+                compileAndAttachAdBlockRuleListIfNeeded()
+            }
+        }
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
@@ -101,6 +117,60 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         wv.allowsMagnification = false
         wv.underPageBackgroundColor = .black
         return wv
+    }
+
+    private func rebuildUserScripts(on contentController: WKUserContentController) {
+        contentController.removeAllUserScripts()
+        contentController.addUserScript(
+            WKUserScript(
+                source: Self.earlyStyleUserScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        if isAdBlockEnabled {
+            contentController.addUserScript(
+                WKUserScript(
+                    source: YouTubeAdBlockRules.adBlockUserScript,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true
+                )
+            )
+        }
+        contentController.addUserScript(
+            WKUserScript(
+                source: Self.playerBridgeUserScript,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true
+            )
+        )
+    }
+
+    private func compileAndAttachAdBlockRuleListIfNeeded() {
+        guard isAdBlockEnabled else { return }
+        if let compiled = compiledAdBlockRuleList {
+            if let controller = _webView?.configuration.userContentController {
+                controller.removeAllContentRuleLists()
+                controller.add(compiled)
+            }
+            return
+        }
+        guard adBlockCompileTask == nil else { return }
+        guard let store = customRuleListStore ?? WKContentRuleListStore.default() else { return }
+        adBlockCompileTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.adBlockCompileTask = nil }
+            let compiled = try? await store.compileContentRuleList(
+                forIdentifier: YouTubeAdBlockRules.ruleListIdentifier,
+                encodedContentRuleList: YouTubeAdBlockRules.contentRuleListJSON
+            )
+            guard !Task.isCancelled, let compiled else { return }
+            self.compiledAdBlockRuleList = compiled
+            if self.isAdBlockEnabled, let controller = self._webView?.configuration.userContentController {
+                controller.removeAllContentRuleLists()
+                controller.add(compiled)
+            }
+        }
     }
 
     // MARK: - Playback Controls
@@ -147,6 +217,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
                 setMuted(isMuted)
             }
             if mode != preferredMode {
+                pendingReloadTask?.cancel()
+                pendingReloadTask = nil
                 mode = preferredMode
                 state = .loading
                 pendingStartSeconds = currentTime
@@ -165,6 +237,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             return
         }
 
+        pendingReloadTask?.cancel()
+        pendingReloadTask = nil
         currentVideoId = videoId
         currentTitle = title
         currentChannelName = channelName
@@ -251,7 +325,19 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         updateNowPlayingInfo()
     }
 
-    private func loadDirectWatchRequest(videoId: String, startSeconds: TimeInterval) {
+    private func performNavigation(_ request: URLRequest) {
+        let wv = playerWebView
+        wv.scrollableMenuRects = []
+        wv.evaluateJavaScript("window.__velaPageSuperseded = true; window.velaStop && window.velaStop();", completionHandler: nil)
+        wv.stopLoading()
+        pendingNavigation = wv.load(request)
+    }
+
+    private func loadDirectWatchRequest(
+        videoId: String,
+        startSeconds: TimeInterval,
+        reloadIgnoringCache: Bool = false
+    ) {
         var components = URLComponents(string: "https://www.youtube.com/watch")!
         var items = [URLQueryItem(name: "v", value: videoId)]
         let start = Self.clampedSeconds(startSeconds)
@@ -261,13 +347,18 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         components.queryItems = items
 
         if let url = components.url {
-            var request = URLRequest(url: url)
+            let policy: URLRequest.CachePolicy = reloadIgnoringCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+            var request = URLRequest(url: url, cachePolicy: policy)
             request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
-            webView.load(request)
+            performNavigation(request)
         }
     }
 
-    private func loadEmbedRequest(videoId: String, startSeconds: TimeInterval) {
+    private func loadEmbedRequest(
+        videoId: String,
+        startSeconds: TimeInterval,
+        reloadIgnoringCache: Bool = false
+    ) {
         var components = URLComponents(string: "https://www.youtube.com/embed/\(videoId)")!
         var items: [URLQueryItem] = [
             URLQueryItem(name: "autoplay", value: "1"),
@@ -282,14 +373,17 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         components.queryItems = items
 
         if let url = components.url {
-            var request = URLRequest(url: url)
+            let policy: URLRequest.CachePolicy = reloadIgnoringCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+            var request = URLRequest(url: url, cachePolicy: policy)
             request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
-            webView.load(request)
+            performNavigation(request)
         }
     }
 
     public func switchToEmbedMode() {
         guard let videoId = currentVideoId else { return }
+        pendingReloadTask?.cancel()
+        pendingReloadTask = nil
         mode = .embed
         state = .loading
         let start = currentTime > 1 ? currentTime : pendingStartSeconds
@@ -298,10 +392,83 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     public func switchToMinimalFallback() {
         guard let videoId = currentVideoId else { return }
+        pendingReloadTask?.cancel()
+        pendingReloadTask = nil
         mode = .minimalFallback
         state = .loading
         let start = currentTime > 1 ? currentTime : pendingStartSeconds
         loadDirectWatchRequest(videoId: videoId, startSeconds: start)
+    }
+
+    public func setAdBlockEnabled(_ enabled: Bool) {
+        let changed = (isAdBlockEnabled != enabled)
+        isAdBlockEnabled = enabled
+
+        if let wv = _webView {
+            if changed {
+                rebuildUserScripts(on: wv.configuration.userContentController)
+            }
+            if enabled {
+                compileAndAttachAdBlockRuleListIfNeeded()
+            } else {
+                adBlockCompileTask?.cancel()
+                adBlockCompileTask = nil
+                wv.configuration.userContentController.removeAllContentRuleLists()
+            }
+            wv.evaluateJavaScript("window.__velaAdBlockEnabled = \(enabled ? "true" : "false");", completionHandler: nil)
+        } else if enabled {
+            compileAndAttachAdBlockRuleListIfNeeded()
+        } else {
+            adBlockCompileTask?.cancel()
+            adBlockCompileTask = nil
+        }
+    }
+
+    public func reloadCurrentVideoPreservingPosition() {
+        guard let videoId = currentVideoId else { return }
+        pendingReloadTask?.cancel()
+        pendingReloadTask = nil
+
+        let start = currentTime > 1 ? currentTime : pendingStartSeconds
+        let targetMode = mode
+        pendingStartSeconds = start
+        pendingPlaybackRate = playbackRate
+        pendingMuted = isMuted
+        hasAppliedPendingSessionSettings = false
+        didAutoFallbackForCurrentVideo = false
+        currentTime = start
+        state = .loading
+
+        if isAdBlockEnabled && compiledAdBlockRuleList == nil {
+            compileAndAttachAdBlockRuleListIfNeeded()
+            if let wv = _webView {
+                wv.evaluateJavaScript("window.__velaPageSuperseded = true; window.velaStop && window.velaStop();", completionHandler: nil)
+                wv.stopLoading()
+            }
+            if let compileTask = adBlockCompileTask {
+                pendingReloadTask = Task { @MainActor [weak self] in
+                    await compileTask.value
+                    guard let self,
+                          !Task.isCancelled,
+                          self.currentVideoId == videoId else {
+                        return
+                    }
+                    self.pendingReloadTask = nil
+                    if self.mode == .embed {
+                        self.loadEmbedRequest(videoId: videoId, startSeconds: start, reloadIgnoringCache: true)
+                    } else {
+                        self.loadDirectWatchRequest(videoId: videoId, startSeconds: start, reloadIgnoringCache: true)
+                    }
+                }
+                return
+            }
+        }
+
+        if targetMode == .embed {
+            loadEmbedRequest(videoId: videoId, startSeconds: start, reloadIgnoringCache: true)
+        } else {
+            loadDirectWatchRequest(videoId: videoId, startSeconds: start, reloadIgnoringCache: true)
+        }
     }
 
     public func play() {
@@ -344,6 +511,30 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     public func notifyPlayerReattached() {
         dispatchDelayedResize()
+        if state == .playing || state == .loading || state == .buffering {
+            runJS("window.velaWakePlayback && window.velaWakePlayback();")
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard let self,
+                      self.state == .playing || self.state == .loading || self.state == .buffering else {
+                    return
+                }
+                self.runJS("window.velaWakePlayback && window.velaWakePlayback();")
+            }
+        }
+    }
+
+    public func notifyPlayerResized() {
+        runJS("window.dispatchEvent(new Event('resize'));")
+        if state == .loading || state == .buffering {
+            runJS("window.velaEnsurePlaybackStarted && window.velaEnsurePlaybackStarted();")
+        }
+    }
+
+    public func notifyPlayerAttachedToWindow() {
+        if state == .playing || state == .loading || state == .buffering {
+            runJS("window.velaWakePlayback && window.velaWakePlayback();")
+        }
     }
 
     public func enterPictureInPicture() {
@@ -392,6 +583,9 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     }
 
     public func stop() {
+        pendingReloadTask?.cancel()
+        pendingReloadTask = nil
+        pendingNavigation = nil
         if isPictureInPictureActive {
             isPictureInPictureActive = false
             _webView?.isInPictureInPicture = false
@@ -412,7 +606,9 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         clearNowPlayingInfo()
 
         if let wv = _webView {
-            wv.evaluateJavaScript("window.velaStop && window.velaStop();", completionHandler: nil)
+            wv.scrollableMenuRects = []
+            wv.evaluateJavaScript("window.__velaPageSuperseded = true; window.velaStop && window.velaStop();", completionHandler: nil)
+            wv.stopLoading()
             wv.load(URLRequest(url: URL(string: "about:blank")!))
         }
     }
@@ -431,11 +627,16 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     // MARK: - WKScriptMessageHandler
 
+    func shouldAcceptScriptMessage() -> Bool {
+        pendingNavigation == nil
+    }
+
     public func userContentController(
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        guard message.name == "velaPlayer",
+        guard shouldAcceptScriptMessage(),
+              message.name == "velaPlayer",
               Self.isAllowedBridgeOrigin(
                 protocol: message.frameInfo.securityOrigin.protocol,
                 host: message.frameInfo.securityOrigin.host,
@@ -443,6 +644,22 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
               ),
               let payload = message.body as? [String: Any],
               let type = payload["type"] as? String else {
+            return
+        }
+        if type == "scrollableMenus" {
+            let rawRects = (payload["rects"] as? [[String: Any]]) ?? []
+            let parsedRects: [CGRect] = rawRects.compactMap { item in
+                guard let x = (item["x"] as? NSNumber)?.doubleValue,
+                      let y = (item["y"] as? NSNumber)?.doubleValue,
+                      let w = (item["width"] as? NSNumber)?.doubleValue,
+                      let h = (item["height"] as? NSNumber)?.doubleValue,
+                      x.isFinite, y.isFinite, w.isFinite, h.isFinite,
+                      w > 0, h > 0 else {
+                    return nil
+                }
+                return CGRect(x: x, y: y, width: w, height: h)
+            }
+            _webView?.scrollableMenuRects = parsedRects
             return
         }
         let videoId = payload["videoId"] as? String
@@ -624,7 +841,30 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         decisionHandler(Self.isAllowedMainFrameNavigationURL(url) ? .allow : .cancel)
     }
 
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        _webView?.scrollableMenuRects = []
+        if pendingNavigation === navigation {
+            pendingNavigation = nil
+        }
+    }
+
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        if pendingNavigation === navigation {
+            pendingNavigation = nil
+        }
+    }
+
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        if pendingNavigation === navigation {
+            pendingNavigation = nil
+        }
+    }
+
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if pendingNavigation === navigation {
+            pendingNavigation = nil
+        }
+        runJS("window.velaEnsurePlaybackStarted && window.velaEnsurePlaybackStarted();")
         if let host = webView.url?.host?.lowercased(), Self.allowedYouTubeHosts.contains(host) {
             onWebViewNavigationDidFinish?()
         }
@@ -738,8 +978,20 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
           tp-yt-app-drawer, #guide, ytd-merch-shelf-renderer, #chat, ytd-comments,
           ytd-watch-next-secondary-results-renderer,
           .ytp-endscreen-content, .ytp-ce-element, .ytp-pause-overlay,
-          .ytp-autonav-endscreen-countdown-overlay, .ytp-miniplayer-button, .ytp-size-button {
+          .ytp-autonav-endscreen-countdown-overlay, .ytp-miniplayer-button, .ytp-size-button,
+          html ytd-masthead, html #panels, html ytd-watch-metadata,
+          html ytd-video-primary-info-renderer, html ytd-video-secondary-info-renderer,
+          html #watch-page-skeleton, html .watch-skeleton,
+          html #masthead-skeleton, html .masthead-skeleton-icon,
+          html #guide-skeleton, html #player-skeleton,
+          html #info-skeleton, html #meta-skeleton, html #related-skeleton,
+          html #watch-skeleton, html #home-page-skeleton, html #page-manager-skeleton,
+          html yt-page-navigation-progress, html .skeleton-bg-color,
+          html .text-shell, html [id$="-skeleton"] {
             display: none !important;
+            visibility: hidden !important;
+            opacity: 0 !important;
+            pointer-events: none !important;
           }
           html, body, ytd-app {
             background: #000 !important;
@@ -801,13 +1053,19 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     })()
     """
 
-    private static let earlyStyleUserScript = """
+    static let earlyStyleUserScript = """
     (function() {
       var css = \(sharedPlayerCSS);
       if (!css) return;
 
       function ensureStyle() {
-        if (document.getElementById('vela-player-style')) return true;
+        var existing = document.getElementById('vela-player-style');
+        if (existing) {
+          if (document.head && existing.parentNode !== document.head) {
+            document.head.appendChild(existing);
+          }
+          return true;
+        }
         var target = document.head || document.documentElement;
         if (!target) return false;
         var style = document.createElement('style');
@@ -819,12 +1077,12 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
       if (!ensureStyle()) {
         document.addEventListener('readystatechange', ensureStyle);
-        document.addEventListener('DOMContentLoaded', ensureStyle);
       }
+      document.addEventListener('DOMContentLoaded', ensureStyle);
     })();
     """
 
-    private static let playerBridgeUserScript = """
+    static let playerBridgeUserScript = """
     (function() {
       var allowedHosts = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtube-nocookie.com', 'www.youtube-nocookie.com'];
       var host = window.location.hostname.toLowerCase();
@@ -835,12 +1093,45 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       var isWatch = (path === '/watch');
       if (!isEmbed && !isWatch) return;
 
+      window.__velaPageSuperseded = false;
+      window.addEventListener('pagehide', function() {
+        window.__velaPageSuperseded = true;
+      });
+
+      var playbackProgressed = false;
+      var userInteracted = false;
+      var explicitlyPausedByBridge = false;
+      var startupDeadline = Date.now() + 10000;
+      var lastKickAt = 0;
+      var kickAttempts = 0;
+      var lastObservedTime = -1;
+      var stuckPlayingSince = 0;
+      var stuckRecoveryAttempts = 0;
+
+      function markUserInteraction(e) {
+        if (e && e.isTrusted) {
+          userInteracted = true;
+        }
+      }
+      document.addEventListener('pointerdown', markUserInteraction, true);
+      document.addEventListener('keydown', markUserInteraction, true);
+
       function getPlayer() {
         return document.getElementById('movie_player');
       }
 
       function getVideo() {
         return document.querySelector('#movie_player video') || document.querySelector('video');
+      }
+
+      function playVideoElement(v) {
+        if (!v || typeof v.play !== 'function') return;
+        try {
+          var res = v.play();
+          if (res && typeof res.catch === 'function') {
+            res.catch(function() {});
+          }
+        } catch (_) {}
       }
 
       function getCurrentVideoId() {
@@ -881,7 +1172,11 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
       function post(msg) {
         try {
-          if (msg && !msg.videoId) {
+          if (window.__velaPageSuperseded) return;
+          if (msg && (msg.type === 'videoChanged' || msg.type === 'timeUpdate' || msg.type === 'ready' || msg.type === 'state') && isAdShowing()) {
+            return;
+          }
+          if (msg && msg.type !== 'scrollableMenus' && !msg.videoId) {
             var vid = getCurrentVideoId();
             if (vid) msg.videoId = vid;
           }
@@ -889,8 +1184,110 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         } catch (_) {}
       }
 
+      function isAdShowing() {
+        try {
+          var p = getPlayer();
+          if (p && p.classList && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting'))) {
+            return true;
+          }
+          if (p && typeof p.getStatsForNerds === 'function') {
+            var stats = p.getStatsForNerds();
+            if (stats && typeof stats.debug_info === 'string' && stats.debug_info.indexOf('SSAP, AD') === 0) {
+              return true;
+            }
+          }
+        } catch (_) {}
+        return false;
+      }
+
+      function markProgressIfAdvancing(v) {
+        if (!v || v.paused || v.ended || v.seeking || v.readyState < 2 || isAdShowing()) return;
+        var t = v.currentTime;
+        if (typeof t !== 'number' || !isFinite(t)) return;
+        var delta = lastObservedTime >= 0 ? (t - lastObservedTime) : 0;
+        if (lastObservedTime >= 0 && delta >= 0.2 && delta < 3.0) {
+          playbackProgressed = true;
+          stuckPlayingSince = 0;
+        }
+        if (lastObservedTime < 0 || Math.abs(t - lastObservedTime) > 0.05) {
+          lastObservedTime = t;
+          stuckPlayingSince = 0;
+        }
+      }
+
+      function kickStartPlayback(forceWake) {
+        if (window.__velaPageSuperseded || isAdShowing()) return;
+        if (!forceWake && (playbackProgressed || userInteracted || explicitlyPausedByBridge)) return;
+        if (forceWake && explicitlyPausedByBridge) return;
+
+        var v = getVideo();
+        if (!v || v.ended) return;
+
+        markProgressIfAdvancing(v);
+        if (!forceWake && playbackProgressed) return;
+
+        var now = Date.now();
+        if (!forceWake && (now - lastKickAt < 450 || kickAttempts >= 14)) return;
+
+        var p = getPlayer();
+        var pState = (p && typeof p.getPlayerState === 'function') ? p.getPlayerState() : null;
+
+        if (v.paused) {
+          if (!(v.readyState >= 1 || (p && typeof p.playVideo === 'function'))) return;
+          lastKickAt = now;
+          kickAttempts += 1;
+
+          if (pState === 1 && p && typeof p.pauseVideo === 'function' && typeof p.playVideo === 'function') {
+            playVideoElement(v);
+            setTimeout(function() {
+              if (v.paused && !v.ended && !userInteracted && !explicitlyPausedByBridge && !window.__velaPageSuperseded) {
+                try { p.pauseVideo(); } catch (_) {}
+                setTimeout(function() {
+                  if (!v.ended && !userInteracted && !explicitlyPausedByBridge && !window.__velaPageSuperseded) {
+                    try { p.playVideo(); } catch (_) {}
+                    if (v.paused) playVideoElement(v);
+                  }
+                }, 80);
+              }
+            }, 160);
+          } else if (p && typeof p.playVideo === 'function') {
+            try { p.playVideo(); } catch (_) {}
+            if (v.paused && v.readyState >= 2) {
+              playVideoElement(v);
+            }
+          } else {
+            playVideoElement(v);
+          }
+        } else if (v.readyState >= 2) {
+          if (stuckPlayingSince === 0) {
+            stuckPlayingSince = now;
+          } else if (now - stuckPlayingSince >= 1500 && stuckRecoveryAttempts < 2) {
+            stuckPlayingSince = now;
+            stuckRecoveryAttempts += 1;
+            lastKickAt = now;
+            if (p && typeof p.pauseVideo === 'function' && typeof p.playVideo === 'function') {
+              try { p.pauseVideo(); } catch (_) {}
+              setTimeout(function() {
+                if (!v.ended && !userInteracted && !explicitlyPausedByBridge && !window.__velaPageSuperseded) {
+                  try { p.playVideo(); } catch (_) {}
+                  playVideoElement(v);
+                }
+              }, 100);
+            } else {
+              try { v.pause(); } catch (_) {}
+              setTimeout(function() {
+                if (!v.ended && !userInteracted && !explicitlyPausedByBridge && !window.__velaPageSuperseded) {
+                  playVideoElement(v);
+                }
+              }, 100);
+            }
+          }
+        }
+      }
+
       var lastReportedVideoId = '';
       function reportVideoChangeIfNeeded() {
+        if (isAdShowing()) return;
         var vid = getCurrentVideoId();
         if (!vid || vid === lastReportedVideoId) return;
         lastReportedVideoId = vid;
@@ -930,8 +1327,118 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         }
       }
 
+      function isElementVisible(el, style) {
+        if (!el || !style) return false;
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        var op = parseFloat(style.opacity);
+        if (isFinite(op) && op <= 0.01) return false;
+        return true;
+      }
+
+      function isVisibleScrollableInContainer(el, containerRect) {
+        if (!el || typeof el.scrollHeight !== 'number' || typeof el.clientHeight !== 'number') return false;
+        if (el.scrollHeight <= el.clientHeight + 2) return false;
+        var style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+        if (!isElementVisible(el, style)) return false;
+        var oy = String(style.overflowY || '').toLowerCase();
+        var ov = String(style.overflow || '').toLowerCase();
+        var scrollableOverflow = (
+          oy.indexOf('auto') !== -1 || oy.indexOf('scroll') !== -1 || oy.indexOf('overlay') !== -1
+          || ov.indexOf('auto') !== -1 || ov.indexOf('scroll') !== -1 || ov.indexOf('overlay') !== -1
+        );
+        if (!scrollableOverflow) return false;
+        if (typeof el.getBoundingClientRect !== 'function') return false;
+        var r = el.getBoundingClientRect();
+        if (!r || r.width <= 2 || r.height <= 2) return false;
+        return r.right > containerRect.left + 1
+          && r.left < containerRect.right - 1
+          && r.bottom > containerRect.top + 1
+          && r.top < containerRect.bottom - 1;
+      }
+
+      function collectScrollableMenuRects() {
+        var player = getPlayer();
+        if (!player || typeof player.querySelectorAll !== 'function') return [];
+        var nodes = player.querySelectorAll('.ytp-popup, .ytp-settings-menu, .ytp-contextmenu, .ytp-playlist-menu');
+        if (!nodes || !nodes.length) return [];
+
+        var seen = [];
+        var rects = [];
+        for (var i = 0; i < nodes.length; i++) {
+          var popup = nodes[i];
+          if (!popup || seen.indexOf(popup) !== -1) continue;
+          seen.push(popup);
+
+          if (popup.style && popup.style.display === 'none') continue;
+          var popupStyle = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(popup) : null;
+          if (!isElementVisible(popup, popupStyle)) continue;
+          if (typeof popup.getBoundingClientRect !== 'function') continue;
+
+          var popupRect = popup.getBoundingClientRect();
+          if (!popupRect || popupRect.width <= 2 || popupRect.height <= 2) continue;
+
+          var hasScrollable = isVisibleScrollableInContainer(popup, popupRect);
+          if (!hasScrollable && typeof popup.querySelectorAll === 'function') {
+            var descendants = popup.querySelectorAll('*');
+            for (var j = 0; j < descendants.length; j++) {
+              if (isVisibleScrollableInContainer(descendants[j], popupRect)) {
+                hasScrollable = true;
+                break;
+              }
+            }
+          }
+
+          if (hasScrollable) {
+            rects.push({
+              x: Math.round(popupRect.left),
+              y: Math.round(popupRect.top),
+              width: Math.round(popupRect.width),
+              height: Math.round(popupRect.height)
+            });
+          }
+        }
+        return rects;
+      }
+
+      var lastScrollableMenusKey = '';
+      var menuSyncTimer = null;
+      var menuSettleTimer1 = null;
+      var menuSettleTimer2 = null;
+
+      function syncScrollableMenus() {
+        if (window.__velaPageSuperseded) return;
+        var rects = collectScrollableMenuRects();
+        var nextKey = JSON.stringify(rects);
+        if (nextKey === lastScrollableMenusKey) return;
+        lastScrollableMenusKey = nextKey;
+        post({ type: 'scrollableMenus', rects: rects });
+      }
+
+      function scheduleScrollableMenuSync(includeSettle) {
+        if (window.__velaPageSuperseded) return;
+        if (!menuSyncTimer) {
+          menuSyncTimer = setTimeout(function() {
+            menuSyncTimer = null;
+            syncScrollableMenus();
+          }, 60);
+        }
+        if (includeSettle) {
+          if (menuSettleTimer1 && typeof clearTimeout === 'function') clearTimeout(menuSettleTimer1);
+          if (menuSettleTimer2 && typeof clearTimeout === 'function') clearTimeout(menuSettleTimer2);
+          menuSettleTimer1 = setTimeout(function() {
+            menuSettleTimer1 = null;
+            syncScrollableMenus();
+          }, 220);
+          menuSettleTimer2 = setTimeout(function() {
+            menuSettleTimer2 = null;
+            syncScrollableMenus();
+          }, 380);
+        }
+      }
+
       var timeIntervalStarted = false;
       function attachVideoHooks() {
+        scheduleScrollableMenuSync(false);
         checkEmbedError();
         reportVideoChangeIfNeeded();
 
@@ -944,10 +1451,6 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
           setTimeout(function() {
             window.dispatchEvent(new Event('resize'));
           }, 350);
-          if (v.paused && !v.ended && v.currentTime < 0.5 && !v.dataset.velaAutoplayed) {
-            v.dataset.velaAutoplayed = '1';
-            v.play().catch(function() {});
-          }
         }
 
         post({
@@ -963,8 +1466,19 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         v.addEventListener('loadedmetadata', function() {
           reportVideoChangeIfNeeded();
         });
+        v.addEventListener('loadeddata', function() {
+          kickStartPlayback(false);
+        });
+        v.addEventListener('canplay', function() {
+          kickStartPlayback(false);
+        });
         v.addEventListener('play', function() {
           reportVideoChangeIfNeeded();
+          post({ type: 'state', state: 1, time: v.currentTime || 0, duration: v.duration || 0 });
+        });
+        v.addEventListener('playing', function() {
+          reportVideoChangeIfNeeded();
+          markProgressIfAdvancing(v);
           post({ type: 'state', state: 1, time: v.currentTime || 0, duration: v.duration || 0 });
         });
         v.addEventListener('pause', function() {
@@ -976,6 +1490,9 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         v.addEventListener('ended', function() {
           post({ type: 'state', state: 0, time: v.currentTime || 0, duration: v.duration || 0 });
         });
+        v.addEventListener('timeupdate', function() {
+          markProgressIfAdvancing(v);
+        });
         v.addEventListener('ratechange', function() {
           post({ type: 'ready', rate: v.playbackRate || 1, muted: !!v.muted, duration: v.duration || 0 });
         });
@@ -983,26 +1500,60 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
           post({ type: 'ready', muted: !!v.muted, duration: v.duration || 0 });
         });
 
+        kickStartPlayback(false);
+
         if (!timeIntervalStarted) {
           timeIntervalStarted = true;
           setInterval(function() {
             reportVideoChangeIfNeeded();
             var vid = getVideo();
             if (vid && !vid.paused) {
+              markProgressIfAdvancing(vid);
               post({ type: 'timeUpdate', time: vid.currentTime || 0, duration: vid.duration || 0 });
             }
           }, 1000);
         }
       }
 
+      var startupWatchdog = setInterval(function() {
+        if (playbackProgressed || userInteracted || explicitlyPausedByBridge || window.__velaPageSuperseded || Date.now() > startupDeadline) {
+          clearInterval(startupWatchdog);
+          startupWatchdog = null;
+          return;
+        }
+        kickStartPlayback(false);
+      }, 350);
+
+      document.addEventListener('visibilitychange', function() {
+        if (document.visibilityState === 'visible' && !playbackProgressed) {
+          kickStartPlayback(false);
+        }
+      });
+
+      window.velaEnsurePlaybackStarted = function() {
+        kickStartPlayback(false);
+      };
+
+      window.velaWakePlayback = function() {
+        if (!window.__velaPageSuperseded && !explicitlyPausedByBridge) {
+          var v = getVideo();
+          if (v && !v.ended && (v.paused || v.readyState >= 2)) {
+            kickStartPlayback(true);
+          }
+        }
+      };
+
       window.velaPlay = function() {
+        explicitlyPausedByBridge = false;
+        userInteracted = false;
         var p = getPlayer();
         if (p && typeof p.playVideo === 'function') { p.playVideo(); return; }
         var v = getVideo();
-        if (v) v.play();
+        if (v) playVideoElement(v);
       };
 
       window.velaPause = function() {
+        explicitlyPausedByBridge = true;
         var p = getPlayer();
         if (p && typeof p.pauseVideo === 'function') { p.pauseVideo(); return; }
         var v = getVideo();
@@ -1065,9 +1616,24 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       };
 
       window.velaStop = function() {
+        explicitlyPausedByBridge = true;
         var v = getVideo();
         if (v) v.pause();
       };
+
+      window.addEventListener('resize', function() {
+        scheduleScrollableMenuSync(false);
+      });
+      document.addEventListener('click', function() {
+        if (getPlayer()) scheduleScrollableMenuSync(true);
+      }, true);
+      document.addEventListener('pointerup', function() {
+        if (getPlayer()) scheduleScrollableMenuSync(true);
+      }, true);
+      document.addEventListener('transitionend', function() {
+        if (getPlayer()) scheduleScrollableMenuSync(true);
+      }, true);
+      window.velaSyncScrollableMenus = syncScrollableMenus;
 
       var observer = new MutationObserver(attachVideoHooks);
       observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });

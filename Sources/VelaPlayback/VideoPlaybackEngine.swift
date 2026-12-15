@@ -28,6 +28,7 @@ public protocol VideoPlaybackEngine: AnyObject, Observable {
     var playbackRate: Double { get }
     var isMuted: Bool { get }
     var isPictureInPictureActive: Bool { get }
+    var isAdBlockEnabled: Bool { get }
 
     func load(videoId: String, title: String, channelName: String, startSeconds: TimeInterval)
     func load(
@@ -53,10 +54,13 @@ public protocol VideoPlaybackEngine: AnyObject, Observable {
     func togglePictureInPicture()
     func switchToEmbedMode()
     func switchToMinimalFallback()
+    func setAdBlockEnabled(_ enabled: Bool)
     func stop()
 }
 
 public extension VideoPlaybackEngine {
+    var isAdBlockEnabled: Bool { false }
+
     func load(
         videoId: String,
         title: String,
@@ -74,4 +78,6 @@ public extension VideoPlaybackEngine {
             toggleMute()
         }
     }
+
+    func setAdBlockEnabled(_ enabled: Bool) {}
 }
