@@ -137,13 +137,43 @@ struct VelaApp: App {
                     appState.navigateBack()
                 }
                 .keyboardShortcut("[", modifiers: .command)
-                .disabled(appState.navigationPath.isEmpty)
+                .disabled(!appState.canNavigateBack)
+
+                Divider()
+
+                Button("Закрыть вкладку видео") {
+                    if appState.activeVideoTabID != nil {
+                        appState.closeActiveVideoTab()
+                    } else {
+                        NSApp.keyWindow?.performClose(nil)
+                    }
+                }
+                .keyboardShortcut("w", modifiers: .command)
+
+                Button("Предыдущая вкладка") {
+                    appState.selectPreviousTab()
+                }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .disabled(appState.openVideoTabs.isEmpty)
+
+                Button("Следующая вкладка") {
+                    appState.selectNextTab()
+                }
+                .keyboardShortcut("]", modifiers: [.command, .shift])
+                .disabled(appState.openVideoTabs.isEmpty)
+
+                Button("Закрыть все вкладки") {
+                    appState.closeAllVideoTabs()
+                }
+                .disabled(appState.openVideoTabs.isEmpty)
+
+                Divider()
 
                 Button("Картинка в картинке") {
                     appState.togglePictureInPicture()
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
-                .disabled(appState.playerEngine.currentVideoId == nil)
+                .disabled(appState.activeVideoTabID == nil && appState.activePlayerTabID == nil && appState.playerEngine.currentVideoId == nil)
 
                 Button("Обновить") {
                     Task { await appState.refreshActiveFeed() }

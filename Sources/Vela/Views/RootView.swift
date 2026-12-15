@@ -27,7 +27,13 @@ struct RootView: View {
                     detailShell {
                         switch route {
                         case .watch(let watchRoute):
-                            WatchView(appState: appState, route: watchRoute)
+                            WatchView(
+                                appState: appState,
+                                tab: VideoTab(
+                                    video: watchRoute.video,
+                                    session: VideoPlayerSessionSnapshot(currentTime: watchRoute.startSeconds)
+                                )
+                            )
                         case .playlist(let playlist):
                             LibraryFeedView(
                                 appState: appState,
@@ -84,7 +90,7 @@ struct RootView: View {
                 if case .watch = $0 { return true }
                 return false
             }
-            if hadWatch && !hasWatch && !appState.playerEngine.isPictureInPictureActive {
+            if hadWatch && !hasWatch && appState.activePlayerTabID == nil && !appState.playerEngine.isPictureInPictureActive {
                 appState.playerEngine.stop()
             }
         }
@@ -120,9 +126,33 @@ struct RootView: View {
                 Divider()
             }
 
-            content()
+            VStack(spacing: 0) {
+                if !appState.openVideoTabs.isEmpty {
+                    VideoTabStripView(appState: appState)
+                    Divider()
+                }
+
+                ZStack {
+                    let showingVideoTab = (appState.activeVideoTab != nil)
+
+                    content()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(showingVideoTab ? 0 : 1)
+                        .allowsHitTesting(!showingVideoTab)
+                        .accessibilityHidden(showingVideoTab)
+
+                    if let activeTab = appState.activeVideoTab {
+                        WatchView(appState: appState, tab: activeTab)
+                            .id(activeTab.id)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(nsColor: .windowBackgroundColor))
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .navigationTitle(appState.currentScreenTitle)
         .overlay(alignment: .topTrailing) {
             searchHistoryOverlay
         }
@@ -380,6 +410,7 @@ struct RootView: View {
                                 .foregroundStyle(.tertiary)
                         }
                         .padding(.vertical, 2)
+                        .padding(.trailing, 8)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -749,5 +780,246 @@ private struct CompactSidebarRailButton: View {
             return Color.primary.opacity(0.07)
         }
         return .clear
+    }
+}
+
+private struct VideoTabStripView: View {
+    let appState: AppState
+    @State private var isBrowseHovered = false
+
+    var body: some View {
+        let isBrowseSelected = (appState.activeVideoTabID == nil)
+
+        HStack(spacing: 8) {
+            Button {
+                appState.selectBrowseTab()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: appState.browseTabIcon)
+                        .font(.system(size: 11.5, weight: isBrowseSelected ? .semibold : .regular))
+                    Text(appState.browseTabTitle)
+                        .font(.caption.weight(isBrowseSelected ? .semibold : .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .foregroundStyle(isBrowseSelected ? .primary : .secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .frame(maxWidth: 180)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(browseBackgroundColor(isSelected: isBrowseSelected))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isBrowseSelected ? Color.primary.opacity(0.14) : Color.clear,
+                            lineWidth: 0.75
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isBrowseHovered = hovering
+            }
+            .help("Вернуться к разделу «\(appState.browseTabTitle)»")
+
+            Divider()
+                .frame(height: 16)
+
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(appState.openVideoTabs) { tab in
+                            VideoTabChipView(appState: appState, tab: tab)
+                                .id(tab.id)
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .onChange(of: appState.activeVideoTabID) { _, newID in
+                    guard let newID else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
+                }
+            }
+
+            if appState.openVideoTabs.count >= 2 {
+                Button {
+                    appState.closeAllVideoTabs()
+                } label: {
+                    Text("Закрыть все")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+                .help("Закрыть все открытые вкладки видео")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func browseBackgroundColor(isSelected: Bool) -> Color {
+        if isSelected {
+            return Color.primary.opacity(0.12)
+        }
+        if isBrowseHovered {
+            return Color.primary.opacity(0.06)
+        }
+        return Color.clear
+    }
+}
+
+private struct VideoTabChipView: View {
+    let appState: AppState
+    let tab: VideoTab
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let isSelected = (appState.activeVideoTabID == tab.id)
+        let isLoaded = appState.isTabLoadedInPlayer(tab.id)
+        let isPiP = appState.isTabInPictureInPicture(tab.id)
+        let currentTime = appState.effectiveTime(for: tab)
+        let duration = appState.effectiveDuration(for: tab)
+        let progress = duration > 0 ? min(1.0, max(0.0, currentTime / duration)) : 0
+
+        ZStack(alignment: .bottomLeading) {
+            HStack(spacing: 6) {
+                tabStatusIcon(isLoaded: isLoaded, isPiP: isPiP)
+                    .frame(width: 14, height: 14)
+
+                Text(tab.video.title.isEmpty ? "Видео" : tab.video.title)
+                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if currentTime >= 1 || duration > 0 {
+                    Text(VideoTab.formatTimestamp(currentTime))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+
+                Button {
+                    appState.closeVideoTab(tab.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                        .background(
+                            Circle()
+                                .fill(isHovered ? Color.primary.opacity(0.09) : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+                .opacity(isHovered || isSelected ? 1 : 0.55)
+                .help("Закрыть вкладку (⌘W)")
+            }
+            .padding(.leading, 9)
+            .padding(.trailing, 6)
+            .padding(.vertical, 5)
+
+            if progress > 0.01 {
+                GeometryReader { proxy in
+                    Rectangle()
+                        .fill(Color.red.opacity(0.85))
+                        .frame(width: proxy.size.width * progress, height: 2)
+                }
+                .frame(height: 2)
+            }
+        }
+        .frame(minWidth: 110, maxWidth: 235)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(chipBackgroundColor(isSelected: isSelected))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    isSelected ? Color.primary.opacity(0.16) : Color.primary.opacity(0.07),
+                    lineWidth: 0.75
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            MiddleClickCaptureView {
+                appState.closeVideoTab(tab.id)
+            }
+        }
+        .onTapGesture {
+            appState.selectVideoTab(tab.id)
+        }
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .help(tabTooltipText)
+        .contextMenu {
+            Button("Перейти к вкладке", systemImage: "play.rectangle") {
+                appState.selectVideoTab(tab.id)
+            }
+            Button("Закрыть вкладку", systemImage: "xmark") {
+                appState.closeVideoTab(tab.id)
+            }
+            if appState.openVideoTabs.count >= 2 {
+                Divider()
+                Button("Закрыть все вкладки", role: .destructive) {
+                    appState.closeAllVideoTabs()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func tabStatusIcon(isLoaded: Bool, isPiP: Bool) -> some View {
+        if isPiP {
+            Image(systemName: "pip.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.primary)
+        } else if isLoaded && (appState.playerEngine.state == .loading || appState.playerEngine.state == .buffering) {
+            ProgressView()
+                .controlSize(.mini)
+        } else if isLoaded && appState.playerEngine.state == .playing {
+            Image(systemName: "play.fill")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+        } else if isLoaded {
+            Image(systemName: "pause.fill")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.primary)
+        } else {
+            Image(systemName: "play.rectangle")
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func chipBackgroundColor(isSelected: Bool) -> Color {
+        if isSelected {
+            return Color.primary.opacity(0.12)
+        }
+        if isHovered {
+            return Color.primary.opacity(0.06)
+        }
+        return Color.primary.opacity(0.03)
+    }
+
+    private var tabTooltipText: String {
+        let base = tab.video.channelName.isEmpty
+            ? tab.video.title
+            : "\(tab.video.title) — \(tab.video.channelName)"
+        if appState.isTabLoadedInPlayer(tab.id) {
+            return "\(base) (активный плеер)"
+        }
+        return base
     }
 }

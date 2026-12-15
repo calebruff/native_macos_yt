@@ -1120,4 +1120,35 @@ struct InnerTubeClientTests {
             StubInnerTubeURLProtocol.Registry.shared.clear()
         }
     }
+
+    @Test("BrowserUserAgent formats macOS OS version dynamically and InnerTubeClient uses it")
+    func browserUserAgentFormatsOperatingSystemVersion() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        #expect(BrowserUserAgent.versionString(for: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)) == "27.0")
+        #expect(BrowserUserAgent.versionString(for: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)) == "27.3")
+        #expect(BrowserUserAgent.versionString(for: OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)) == "27.2.1")
+        #expect(
+            BrowserUserAgent.safariApplicationName(for: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0))
+                == "Version/27.3 Safari/605.1.15"
+        )
+        #expect(
+            BrowserUserAgent.safariUserAgent(for: OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1))
+                == "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2.1 Safari/605.1.15"
+        )
+
+        let expectedVersion = BrowserUserAgent.versionString()
+        let expectedUA = BrowserUserAgent.safariUserAgent()
+        #expect(expectedUA.contains("Version/\(expectedVersion) Safari/605.1.15"))
+
+        StubInnerTubeURLProtocol.Registry.shared.configureResponse { _ in
+            .success((url: nil, statusCode: 200, headers: [:], data: Data("{\"items\":[]}".utf8)))
+        }
+        let client = InnerTubeClient(session: Self.makeStubSession())
+        _ = try await client.fetchHome()
+
+        let requests = StubInnerTubeURLProtocol.Registry.shared.requests()
+        #expect(requests.count == 1)
+        #expect(requests[0].value(forHTTPHeaderField: "User-Agent") == expectedUA)
+    }
 }

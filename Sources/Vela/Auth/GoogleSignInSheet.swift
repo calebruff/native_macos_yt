@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import VelaCore
 import VelaState
 import WebKit
 
@@ -78,7 +79,7 @@ private struct GoogleLoginWebView: NSViewRepresentable {
     private static let loginURL = URL(
         string: "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fwww.youtube.com%252F"
     )!
-    private static let safariUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15"
+    private static let safariUserAgent = BrowserUserAgent.safariUserAgent()
 
     func makeCoordinator() -> Coordinator {
         Coordinator(isLoading: $isLoading, onPotentialLoginRedirect: onPotentialLoginRedirect)

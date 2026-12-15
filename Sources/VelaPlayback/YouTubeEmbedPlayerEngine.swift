@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import MediaPlayer
 import Observation
+import VelaCore
 import WebKit
 
 private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
@@ -33,8 +34,12 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     public var onRestoreFromPictureInPicture: (@MainActor () -> Void)?
     public var onPictureInPictureClosed: (@MainActor () -> Void)?
     public var onWebViewNavigationDidFinish: (@MainActor () -> Void)?
+    public var onActiveVideoChanged: (@MainActor (_ videoId: String, _ title: String, _ channelName: String) -> Void)?
 
     private var pendingStartSeconds: TimeInterval = 0
+    private var pendingPlaybackRate: Double = 1.0
+    private var pendingMuted: Bool = false
+    private var hasAppliedPendingSessionSettings = true
     private var didAutoFallbackForCurrentVideo = false
 
     @ObservationIgnored
@@ -89,7 +94,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsAirPlayForMediaPlayback = true
         config.preferences.isElementFullscreenEnabled = true
-        config.applicationNameForUserAgent = "Version/27.0 Safari/605.1.15"
+        config.applicationNameForUserAgent = BrowserUserAgent.safariApplicationName()
 
         let wv = PlayerWKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 540), configuration: config)
         wv.navigationDelegate = self
@@ -101,12 +106,62 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     // MARK: - Playback Controls
 
     public func load(videoId: String, title: String, channelName: String, startSeconds: TimeInterval = 0) {
+        load(
+            videoId: videoId,
+            title: title,
+            channelName: channelName,
+            startSeconds: startSeconds,
+            playbackRate: 1.0,
+            isMuted: false,
+            preferredMode: .minimalFallback
+        )
+    }
+
+    public func load(
+        videoId: String,
+        title: String,
+        channelName: String,
+        startSeconds: TimeInterval,
+        playbackRate: Double,
+        isMuted: Bool,
+        preferredMode: PlaybackMode
+    ) {
         configureRemoteCommandCenterIfNeeded()
 
+        let normalizedRate = (playbackRate.isFinite && playbackRate > 0) ? playbackRate : 1.0
+
         if currentVideoId == videoId, state == .playing || state == .paused || state == .buffering || state == .loading {
-            if startSeconds > 0 {
+            if !title.isEmpty {
+                currentTitle = title
+            }
+            if !channelName.isEmpty {
+                currentChannelName = channelName
+            }
+            if startSeconds > 0 && abs(currentTime - startSeconds) > 2 {
                 seek(to: startSeconds)
             }
+            if abs(self.playbackRate - normalizedRate) > 0.01 {
+                setPlaybackRate(normalizedRate)
+            }
+            if self.isMuted != isMuted {
+                setMuted(isMuted)
+            }
+            if mode != preferredMode {
+                mode = preferredMode
+                state = .loading
+                pendingStartSeconds = currentTime
+                pendingPlaybackRate = normalizedRate
+                pendingMuted = isMuted
+                hasAppliedPendingSessionSettings = false
+                if preferredMode == .embed {
+                    loadEmbedRequest(videoId: videoId, startSeconds: pendingStartSeconds)
+                } else {
+                    loadDirectWatchRequest(videoId: videoId, startSeconds: pendingStartSeconds)
+                }
+            } else if state == .paused {
+                play()
+            }
+            updateNowPlayingInfo()
             return
         }
 
@@ -114,15 +169,23 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         currentTitle = title
         currentChannelName = channelName
         pendingStartSeconds = max(0, startSeconds)
+        pendingPlaybackRate = normalizedRate
+        pendingMuted = isMuted
+        hasAppliedPendingSessionSettings = false
         currentTime = pendingStartSeconds
         duration = 0
-        playbackRate = 1.0
+        self.playbackRate = normalizedRate
+        self.isMuted = isMuted
         didAutoFallbackForCurrentVideo = false
         state = .loading
-        mode = .minimalFallback
+        mode = preferredMode
         updateNowPlayingInfo()
 
-        loadDirectWatchRequest(videoId: videoId, startSeconds: pendingStartSeconds)
+        if preferredMode == .embed {
+            loadEmbedRequest(videoId: videoId, startSeconds: pendingStartSeconds)
+        } else {
+            loadDirectWatchRequest(videoId: videoId, startSeconds: pendingStartSeconds)
+        }
     }
 
     private static let maxSeekSeconds: TimeInterval = 31_536_000
@@ -271,8 +334,16 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     }
 
     public func toggleMute() {
-        isMuted.toggle()
-        runJS("window.velaToggleMute && window.velaToggleMute();")
+        setMuted(!isMuted)
+    }
+
+    public func setMuted(_ muted: Bool) {
+        isMuted = muted
+        runJS("window.velaSetMuted && window.velaSetMuted(\(muted ? "true" : "false"));")
+    }
+
+    public func notifyPlayerReattached() {
+        dispatchDelayedResize()
     }
 
     public func enterPictureInPicture() {
@@ -331,6 +402,11 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         currentChannelName = ""
         currentTime = 0
         duration = 0
+        playbackRate = 1.0
+        isMuted = false
+        pendingPlaybackRate = 1.0
+        pendingMuted = false
+        hasAppliedPendingSessionSettings = true
         state = .idle
         didAutoFallbackForCurrentVideo = false
         clearNowPlayingInfo()
@@ -418,16 +494,23 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             self.currentTime = (time?.isFinite == true && (time ?? -1) >= 0) ? (time ?? 0) : 0
             self.duration = (duration?.isFinite == true && (duration ?? -1) > 0) ? (duration ?? 0) : 0
             updateNowPlayingInfo()
+            onActiveVideoChanged?(incomingId, currentTitle, currentChannelName)
         } else {
+            var metadataUpdated = false
             if let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines),
                !cleanTitle.isEmpty,
                currentTitle.isEmpty {
                 currentTitle = cleanTitle
+                metadataUpdated = true
             }
             if let cleanChannel = channelName?.trimmingCharacters(in: .whitespacesAndNewlines),
                !cleanChannel.isEmpty,
                currentChannelName.isEmpty {
                 currentChannelName = cleanChannel
+                metadataUpdated = true
+            }
+            if metadataUpdated, let activeId = currentVideoId {
+                onActiveVideoChanged?(activeId, currentTitle, currentChannelName)
             }
         }
 
@@ -456,8 +539,10 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             switch stateCode {
             case 1:
                 state = .playing
+                applyPendingSessionSettingsIfNeeded()
             case 2:
                 state = .paused
+                applyPendingSessionSettingsIfNeeded()
             case 3:
                 state = .buffering
             case 0:
@@ -490,6 +575,19 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
         default:
             break
+        }
+    }
+
+    private func applyPendingSessionSettingsIfNeeded() {
+        guard !hasAppliedPendingSessionSettings else { return }
+        hasAppliedPendingSessionSettings = true
+        if abs(pendingPlaybackRate - 1.0) > 0.01 {
+            setPlaybackRate(pendingPlaybackRate)
+        }
+        if pendingMuted {
+            setMuted(true)
+        } else if isMuted {
+            setMuted(false)
         }
     }
 
@@ -938,6 +1036,18 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         if (p && typeof p.setPlaybackRate === 'function') p.setPlaybackRate(rate);
         var v = getVideo();
         if (v) v.playbackRate = rate;
+      };
+
+      window.velaSetMuted = function(muted) {
+        var p = getPlayer();
+        var v = getVideo();
+        if (p && typeof p.mute === 'function' && typeof p.unMute === 'function') {
+          if (muted) { p.mute(); } else { p.unMute(); }
+        }
+        if (v) {
+          v.muted = !!muted;
+        }
+        post({ type: 'ready', muted: !!muted });
       };
 
       window.velaToggleMute = function() {

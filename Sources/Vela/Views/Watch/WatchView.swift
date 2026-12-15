@@ -6,18 +6,21 @@ import VelaState
 
 struct WatchView: View {
     let appState: AppState
-    let route: WatchRoute
+    let tab: VideoTab
 
     @State private var store: WatchStore
     @State private var keyMonitor: Any?
 
-    init(appState: AppState, route: WatchRoute) {
+    init(appState: AppState, tab: VideoTab) {
         self.appState = appState
-        self.route = route
-        self._store = State(initialValue: appState.makeWatchStore(for: route.video))
+        self.tab = tab
+        self._store = State(initialValue: appState.watchStore(for: tab))
     }
 
     var body: some View {
+        let isLoadedInPlayer = appState.isTabLoadedInPlayer(tab.id)
+        let activePlaybackTime = isLoadedInPlayer ? appState.playerEngine.currentTime : tab.session.currentTime
+
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 playerSection
@@ -26,9 +29,9 @@ struct WatchView: View {
                 if let details = store.details {
                     DescriptionSectionView(
                         details: details,
-                        currentTime: appState.playerEngine.currentTime,
+                        currentTime: activePlaybackTime,
                         onSeek: { seconds in
-                            appState.playerEngine.seek(to: seconds)
+                            appState.seekInTab(tab.id, to: seconds)
                         }
                     )
 
@@ -67,19 +70,17 @@ struct WatchView: View {
             .padding(.vertical, 18)
             .frame(maxWidth: .infinity)
         }
-        .navigationTitle(store.details?.title ?? (store.activeVideoTitle.isEmpty ? route.video.title : store.activeVideoTitle))
-        .task(id: route.video.id) {
-            store = appState.makeWatchStore(for: route.video)
-            appState.playerEngine.load(
-                videoId: route.video.id,
-                title: route.video.title,
-                channelName: route.video.channelName,
-                startSeconds: route.startSeconds
-            )
-            await store.loadDetails(using: appState.innerTube)
+        .task(id: tab.id) {
+            store = appState.watchStore(for: tab)
+            if store.details == nil && !store.isLoadingDetails {
+                await store.loadDetails(using: appState.innerTube)
+            }
         }
         .onChange(of: appState.playerEngine.currentVideoId) { _, newVideoId in
-            guard let newVideoId, !newVideoId.isEmpty, newVideoId != store.activeVideoId else {
+            guard appState.isTabLoadedInPlayer(tab.id),
+                  let newVideoId,
+                  !newVideoId.isEmpty,
+                  newVideoId != store.activeVideoId else {
                 return
             }
             Task {
@@ -88,23 +89,26 @@ struct WatchView: View {
         }
         .onChange(of: store.details) { _, details in
             guard let details else { return }
-            appState.playerEngine.updateNowPlayingMetadata(
+            appState.updateVideoTabMetadata(
+                tabID: tab.id,
                 videoId: details.videoId,
                 title: details.title,
                 channelName: details.channelName
             )
+            if appState.isTabLoadedInPlayer(tab.id) {
+                appState.playerEngine.updateNowPlayingMetadata(
+                    videoId: details.videoId,
+                    title: details.title,
+                    channelName: details.channelName
+                )
+            }
         }
         .onChange(of: appState.watchRefreshID) { _, _ in
+            guard appState.activeVideoTabID == tab.id else { return }
             Task {
                 await store.reload(using: appState.innerTube)
-                if case .error = appState.playerEngine.state {
-                    let isInitialVideo = (store.activeVideoId == route.video.id)
-                    appState.playerEngine.load(
-                        videoId: store.activeVideoId,
-                        title: store.activeVideoTitle,
-                        channelName: store.activeChannelName,
-                        startSeconds: isInitialVideo ? route.startSeconds : 0
-                    )
+                if appState.isTabLoadedInPlayer(tab.id), case .error = appState.playerEngine.state {
+                    appState.activatePlayback(for: tab.id)
                 }
             }
         }
@@ -116,9 +120,13 @@ struct WatchView: View {
         }
     }
 
+    @ViewBuilder
     private var playerSection: some View {
+        let isLoadedInPlayer = appState.isTabLoadedInPlayer(tab.id)
+        let isPiPForThisTab = appState.isTabInPictureInPicture(tab.id)
+
         ZStack {
-            if appState.playerEngine.isPictureInPictureActive {
+            if isLoadedInPlayer && isPiPForThisTab {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.black.opacity(0.92))
                     .overlay(
@@ -142,40 +150,136 @@ struct WatchView: View {
                             .buttonStyle(.plain)
                         }
                     )
-            } else if let embedEngine = appState.embedPlayerEngine {
-                VelaPlayerView(engine: embedEngine)
-            } else {
-                Color.black
-            }
-
-            if !appState.playerEngine.isPictureInPictureActive,
-               case .error(let message) = appState.playerEngine.state {
-                VStack(spacing: 10) {
-                    Text(message)
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                    Button("Перезагрузить плеер") {
-                        appState.playerEngine.switchToMinimalFallback()
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.primary)
+            } else if isLoadedInPlayer {
+                if let embedEngine = appState.embedPlayerEngine {
+                    VelaPlayerView(engine: embedEngine)
+                } else {
+                    Color.black
                 }
-                .padding(20)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+
+                if case .error(let message) = appState.playerEngine.state {
+                    VStack(spacing: 10) {
+                        Text(message)
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Button("Перезагрузить плеер") {
+                            appState.activatePlayback(for: tab.id, preferredMode: .minimalFallback)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.primary)
+                    }
+                    .padding(20)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+            } else {
+                unloadedPlayerPreviewSection
             }
         }
         .aspectRatio(16.0 / 9.0, contentMode: .fit)
         .frame(maxWidth: .infinity)
     }
 
+    private var unloadedPlayerPreviewSection: some View {
+        let savedTime = tab.session.currentTime
+        let duration = tab.session.duration
+        let progress = duration > 0 ? min(1.0, max(0.0, savedTime / duration)) : 0
+        let posterURL = tab.video.thumbnailURL ?? URL(string: "https://i.ytimg.com/vi/\(tab.video.id)/hqdefault.jpg")
+        let hasParallelLiveTab = (appState.activePlayerTabID != nil && appState.activePlayerTabID != tab.id)
+
+        return ZStack {
+            ThumbnailImageView(url: posterURL, maxPixelSize: 1280)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+            LinearGradient(
+                colors: [Color.black.opacity(0.28), Color.black.opacity(0.68)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            VStack(spacing: 12) {
+                Button {
+                    appState.activatePlayback(for: tab.id)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 15, weight: .bold))
+                        Text(savedTime >= 2 ? "Продолжить с \(VideoTab.formatTimestamp(savedTime))" : "Смотреть видео")
+                            .font(.headline)
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 11)
+                    .background(Capsule().fill(Color.white.opacity(0.95)))
+                    .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+                }
+                .buttonStyle(.plain)
+
+                if abs(tab.session.playbackRate - 1.0) > 0.01 || tab.session.isMuted {
+                    HStack(spacing: 8) {
+                        if abs(tab.session.playbackRate - 1.0) > 0.01 {
+                            Text(String(format: "%.2gx", tab.session.playbackRate))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.black.opacity(0.62)))
+                        }
+                        if tab.session.isMuted {
+                            Label("Без звука", systemImage: "speaker.slash.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.black.opacity(0.62)))
+                        }
+                    }
+                }
+
+                if hasParallelLiveTab {
+                    Text("Другая вкладка сейчас активна — при запуске её позиция сохранится")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.84))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.black.opacity(0.5)))
+                }
+            }
+            .padding()
+
+            if progress > 0.01 {
+                VStack {
+                    Spacer()
+                    GeometryReader { barGeo in
+                        ZStack(alignment: .leading) {
+                            Rectangle().fill(Color.white.opacity(0.25))
+                            Rectangle()
+                                .fill(Color.red)
+                                .frame(width: barGeo.size.width * progress)
+                        }
+                    }
+                    .frame(height: 4)
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onTapGesture {
+            appState.activatePlayback(for: tab.id)
+        }
+    }
+
     private var headerAndActionsSection: some View {
-        let isInitialVideo = (store.activeVideoId == route.video.id)
+        let isInitialVideo = (store.activeVideoId == tab.video.id)
         let title = (store.details?.title.isEmpty == false ? store.details?.title : nil)
-            ?? (store.activeVideoTitle.isEmpty ? (isInitialVideo ? route.video.title : "Загрузка…") : store.activeVideoTitle)
+            ?? (store.activeVideoTitle.isEmpty ? (isInitialVideo ? tab.video.title : "Загрузка…") : store.activeVideoTitle)
         let channelName = (store.details?.channelName.isEmpty == false ? store.details?.channelName : nil)
-            ?? (store.activeChannelName.isEmpty ? (isInitialVideo ? route.video.channelName : "") : store.activeChannelName)
-        let channelId = store.details?.channelId ?? (isInitialVideo ? route.video.channelId : nil)
-        let avatarURL = store.details?.channelAvatarURL ?? (isInitialVideo ? route.video.channelAvatarURL : nil)
+            ?? (store.activeChannelName.isEmpty ? (isInitialVideo ? tab.video.channelName : "") : store.activeChannelName)
+        let channelId = store.details?.channelId ?? (isInitialVideo ? tab.video.channelId : nil)
+        let avatarURL = store.details?.channelAvatarURL ?? (isInitialVideo ? tab.video.channelAvatarURL : nil)
+        let isLoadedInPlayer = appState.isTabLoadedInPlayer(tab.id)
+        let isPiPForThisTab = appState.isTabInPictureInPicture(tab.id)
+        let currentMode = isLoadedInPlayer ? appState.playerEngine.mode : tab.session.mode
 
         return VStack(alignment: .leading, spacing: 12) {
             Text(title)
@@ -257,11 +361,11 @@ struct WatchView: View {
                     .tint(.primary)
 
                     Button {
-                        appState.togglePictureInPicture()
+                        appState.togglePictureInPicture(for: tab.id)
                     } label: {
                         Label(
-                            appState.playerEngine.isPictureInPictureActive ? "Вернуть" : "PiP",
-                            systemImage: appState.playerEngine.isPictureInPictureActive ? "pip.exit" : "pip.enter"
+                            isPiPForThisTab ? "Вернуть" : "PiP",
+                            systemImage: isPiPForThisTab ? "pip.exit" : "pip.enter"
                         )
                     }
                     .buttonStyle(.bordered)
@@ -270,24 +374,24 @@ struct WatchView: View {
 
                     Menu {
                         Button(
-                            appState.playerEngine.isPictureInPictureActive
+                            isPiPForThisTab
                                 ? "Вернуть из «Картинки в картинке»"
                                 : "Картинка в картинке",
-                            systemImage: appState.playerEngine.isPictureInPictureActive ? "pip.exit" : "pip.enter"
+                            systemImage: isPiPForThisTab ? "pip.exit" : "pip.enter"
                         ) {
-                            appState.togglePictureInPicture()
+                            appState.togglePictureInPicture(for: tab.id)
                         }
                         Divider()
                         Button("Перезагрузить плеер", systemImage: "arrow.clockwise") {
-                            appState.playerEngine.switchToMinimalFallback()
+                            appState.activatePlayback(for: tab.id, preferredMode: currentMode)
                         }
-                        if appState.playerEngine.mode == .minimalFallback {
+                        if currentMode == .minimalFallback {
                             Button("Режим embed", systemImage: "rectangle.inset.filled") {
-                                appState.playerEngine.switchToEmbedMode()
+                                appState.activatePlayback(for: tab.id, preferredMode: .embed)
                             }
                         } else {
                             Button("Основной плеер", systemImage: "play.tv") {
-                                appState.playerEngine.switchToMinimalFallback()
+                                appState.activatePlayback(for: tab.id, preferredMode: .minimalFallback)
                             }
                         }
                         Divider()
@@ -311,8 +415,12 @@ struct WatchView: View {
 
     private func installKeyboardMonitor() {
         removeKeyboardMonitor()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak engine = appState.playerEngine] event in
-            guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak appState, tabID = tab.id] event in
+            guard let appState,
+                  appState.activeVideoTabID == tabID,
+                  !appState.auth.isShowingLoginSheet,
+                  !appState.updater.isShowingSheet,
+                  event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
                 return event
             }
             if let responder = NSApp.keyWindow?.firstResponder {
@@ -327,18 +435,26 @@ struct WatchView: View {
             guard let chars = event.charactersIgnoringModifiers?.lowercased() else {
                 return event
             }
+            let isLoaded = appState.isTabLoadedInPlayer(tabID)
             switch chars {
             case " ", "k":
-                engine?.togglePlayPause()
+                if isLoaded {
+                    appState.playerEngine.togglePlayPause()
+                } else {
+                    appState.activatePlayback(for: tabID)
+                }
                 return nil
             case "j":
-                engine?.seekBy(-10)
+                guard isLoaded else { return event }
+                appState.playerEngine.seekBy(-10)
                 return nil
             case "l":
-                engine?.seekBy(10)
+                guard isLoaded else { return event }
+                appState.playerEngine.seekBy(10)
                 return nil
             case "m":
-                engine?.toggleMute()
+                guard isLoaded else { return event }
+                appState.playerEngine.toggleMute()
                 return nil
             default:
                 return event

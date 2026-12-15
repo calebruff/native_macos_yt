@@ -271,12 +271,44 @@ final class MockPlaybackEngine: VideoPlaybackEngine {
     private(set) var metadataUpdateCount = 0
     private(set) var lastUpdatedTitle: String?
     private(set) var lastUpdatedChannelName: String?
+    private(set) var lastLoadedStartSeconds: TimeInterval = 0
+    private(set) var lastLoadedPlaybackRate: Double = 1.0
+    private(set) var lastLoadedMuted: Bool = false
+    private(set) var lastLoadedMode: PlaybackMode = .minimalFallback
 
     func load(videoId: String, title: String, channelName: String, startSeconds: TimeInterval) {
+        load(
+            videoId: videoId,
+            title: title,
+            channelName: channelName,
+            startSeconds: startSeconds,
+            playbackRate: 1.0,
+            isMuted: false,
+            preferredMode: .minimalFallback
+        )
+    }
+
+    func load(
+        videoId: String,
+        title: String,
+        channelName: String,
+        startSeconds: TimeInterval,
+        playbackRate: Double,
+        isMuted: Bool,
+        preferredMode: PlaybackMode
+    ) {
         loadCallCount += 1
         currentVideoId = videoId
         currentTitle = title
         currentChannelName = channelName
+        currentTime = startSeconds
+        self.playbackRate = playbackRate
+        self.isMuted = isMuted
+        self.mode = preferredMode
+        lastLoadedStartSeconds = startSeconds
+        lastLoadedPlaybackRate = playbackRate
+        lastLoadedMuted = isMuted
+        lastLoadedMode = preferredMode
         state = .playing
     }
 
@@ -296,6 +328,7 @@ final class MockPlaybackEngine: VideoPlaybackEngine {
     func seekBy(_ delta: TimeInterval) { currentTime += delta }
     func setPlaybackRate(_ rate: Double) { playbackRate = rate }
     func toggleMute() { isMuted.toggle() }
+    func setMuted(_ muted: Bool) { isMuted = muted }
     func enterPictureInPicture() {
         guard currentVideoId != nil, !isPictureInPictureActive else { return }
         enterPictureInPictureCallCount += 1
@@ -323,6 +356,10 @@ final class MockPlaybackEngine: VideoPlaybackEngine {
         currentVideoId = nil
         currentTitle = ""
         currentChannelName = ""
+        currentTime = 0
+        duration = 0
+        playbackRate = 1.0
+        isMuted = false
         state = .idle
     }
 }
@@ -493,6 +530,9 @@ struct AppStateIntegrationTests {
         #expect(appState.submittedSearchQuery == nil)
         #expect(appState.isSearchExpanded == false)
         #expect(appState.navigationPath.isEmpty)
+        #expect(appState.openVideoTabs.isEmpty)
+        #expect(appState.activeVideoTabID == nil)
+        #expect(appState.activePlayerTabID == nil)
         #expect(appState.accountInfo == nil)
         #expect(auth.signOutCallCount == 1)
         #expect(player.stopCallCount >= 1)
@@ -607,16 +647,24 @@ struct AppStateIntegrationTests {
         #expect(playlistCatalogFetchesDuringDetail == 0)
         #expect(appState.feedStore(for: .playlist(playlist)).items.map(\.id) == ["v-42"])
 
-        // Push watch on top of the playlist, then refresh -> bumps watchRefreshID.
+        // Open video as a tab over the playlist, refresh -> bumps watchRefreshID.
         appState.openVideo(video)
+        #expect(appState.activeVideoTab?.video.id == "v-42")
+        #expect(appState.navigationPath == [.playlist(playlist)])
         let prevRefreshID = appState.watchRefreshID
         await appState.refreshActiveFeed()
         #expect(appState.watchRefreshID != prevRefreshID)
         #expect(await service.fetchedPlaylistFeedIDs.count == 1)
 
-        // Back pops .watch -> .playlist, then pops .playlist -> root.
+        // Back switches from the video tab back to the playlist while keeping the live player alive.
         appState.navigateBack()
+        #expect(appState.activeVideoTabID == nil)
+        #expect(appState.activePlayerTabID != nil)
         #expect(appState.navigationPath == [.playlist(playlist)])
+        #expect(player.stopCallCount == 0)
+
+        // Closing the open video tab stops playback, and second Back pops the playlist.
+        appState.closeAllVideoTabs()
         #expect(player.stopCallCount == 1)
 
         appState.navigateBack()

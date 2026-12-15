@@ -4,9 +4,11 @@ import VelaCore
 
 struct VideoCardView: View {
     let video: VideoItem
+    var isOpenInTab: Bool = false
     let onSelect: () -> Void
     let onOpenChannel: ((ChannelSummary) -> Void)?
     let onWatchLater: (() -> Void)?
+    var onOpenInBackgroundTab: (() -> Void)? = nil
 
     @State private var isHovered = false
 
@@ -16,8 +18,17 @@ struct VideoCardView: View {
             metadataSection
         }
         .contentShape(Rectangle())
+        .overlay {
+            if let onOpenInBackgroundTab {
+                MiddleClickCaptureView(onMiddleClick: onOpenInBackgroundTab)
+            }
+        }
         .onTapGesture {
-            onSelect()
+            if NSEvent.modifierFlags.contains(.command), let onOpenInBackgroundTab {
+                onOpenInBackgroundTab()
+            } else {
+                onSelect()
+            }
         }
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.14)) {
@@ -27,6 +38,14 @@ struct VideoCardView: View {
         .contextMenu {
             Button("Открыть видео", systemImage: "play.fill") {
                 onSelect()
+            }
+            if let onOpenInBackgroundTab {
+                Button(
+                    isOpenInTab ? "Открыть вкладку в фоне" : "Открыть в новой вкладке",
+                    systemImage: "plus.rectangle.on.rectangle"
+                ) {
+                    onOpenInBackgroundTab()
+                }
             }
             if let onWatchLater {
                 Button("Смотреть позже", systemImage: "bookmark") {
@@ -58,6 +77,53 @@ struct VideoCardView: View {
                 ThumbnailImageView(url: video.thumbnailURL, maxPixelSize: 640)
                     .frame(width: proxy.size.width, height: proxy.size.height)
                     .clipped()
+
+                if isOpenInTab {
+                    VStack {
+                        HStack {
+                            Text("Во вкладке")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.black.opacity(0.76))
+                                )
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(8)
+                }
+
+                if isHovered, let onOpenInBackgroundTab {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button {
+                                onOpenInBackgroundTab()
+                            } label: {
+                                Label(
+                                    isOpenInTab ? "Во вкладке" : "Вкладка",
+                                    systemImage: isOpenInTab ? "checkmark" : "plus"
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(Color.black.opacity(0.82))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help("Открыть в фоновой вкладке (⌘+клик или СКМ)")
+                        }
+                        Spacer()
+                    }
+                    .padding(8)
+                }
 
                 if let duration = video.durationText, !duration.isEmpty {
                     Text(duration)

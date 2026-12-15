@@ -12,7 +12,9 @@ public struct VelaPlayerView: NSViewRepresentable {
     public func makeNSView(context: Context) -> PlayerContainerNSView {
         let container = PlayerContainerNSView()
         if !engine.isPictureInPictureActive {
-            container.attach(webView: engine.webView)
+            if container.attach(webView: engine.webView) {
+                engine.notifyPlayerReattached()
+            }
         }
         return container
     }
@@ -21,7 +23,9 @@ public struct VelaPlayerView: NSViewRepresentable {
         if engine.isPictureInPictureActive {
             nsView.detach()
         } else {
-            nsView.attach(webView: engine.webView)
+            if nsView.attach(webView: engine.webView) {
+                engine.notifyPlayerReattached()
+            }
         }
     }
 
@@ -254,7 +258,8 @@ public final class PlayerContainerNSView: NSView {
         }
     }
 
-    func attach(webView: WKWebView) {
+    @discardableResult
+    func attach(webView: WKWebView) -> Bool {
         if hostedWebView !== webView || webView.superview !== self {
             hostedWebView = webView
             webView.removeFromSuperview()
@@ -262,9 +267,11 @@ public final class PlayerContainerNSView: NSView {
             webView.autoresizingMask = [.width, .height]
             webView.frame = bounds
             addSubview(webView)
+            return true
         } else if webView.frame != bounds {
             webView.frame = bounds
         }
+        return false
     }
 
     func detach() {

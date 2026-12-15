@@ -40,7 +40,7 @@ public actor InnerTubeClient: InnerTubeService {
     private let regionCode: String
 
     private static let baseEndpoint = URL(string: "https://www.youtube.com/youtubei/v1/")!
-    private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15"
+    private static let userAgent = BrowserUserAgent.safariUserAgent()
 
     private static func makeDefaultSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral

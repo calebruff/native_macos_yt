@@ -100,6 +100,59 @@ public enum DetailRoute: Hashable, Sendable {
     case playlist(PlaylistSummary)
 }
 
+public struct VideoPlayerSessionSnapshot: Hashable, Sendable {
+    public var currentTime: TimeInterval
+    public var duration: TimeInterval
+    public var playbackRate: Double
+    public var isMuted: Bool
+    public var mode: PlaybackMode
+    public var wasPlaying: Bool
+
+    public init(
+        currentTime: TimeInterval = 0,
+        duration: TimeInterval = 0,
+        playbackRate: Double = 1.0,
+        isMuted: Bool = false,
+        mode: PlaybackMode = .minimalFallback,
+        wasPlaying: Bool = false
+    ) {
+        self.currentTime = currentTime
+        self.duration = duration
+        self.playbackRate = playbackRate
+        self.isMuted = isMuted
+        self.mode = mode
+        self.wasPlaying = wasPlaying
+    }
+}
+
+public struct VideoTab: Identifiable, Hashable, Sendable {
+    public let id: UUID
+    public var video: VideoItem
+    public var session: VideoPlayerSessionSnapshot
+
+    public init(
+        id: UUID = UUID(),
+        video: VideoItem,
+        session: VideoPlayerSessionSnapshot = VideoPlayerSessionSnapshot()
+    ) {
+        self.id = id
+        self.video = video
+        self.session = session
+    }
+
+    public static func formatTimestamp(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%d:%02d", minutes, secs)
+    }
+}
+
 @MainActor
 @Observable
 public final class AppState {
@@ -111,6 +164,10 @@ public final class AppState {
 
     public var selectedDestination: SidebarDestination = .home
     public var navigationPath: [DetailRoute] = []
+    public private(set) var openVideoTabs: [VideoTab] = []
+    public private(set) var activeVideoTabID: UUID?
+    public private(set) var activePlayerTabID: UUID?
+    public private(set) var pictureInPictureTabID: UUID?
 
     public var selectedSubscriptionChannel: ChannelSummary?
     public var searchText: String = ""
@@ -137,6 +194,8 @@ public final class AppState {
 
     @ObservationIgnored private var feedStores: [FeedSource: FeedStore] = [:]
     @ObservationIgnored private var feedStoreOrder: [FeedSource] = []
+    @ObservationIgnored private var watchStoresByTabID: [UUID: WatchStore] = [:]
+    @ObservationIgnored private let maxOpenVideoTabs = 15
 
     @ObservationIgnored private var bootstrapActiveCount = 0
     @ObservationIgnored private var isSigningOut = false
@@ -229,6 +288,9 @@ public final class AppState {
             }
             embed.onWebViewNavigationDidFinish = { [weak self] in
                 self?.handleWebViewNavigationDidFinish()
+            }
+            embed.onActiveVideoChanged = { [weak self] videoId, title, channelName in
+                self?.handleEngineActiveVideoChanged(videoId: videoId, title: title, channelName: channelName)
             }
         }
         resolvedUpdater.onWillRestartForUpdate = { [weak self] in
@@ -765,23 +827,25 @@ public final class AppState {
         return selectedDestination.feedSource
     }
 
-    public var isActiveFeedRefreshing: Bool {
-        let _ = sessionGeneration
-        if let topRoute = navigationPath.last {
-            switch topRoute {
-            case .playlist(let playlist):
-                return feedStores[.playlist(playlist)]?.isLoading ?? false
-            case .watch:
-                return false
-            }
-        }
-        if selectedDestination == .playlists && submittedSearchQuery == nil {
-            return isLoadingPlaylists
-        }
-        return activeFeedSource.flatMap { feedStores[$0]?.isLoading } ?? false
+    public var activeVideoTab: VideoTab? {
+        guard let activeVideoTabID else { return nil }
+        return openVideoTabs.first { $0.id == activeVideoTabID }
     }
 
-    public var currentScreenTitle: String {
+    public var activePlayerTab: VideoTab? {
+        guard let activePlayerTabID else { return nil }
+        return openVideoTabs.first { $0.id == activePlayerTabID }
+    }
+
+    public var openVideoTabVideoIDs: Set<String> {
+        Set(openVideoTabs.map { $0.video.id })
+    }
+
+    public var canNavigateBack: Bool {
+        activeVideoTabID != nil || !navigationPath.isEmpty
+    }
+
+    public var browseTabTitle: String {
         if let lastRoute = navigationPath.last {
             switch lastRoute {
             case .watch(let watchRoute):
@@ -797,6 +861,76 @@ public final class AppState {
             return channel.title
         }
         return selectedDestination.title
+    }
+
+    public var browseTabIcon: String {
+        if let lastRoute = navigationPath.last {
+            switch lastRoute {
+            case .watch:
+                return "play.rectangle"
+            case .playlist:
+                return "list.bullet.rectangle"
+            }
+        }
+        if let query = submittedSearchQuery, !query.isEmpty {
+            return "magnifyingglass"
+        }
+        if selectedDestination == .subscriptions, selectedSubscriptionChannel != nil {
+            return "person.crop.circle"
+        }
+        return selectedDestination.systemImage
+    }
+
+    public func isTabLoadedInPlayer(_ tabID: UUID) -> Bool {
+        activePlayerTabID == tabID
+    }
+
+    public func isTabInPictureInPicture(_ tabID: UUID) -> Bool {
+        guard playerEngine.isPictureInPictureActive else { return false }
+        if let pictureInPictureTabID {
+            return pictureInPictureTabID == tabID
+        }
+        return activePlayerTabID == tabID
+    }
+
+    public func effectiveTime(for tab: VideoTab) -> TimeInterval {
+        if activePlayerTabID == tab.id {
+            return max(0, playerEngine.currentTime)
+        }
+        return max(0, tab.session.currentTime)
+    }
+
+    public func effectiveDuration(for tab: VideoTab) -> TimeInterval {
+        if activePlayerTabID == tab.id {
+            return max(playerEngine.duration, tab.session.duration)
+        }
+        return max(0, tab.session.duration)
+    }
+
+    public var isActiveFeedRefreshing: Bool {
+        let _ = sessionGeneration
+        if activeVideoTabID != nil {
+            return false
+        }
+        if let topRoute = navigationPath.last {
+            switch topRoute {
+            case .playlist(let playlist):
+                return feedStores[.playlist(playlist)]?.isLoading ?? false
+            case .watch:
+                return false
+            }
+        }
+        if selectedDestination == .playlists && submittedSearchQuery == nil {
+            return isLoadingPlaylists
+        }
+        return activeFeedSource.flatMap { feedStores[$0]?.isLoading } ?? false
+    }
+
+    public var currentScreenTitle: String {
+        if let activeTab = activeVideoTab {
+            return activeTab.video.title
+        }
+        return browseTabTitle
     }
 
     public func feedStore(for source: FeedSource) -> FeedStore {
@@ -902,7 +1036,7 @@ public final class AppState {
         lastActivatedDestination = destination
         lastActivatedAt = now
 
-        let isReselectingCurrent = (selectedDestination == destination && submittedSearchQuery == nil && navigationPath.isEmpty)
+        let isReselectingCurrent = (activeVideoTabID == nil && selectedDestination == destination && submittedSearchQuery == nil && navigationPath.isEmpty)
 
         submittedSearchQuery = nil
         isSearchExpanded = false
@@ -911,7 +1045,7 @@ public final class AppState {
         }
         selectedDestination = destination
 
-        if !navigationPath.isEmpty {
+        if activeVideoTabID != nil || !navigationPath.isEmpty {
             closeDetailStack()
         }
 
@@ -948,56 +1082,212 @@ public final class AppState {
     }
 
     public func openPlaylist(_ playlist: PlaylistSummary) {
-        if containsWatchRoute(in: navigationPath), !playerEngine.isPictureInPictureActive {
-            playerEngine.stop()
-        }
+        selectBrowseTab()
         navigationPath = [.playlist(playlist)]
     }
 
     public func openVideo(_ video: VideoItem, startSeconds: TimeInterval = 0) {
-        if playerEngine.isPictureInPictureActive {
+        let tab = upsertVideoTab(video, startSeconds: startSeconds)
+        activeVideoTabID = tab.id
+        let explicitStart = startSeconds > 0 ? startSeconds : nil
+        activatePlayback(for: tab.id, startSeconds: explicitStart)
+    }
+
+    @discardableResult
+    public func openVideoInBackgroundTab(_ video: VideoItem, startSeconds: TimeInterval = 0) -> VideoTab {
+        upsertVideoTab(video, startSeconds: startSeconds)
+    }
+
+    public func selectVideoTab(_ tabID: UUID, autoStartIfIdle: Bool = true) {
+        guard openVideoTabs.contains(where: { $0.id == tabID }) else { return }
+        captureActivePlayerSession()
+        activeVideoTabID = tabID
+
+        if activePlayerTabID == nil {
+            if autoStartIfIdle {
+                activatePlayback(for: tabID)
+            }
+        } else if activePlayerTabID == tabID && playerEngine.isPictureInPictureActive {
+            pictureInPictureTabID = nil
             pictureInPictureRoute = nil
             playerEngine.exitPictureInPicture()
         }
-        feedStores[.history]?.markStale()
-        let route = WatchRoute(video: video, startSeconds: startSeconds)
-        var next = navigationPath.filter {
-            if case .watch = $0 { return false }
-            return true
+    }
+
+    public func selectBrowseTab() {
+        captureActivePlayerSession()
+        activeVideoTabID = nil
+    }
+
+    public func activatePlayback(
+        for tabID: UUID,
+        startSeconds: TimeInterval? = nil,
+        preferredMode: PlaybackMode? = nil
+    ) {
+        guard openVideoTabs.contains(where: { $0.id == tabID }) else { return }
+
+        if let previousPlayerID = activePlayerTabID, previousPlayerID != tabID {
+            captureActivePlayerSession()
+            if playerEngine.isPictureInPictureActive {
+                pictureInPictureTabID = nil
+                pictureInPictureRoute = nil
+                playerEngine.exitPictureInPicture()
+            }
+        } else if activePlayerTabID == tabID && playerEngine.isPictureInPictureActive {
+            pictureInPictureTabID = nil
+            pictureInPictureRoute = nil
+            playerEngine.exitPictureInPicture()
         }
-        next.append(.watch(route))
-        navigationPath = next
+
+        guard let index = openVideoTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        var tab = openVideoTabs[index]
+        let start = max(0, startSeconds ?? tab.session.currentTime)
+        let mode = preferredMode ?? tab.session.mode
+        let rate = (tab.session.playbackRate.isFinite && tab.session.playbackRate > 0) ? tab.session.playbackRate : 1.0
+        let muted = tab.session.isMuted
+        if let startSeconds {
+            tab.session.currentTime = max(0, startSeconds)
+        }
+        tab.session.mode = mode
+        tab.session.wasPlaying = true
+        openVideoTabs[index] = tab
+
+        activePlayerTabID = tabID
+        feedStores[.history]?.markStale()
+        playerEngine.load(
+            videoId: tab.video.id,
+            title: tab.video.title,
+            channelName: tab.video.channelName,
+            startSeconds: start,
+            playbackRate: rate,
+            isMuted: muted,
+            preferredMode: mode
+        )
+    }
+
+    public func seekInTab(_ tabID: UUID, to seconds: TimeInterval) {
+        let clamped = max(0, seconds)
+        if activePlayerTabID == tabID {
+            playerEngine.seek(to: clamped)
+            captureActivePlayerSession()
+        } else {
+            activatePlayback(for: tabID, startSeconds: clamped)
+        }
+    }
+
+    public func closeVideoTab(_ tabID: UUID) {
+        guard let index = openVideoTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let wasActiveTab = (activeVideoTabID == tabID)
+        let wasPlayerTab = (activePlayerTabID == tabID)
+
+        openVideoTabs.remove(at: index)
+        watchStoresByTabID.removeValue(forKey: tabID)
+
+        if pictureInPictureTabID == tabID {
+            pictureInPictureTabID = nil
+        }
+        if wasPlayerTab {
+            activePlayerTabID = nil
+            pictureInPictureRoute = nil
+            playerEngine.stop()
+        }
+
+        if wasActiveTab {
+            if openVideoTabs.isEmpty {
+                activeVideoTabID = nil
+            } else {
+                let nextIndex = min(index, openVideoTabs.count - 1)
+                selectVideoTab(openVideoTabs[nextIndex].id, autoStartIfIdle: false)
+            }
+        }
+    }
+
+    public func closeActiveVideoTab() {
+        guard let activeVideoTabID else { return }
+        closeVideoTab(activeVideoTabID)
+    }
+
+    public func closeAllVideoTabs() {
+        openVideoTabs.removeAll()
+        watchStoresByTabID.removeAll()
+        activeVideoTabID = nil
+        activePlayerTabID = nil
+        pictureInPictureTabID = nil
+        pictureInPictureRoute = nil
+        playerEngine.stop()
+    }
+
+    public func selectNextTab() {
+        guard !openVideoTabs.isEmpty else { return }
+        let sequence: [UUID?] = [nil] + openVideoTabs.map { Optional($0.id) }
+        let currentIndex = sequence.firstIndex(where: { $0 == activeVideoTabID }) ?? 0
+        let nextTarget = sequence[(currentIndex + 1) % sequence.count]
+        if let nextTarget {
+            selectVideoTab(nextTarget, autoStartIfIdle: false)
+        } else {
+            selectBrowseTab()
+        }
+    }
+
+    public func selectPreviousTab() {
+        guard !openVideoTabs.isEmpty else { return }
+        let sequence: [UUID?] = [nil] + openVideoTabs.map { Optional($0.id) }
+        let currentIndex = sequence.firstIndex(where: { $0 == activeVideoTabID }) ?? 0
+        let prevTarget = sequence[(currentIndex - 1 + sequence.count) % sequence.count]
+        if let prevTarget {
+            selectVideoTab(prevTarget, autoStartIfIdle: false)
+        } else {
+            selectBrowseTab()
+        }
     }
 
     public func navigateBack() {
+        if activeVideoTabID != nil {
+            selectBrowseTab()
+            return
+        }
         guard !navigationPath.isEmpty else { return }
         let removed = navigationPath.removeLast()
-        if case .watch = removed, !playerEngine.isPictureInPictureActive {
+        if case .watch = removed, activePlayerTabID == nil, !playerEngine.isPictureInPictureActive {
             playerEngine.stop()
         }
     }
 
     public func closeWatch() {
+        if let activeVideoTabID {
+            closeVideoTab(activeVideoTabID)
+        }
         var next = navigationPath
         while let last = next.last, case .watch = last {
             next.removeLast()
         }
         navigationPath = next
-        if !playerEngine.isPictureInPictureActive {
+        if activePlayerTabID == nil && !playerEngine.isPictureInPictureActive {
             playerEngine.stop()
         }
     }
 
     public func closeDetailStack() {
+        captureActivePlayerSession()
+        activeVideoTabID = nil
         navigationPath.removeAll()
-        if !playerEngine.isPictureInPictureActive {
-            playerEngine.stop()
-        }
     }
 
     public func togglePictureInPicture() {
+        if let activeVideoTabID {
+            togglePictureInPicture(for: activeVideoTabID)
+            return
+        }
         if playerEngine.isPictureInPictureActive {
             restoreFromPictureInPicture()
+            return
+        }
+        if let activePlayerTabID {
+            pictureInPictureTabID = activePlayerTabID
+            if let tab = activePlayerTab {
+                pictureInPictureRoute = WatchRoute(video: tab.video, startSeconds: tab.session.currentTime)
+            }
+            playerEngine.enterPictureInPicture()
             return
         }
         for case .watch(let route) in navigationPath.reversed() {
@@ -1007,65 +1297,213 @@ public final class AppState {
         playerEngine.enterPictureInPicture()
     }
 
+    public func togglePictureInPicture(for tabID: UUID) {
+        if playerEngine.isPictureInPictureActive,
+           (pictureInPictureTabID == tabID || (pictureInPictureTabID == nil && activePlayerTabID == tabID)) {
+            restoreFromPictureInPicture()
+            return
+        }
+        if activePlayerTabID != tabID {
+            activatePlayback(for: tabID)
+        }
+        guard let tab = openVideoTabs.first(where: { $0.id == tabID }) else { return }
+        pictureInPictureTabID = tabID
+        pictureInPictureRoute = WatchRoute(video: tab.video, startSeconds: effectiveTime(for: tab))
+        playerEngine.enterPictureInPicture()
+    }
+
     public func restoreFromPictureInPicture() {
         guard playerEngine.isPictureInPictureActive else { return }
-        let activeVideoId = playerEngine.currentVideoId
-        let targetRoute: WatchRoute?
-        if let activeVideoId, !activeVideoId.isEmpty {
-            if let saved = pictureInPictureRoute, saved.video.id == activeVideoId {
-                targetRoute = saved
-            } else {
-                targetRoute = WatchRoute(
-                    video: VideoItem(
-                        id: activeVideoId,
-                        title: playerEngine.currentTitle,
-                        channelName: playerEngine.currentChannelName
-                    ),
-                    startSeconds: 0
-                )
-            }
-        } else {
-            targetRoute = pictureInPictureRoute
-        }
+        let targetID = pictureInPictureTabID ?? activePlayerTabID
+        pictureInPictureTabID = nil
+        let savedRoute = pictureInPictureRoute
         pictureInPictureRoute = nil
 
-        if let targetRoute {
-            let alreadyShowing: Bool
-            if case .watch(let current) = navigationPath.last {
-                alreadyShowing = (current.video.id == targetRoute.video.id)
+        if let targetID, openVideoTabs.contains(where: { $0.id == targetID }) {
+            activeVideoTabID = targetID
+        } else if let activeVideoId = playerEngine.currentVideoId, !activeVideoId.isEmpty {
+            let fallbackVideo: VideoItem
+            if let savedRoute, savedRoute.video.id == activeVideoId {
+                fallbackVideo = savedRoute.video
             } else {
-                alreadyShowing = false
+                fallbackVideo = VideoItem(
+                    id: activeVideoId,
+                    title: playerEngine.currentTitle,
+                    channelName: playerEngine.currentChannelName
+                )
             }
-            if !alreadyShowing {
-                var next = navigationPath.filter {
-                    if case .watch = $0 { return false }
-                    return true
-                }
-                next.append(.watch(targetRoute))
-                navigationPath = next
-            }
+            let tab = upsertVideoTab(fallbackVideo, startSeconds: playerEngine.currentTime)
+            activePlayerTabID = tab.id
+            activeVideoTabID = tab.id
+        } else if let savedRoute {
+            let tab = upsertVideoTab(savedRoute.video, startSeconds: savedRoute.startSeconds)
+            activeVideoTabID = tab.id
         }
 
         playerEngine.exitPictureInPicture()
     }
 
     public func handlePictureInPictureClosed() {
+        let pipTabID = pictureInPictureTabID ?? activePlayerTabID
+        pictureInPictureTabID = nil
         pictureInPictureRoute = nil
-        if containsWatchRoute(in: navigationPath) {
+
+        if let pipTabID, activeVideoTabID == pipTabID {
             playerEngine.pause()
             playerEngine.exitPictureInPicture()
+            captureActivePlayerSession()
         } else {
+            captureActivePlayerSession()
+            activePlayerTabID = nil
             playerEngine.stop()
         }
     }
 
     public func openChannel(_ channel: ChannelSummary) {
+        selectBrowseTab()
         submittedSearchQuery = nil
         if !navigationPath.isEmpty {
-            closeDetailStack()
+            navigationPath.removeAll()
         }
         selectedDestination = .subscriptions
         selectedSubscriptionChannel = channel
+    }
+
+    public func watchStore(for tab: VideoTab) -> WatchStore {
+        if let existing = watchStoresByTabID[tab.id] {
+            return existing
+        }
+        let created = makeWatchStore(for: tab.video)
+        watchStoresByTabID[tab.id] = created
+        return created
+    }
+
+    public func updateVideoTabMetadata(tabID: UUID, videoId: String, title: String, channelName: String) {
+        guard let index = openVideoTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        var tab = openVideoTabs[index]
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanChannel = channelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedId = videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? tab.video.id : videoId
+        let resolvedTitle = cleanTitle.isEmpty ? tab.video.title : cleanTitle
+        let resolvedChannel = cleanChannel.isEmpty ? tab.video.channelName : cleanChannel
+        guard resolvedId != tab.video.id || resolvedTitle != tab.video.title || resolvedChannel != tab.video.channelName else {
+            return
+        }
+        tab.video = VideoItem(
+            id: resolvedId,
+            title: resolvedTitle,
+            channelName: resolvedChannel,
+            channelId: tab.video.channelId,
+            channelAvatarURL: tab.video.channelAvatarURL,
+            thumbnailURL: tab.video.thumbnailURL ?? URL(string: "https://i.ytimg.com/vi/\(resolvedId)/hqdefault.jpg"),
+            durationText: tab.video.durationText,
+            viewsText: tab.video.viewsText,
+            publishedText: tab.video.publishedText,
+            watchedProgress: tab.video.watchedProgress,
+            isLive: tab.video.isLive
+        )
+        openVideoTabs[index] = tab
+    }
+
+    private func handleEngineActiveVideoChanged(videoId: String, title: String, channelName: String) {
+        guard let playerTabID = activePlayerTabID,
+              let index = openVideoTabs.firstIndex(where: { $0.id == playerTabID }) else {
+            return
+        }
+        var tab = openVideoTabs[index]
+        if tab.video.id != videoId {
+            tab.session.currentTime = 0
+            tab.session.duration = 0
+            tab.video = VideoItem(
+                id: videoId,
+                title: title.isEmpty ? tab.video.title : title,
+                channelName: channelName.isEmpty ? tab.video.channelName : channelName,
+                thumbnailURL: URL(string: "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg")
+            )
+            openVideoTabs[index] = tab
+        } else {
+            updateVideoTabMetadata(tabID: playerTabID, videoId: videoId, title: title, channelName: channelName)
+        }
+    }
+
+    @discardableResult
+    private func upsertVideoTab(_ video: VideoItem, startSeconds: TimeInterval = 0) -> VideoTab {
+        if let existingIndex = openVideoTabs.firstIndex(where: { $0.video.id == video.id }) {
+            if startSeconds > 0 {
+                openVideoTabs[existingIndex].session.currentTime = max(0, startSeconds)
+            }
+            return openVideoTabs[existingIndex]
+        }
+        evictOverflowTabIfNeeded()
+        let snapshot = VideoPlayerSessionSnapshot(currentTime: max(0, startSeconds))
+        let tab = VideoTab(video: video, session: snapshot)
+        openVideoTabs.append(tab)
+        return tab
+    }
+
+    private func evictOverflowTabIfNeeded() {
+        while openVideoTabs.count >= maxOpenVideoTabs {
+            if let victimIndex = openVideoTabs.firstIndex(where: { tab in
+                tab.id != activeVideoTabID
+                    && tab.id != activePlayerTabID
+                    && tab.id != pictureInPictureTabID
+            }) {
+                let removed = openVideoTabs.remove(at: victimIndex)
+                watchStoresByTabID.removeValue(forKey: removed.id)
+            } else {
+                break
+            }
+        }
+    }
+
+    private func captureActivePlayerSession() {
+        guard let playerTabID = activePlayerTabID,
+              let index = openVideoTabs.firstIndex(where: { $0.id == playerTabID }) else {
+            return
+        }
+        var tab = openVideoTabs[index]
+        if playerEngine.currentTime.isFinite && playerEngine.currentTime >= 0 {
+            tab.session.currentTime = playerEngine.currentTime
+        }
+        if playerEngine.duration.isFinite && playerEngine.duration > 0 {
+            tab.session.duration = playerEngine.duration
+        }
+        if playerEngine.playbackRate.isFinite && playerEngine.playbackRate > 0 {
+            tab.session.playbackRate = playerEngine.playbackRate
+        }
+        tab.session.isMuted = playerEngine.isMuted
+        tab.session.mode = playerEngine.mode
+        tab.session.wasPlaying = (
+            playerEngine.state == .playing
+            || playerEngine.state == .buffering
+            || playerEngine.state == .loading
+        )
+        if let engineVideoId = playerEngine.currentVideoId,
+           !engineVideoId.isEmpty,
+           engineVideoId != tab.video.id {
+            tab.video = VideoItem(
+                id: engineVideoId,
+                title: playerEngine.currentTitle.isEmpty ? tab.video.title : playerEngine.currentTitle,
+                channelName: playerEngine.currentChannelName.isEmpty ? tab.video.channelName : playerEngine.currentChannelName,
+                thumbnailURL: URL(string: "https://i.ytimg.com/vi/\(engineVideoId)/hqdefault.jpg")
+            )
+        } else if !playerEngine.currentTitle.isEmpty || !playerEngine.currentChannelName.isEmpty {
+            let existing = tab.video
+            tab.video = VideoItem(
+                id: existing.id,
+                title: existing.title.isEmpty ? playerEngine.currentTitle : existing.title,
+                channelName: existing.channelName.isEmpty ? playerEngine.currentChannelName : existing.channelName,
+                channelId: existing.channelId,
+                channelAvatarURL: existing.channelAvatarURL,
+                thumbnailURL: existing.thumbnailURL,
+                durationText: existing.durationText,
+                viewsText: existing.viewsText,
+                publishedText: existing.publishedText,
+                watchedProgress: existing.watchedProgress,
+                isLive: existing.isLive
+            )
+        }
+        openVideoTabs[index] = tab
     }
 
     // MARK: - Search & Search History
@@ -1104,8 +1542,9 @@ public final class AppState {
         searchHistory.record(trimmed)
         persistSearchHistory(namespace: activeNamespace, mergeDiskCache: ownerChanged)
 
+        selectBrowseTab()
         if !navigationPath.isEmpty {
-            closeDetailStack()
+            navigationPath.removeAll()
         }
         submittedSearchQuery = trimmed
     }
@@ -1412,6 +1851,11 @@ public final class AppState {
         await innerTube.bootstrapClientContextIfStale(maxAge: 1800)
         guard !isSigningOut, !Task.isCancelled, sessionGeneration == startGeneration else { return }
 
+        if activeVideoTabID != nil {
+            watchRefreshID = UUID()
+            return
+        }
+
         if let topRoute = navigationPath.last {
             switch topRoute {
             case .playlist(let playlist):
@@ -1451,6 +1895,7 @@ public final class AppState {
         guard !isSigningOut, !Task.isCancelled else { return }
 
         if auth.isAuthenticated,
+           activeVideoTabID == nil,
            navigationPath.isEmpty,
            let source = activeFeedSource,
            let existing = feedStores[source],
@@ -1470,7 +1915,8 @@ public final class AppState {
         await innerTube.bootstrapClientContextIfStale(maxAge: 1800)
         guard !isSigningOut, !Task.isCancelled else { return }
 
-        if navigationPath.isEmpty,
+        if activeVideoTabID == nil,
+           navigationPath.isEmpty,
            let source = activeFeedSource,
            let existing = feedStores[source],
            existing.isStale(maxAge: 300) {
@@ -1500,6 +1946,11 @@ public final class AppState {
         lastActiveSyncAt = .distantPast
         isSidebarPlaylistsExpanded = false
         navigationPath.removeAll()
+        openVideoTabs.removeAll()
+        watchStoresByTabID.removeAll()
+        activeVideoTabID = nil
+        activePlayerTabID = nil
+        pictureInPictureTabID = nil
         pictureInPictureRoute = nil
         selectedSubscriptionChannel = nil
         searchText = ""

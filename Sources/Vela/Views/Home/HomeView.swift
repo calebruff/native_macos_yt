@@ -23,15 +23,16 @@ struct HomeView: View {
                     emptyTitle: "Лента пока пуста",
                     emptyDescription: "Нажмите «Обновить» или воспользуйтесь поиском сверху.",
                     isExternallyLoading: isStartupLoading,
+                    openTabVideoIDs: appState.openVideoTabVideoIDs,
                     onSelectVideo: { appState.openVideo($0) },
                     onOpenChannel: { appState.openChannel($0) },
                     onWatchLater: { video in
                         Task { await appState.saveToWatchLater(videoId: video.id) }
-                    }
+                    },
+                    onOpenInBackgroundTab: { appState.openVideoInBackgroundTab($0) }
                 )
             }
         }
-        .navigationTitle("Главная")
         .task(id: FeedTaskKey(
             source: .home,
             isAuthenticated: appState.auth.isAuthenticated,

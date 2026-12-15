@@ -16,9 +16,11 @@ struct VideoGridView: View {
     var emptyDescription: String = "Попробуйте обновить ленту или выбрать другой раздел."
     var emptySystemImage: String = "film.stack"
     var isExternallyLoading: Bool = false
+    var openTabVideoIDs: Set<String> = []
     let onSelectVideo: (VideoItem) -> Void
     let onOpenChannel: (ChannelSummary) -> Void
     let onWatchLater: (VideoItem) -> Void
+    var onOpenInBackgroundTab: ((VideoItem) -> Void)? = nil
 
     private let columns = [
         GridItem(.adaptive(minimum: 275, maximum: 360), spacing: 18, alignment: .top)
@@ -104,9 +106,11 @@ struct VideoGridView: View {
                     ForEach(store.items) { video in
                         VideoCardView(
                             video: video,
+                            isOpenInTab: openTabVideoIDs.contains(video.id),
                             onSelect: { onSelectVideo(video) },
                             onOpenChannel: onOpenChannel,
-                            onWatchLater: { onWatchLater(video) }
+                            onWatchLater: { onWatchLater(video) },
+                            onOpenInBackgroundTab: onOpenInBackgroundTab.map { handler in { handler(video) } }
                         )
                         .onAppear {
                             Task {

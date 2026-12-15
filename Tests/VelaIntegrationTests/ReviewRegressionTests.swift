@@ -48,12 +48,12 @@ struct ReviewRegressionTests {
         appState.expandSearch()
         appState.submitSearch(query: "secret query A")
         appState.openVideo(VideoItem(id: "vid-A", title: "Secret Video", channelName: "CH-A"))
-        player.load(videoId: "vid-A", title: "Secret Video", channelName: "CH-A", startSeconds: 0)
         try await Task.sleep(for: .milliseconds(30))
 
         #expect(appState.searchHistory.queries == ["secret query A"])
         #expect(appState.submittedSearchQuery == "secret query A")
-        #expect(!appState.navigationPath.isEmpty)
+        #expect(appState.activeVideoTabID != nil)
+        #expect(appState.openVideoTabs.map(\.video.id) == ["vid-A"])
 
         // Switch directly to Account B via onAuthenticated() without calling signOut().
         auth.credentials = credsB
@@ -67,6 +67,9 @@ struct ReviewRegressionTests {
         #expect(appState.submittedSearchQuery == nil)
         #expect(appState.isSearchExpanded == false)
         #expect(appState.navigationPath.isEmpty)
+        #expect(appState.openVideoTabs.isEmpty)
+        #expect(appState.activeVideoTabID == nil)
+        #expect(appState.activePlayerTabID == nil)
         #expect(player.stopCallCount >= 1)
         #expect(appState.accountInfo?.displayName == "User B")
         #expect(appState.accountInfo?.isPremium == false)
@@ -1016,63 +1019,67 @@ struct ReviewRegressionTests {
 
         let video1 = VideoItem(id: "pip-v1", title: "PiP Video 1", channelName: "Ch1")
         appState.openVideo(video1)
-        player.load(videoId: video1.id, title: video1.title, channelName: video1.channelName, startSeconds: 0)
 
         appState.togglePictureInPicture()
         #expect(player.isPictureInPictureActive == true)
         #expect(player.enterPictureInPictureCallCount == 1)
 
-        // Browsing back while PiP is active must keep playback alive instead of stopping the engine.
+        // Browsing back while PiP is active must keep playback and the live tab alive.
         appState.navigateBack()
-        #expect(appState.navigationPath.isEmpty)
+        #expect(appState.activeVideoTabID == nil)
+        #expect(appState.activePlayerTabID != nil)
         #expect(player.isPictureInPictureActive == true)
         #expect(player.stopCallCount == 0)
         #expect(player.state == .playing)
 
-        // Restoring PiP brings the watch route back and exits PiP cleanly.
+        // Restoring PiP brings the video tab back into focus and exits PiP cleanly.
         appState.restoreFromPictureInPicture()
         #expect(player.isPictureInPictureActive == false)
         #expect(player.exitPictureInPictureCallCount == 1)
-        #expect(appState.navigationPath == [.watch(WatchRoute(video: video1, startSeconds: 0))])
+        #expect(appState.activeVideoTab?.video.id == video1.id)
 
-        // Closing PiP while watch route IS open pauses and exits PiP without tearing down state.
+        // Closing PiP while its video tab IS focused pauses and exits PiP without tearing down state.
         appState.togglePictureInPicture()
         #expect(player.isPictureInPictureActive == true)
         appState.handlePictureInPictureClosed()
         #expect(player.isPictureInPictureActive == false)
         #expect(player.state == .paused)
+        #expect(appState.activePlayerTabID != nil)
 
-        // Closing PiP while watch route is NOT open stops playback completely.
+        // Closing PiP while on Browse stops playback while keeping the tab and its saved position.
         player.play()
+        player.seek(to: 75)
         appState.togglePictureInPicture()
         appState.navigateBack()
         appState.handlePictureInPictureClosed()
         #expect(player.isPictureInPictureActive == false)
         #expect(player.state == .idle)
         #expect(player.stopCallCount == 1)
+        #expect(appState.activePlayerTabID == nil)
+        #expect(appState.openVideoTabs.first?.session.currentTime == 75)
 
         // Opening another video while PiP is active exits PiP before switching.
         let video2 = VideoItem(id: "pip-v2", title: "PiP Video 2", channelName: "Ch2")
         appState.openVideo(video1)
-        player.load(videoId: video1.id, title: video1.title, channelName: video1.channelName, startSeconds: 0)
         appState.togglePictureInPicture()
         appState.openVideo(video2)
         #expect(player.isPictureInPictureActive == false)
+        #expect(appState.activePlayerTab?.video.id == video2.id)
 
-        // Account switch and sign-out always exit PiP and stop playback.
-        player.load(videoId: video2.id, title: video2.title, channelName: video2.channelName, startSeconds: 0)
+        // Account switch and sign-out always exit PiP, clear tabs, and stop playback.
         appState.togglePictureInPicture()
         auth.credentials = credsB
         await appState.onAuthenticated()
         #expect(player.isPictureInPictureActive == false)
         #expect(player.state == .idle)
+        #expect(appState.openVideoTabs.isEmpty)
 
         appState.openVideo(video2)
-        player.load(videoId: video2.id, title: video2.title, channelName: video2.channelName, startSeconds: 0)
         appState.togglePictureInPicture()
         await appState.signOut()
         #expect(player.isPictureInPictureActive == false)
         #expect(player.state == .idle)
+        #expect(appState.openVideoTabs.isEmpty)
     }
 
     @Test("PlayerWKWebView forwards scrollWheel events to enclosing NSScrollView inline and enables first-mouse in PiP")
@@ -1242,10 +1249,11 @@ struct ReviewRegressionTests {
         }
 
         appState.openVideo(VideoItem(id: "sb-v1", title: "Test", channelName: "Ch"))
-        #expect(!appState.navigationPath.isEmpty)
+        #expect(appState.activeVideoTabID != nil)
 
         appState.handleSidebarDestinationActivated(.playlists)
         #expect(appState.selectedDestination == .playlists)
+        #expect(appState.activeVideoTabID == nil)
         #expect(appState.navigationPath.isEmpty)
 
         appState.handleSidebarDestinationActivated(.subscriptions)
@@ -2292,5 +2300,212 @@ struct ReviewRegressionTests {
         #expect(auth.isAuthenticated == false)
         #expect(appState.userPlaylists.isEmpty)
         #expect(appState.searchHistory.queries.isEmpty)
+    }
+
+    @Test("Background video tabs deduplicate by video ID without starting player and enforce LRU cap")
+    func backgroundTabOpeningDeduplicatesAndEnforcesLimit() throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let player = MockPlaybackEngine()
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: player,
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let v1 = VideoItem(id: "bg-1", title: "Video 1", channelName: "Ch1")
+        let t1 = appState.openVideoInBackgroundTab(v1)
+        let t1Dup = appState.openVideoInBackgroundTab(v1)
+
+        #expect(t1.id == t1Dup.id)
+        #expect(appState.openVideoTabs.count == 1)
+        #expect(appState.activeVideoTabID == nil)
+        #expect(appState.activePlayerTabID == nil)
+        #expect(player.loadCallCount == 0)
+
+        // Make bg-1 the live player tab and ensure eviction never removes the live/pinned tab.
+        appState.selectVideoTab(t1.id)
+        #expect(appState.activePlayerTabID == t1.id)
+        #expect(player.loadCallCount == 1)
+        appState.selectBrowseTab()
+
+        for idx in 2...16 {
+            _ = appState.openVideoInBackgroundTab(
+                VideoItem(id: "bg-\(idx)", title: "Video \(idx)", channelName: "Ch")
+            )
+        }
+
+        #expect(appState.openVideoTabs.count == 15)
+        #expect(appState.openVideoTabs.contains(where: { $0.id == t1.id }))
+        #expect(!appState.openVideoTabs.contains(where: { $0.video.id == "bg-2" }))
+        #expect(appState.openVideoTabs.last?.video.id == "bg-16")
+    }
+
+    @Test("Live tab state stays loaded across browse and parallel tab inspection until parallel playback starts, then saves and restores full session")
+    func multiTabLiveStateRetainedUntilParallelPlaybackAndSessionRestored() throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let player = MockPlaybackEngine()
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: player,
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let video1 = VideoItem(id: "live-1", title: "First Video", channelName: "Channel 1")
+        let video2 = VideoItem(id: "live-2", title: "Second Video", channelName: "Channel 2")
+
+        appState.openVideo(video1)
+        let tab1 = try #require(appState.activeVideoTab)
+        let tab2 = appState.openVideoInBackgroundTab(video2)
+
+        #expect(appState.activeVideoTabID == tab1.id)
+        #expect(appState.activePlayerTabID == tab1.id)
+        #expect(player.loadCallCount == 1)
+
+        // Mutate Tab 1 player state (position, duration, rate, mute, mode).
+        player.seek(to: 125)
+        player.duration = 600
+        player.setPlaybackRate(1.5)
+        player.setMuted(true)
+        player.switchToEmbedMode()
+
+        // Navigate back to Browse / Subscriptions — Tab 1 must stay live without stopping or reloading.
+        appState.selectBrowseTab()
+        #expect(appState.activeVideoTabID == nil)
+        #expect(appState.activePlayerTabID == tab1.id)
+        #expect(player.stopCallCount == 0)
+        #expect(player.loadCallCount == 1)
+
+        appState.handleSidebarDestinationActivated(.subscriptions)
+        #expect(appState.activePlayerTabID == tab1.id)
+        #expect(player.stopCallCount == 0)
+
+        // Inspect parallel Tab 2 without starting playback — Tab 1 remains live in playerEngine!
+        appState.selectVideoTab(tab2.id)
+        #expect(appState.activeVideoTabID == tab2.id)
+        #expect(appState.activePlayerTabID == tab1.id)
+        #expect(!appState.isTabLoadedInPlayer(tab2.id))
+        #expect(player.loadCallCount == 1)
+        #expect(player.stopCallCount == 0)
+
+        // Returning to Tab 1 reattaches live WebView with zero reload.
+        appState.selectVideoTab(tab1.id)
+        #expect(appState.activeVideoTabID == tab1.id)
+        #expect(appState.activePlayerTabID == tab1.id)
+        #expect(player.loadCallCount == 1)
+
+        // Switch back to Tab 2 and explicitly start parallel playback -> Tab 1's full session is saved and unloaded.
+        appState.selectVideoTab(tab2.id)
+        appState.activatePlayback(for: tab2.id)
+
+        #expect(appState.activePlayerTabID == tab2.id)
+        #expect(appState.isTabLoadedInPlayer(tab2.id))
+        #expect(player.loadCallCount == 2)
+        #expect(player.currentVideoId == video2.id)
+        #expect(player.lastLoadedStartSeconds == 0)
+        #expect(player.lastLoadedPlaybackRate == 1.0)
+        #expect(player.lastLoadedMuted == false)
+        #expect(player.lastLoadedMode == .minimalFallback)
+
+        let savedTab1 = try #require(appState.openVideoTabs.first(where: { $0.id == tab1.id }))
+        #expect(savedTab1.session.currentTime == 125)
+        #expect(savedTab1.session.duration == 600)
+        #expect(savedTab1.session.playbackRate == 1.5)
+        #expect(savedTab1.session.isMuted == true)
+        #expect(savedTab1.session.mode == .embed)
+        #expect(savedTab1.session.wasPlaying == true)
+
+        // Advance Tab 2 to 42s and pause, inspect Tab 1 without starting playback (Tab 2 stays live), then start Tab 1.
+        player.seek(to: 42)
+        player.pause()
+        appState.selectVideoTab(tab1.id)
+        #expect(appState.activePlayerTabID == tab2.id)
+        #expect(player.loadCallCount == 2)
+
+        appState.activatePlayback(for: tab1.id)
+        #expect(appState.activePlayerTabID == tab1.id)
+        #expect(player.loadCallCount == 3)
+        #expect(player.currentVideoId == video1.id)
+        #expect(player.lastLoadedStartSeconds == 125)
+        #expect(player.lastLoadedPlaybackRate == 1.5)
+        #expect(player.lastLoadedMuted == true)
+        #expect(player.lastLoadedMode == .embed)
+
+        let savedTab2 = try #require(appState.openVideoTabs.first(where: { $0.id == tab2.id }))
+        #expect(savedTab2.session.currentTime == 42)
+        #expect(savedTab2.session.wasPlaying == false)
+    }
+
+    @Test("Closing active tab stops player without auto-playing neighbor, WatchStore is cached per tab, and tab cycling works")
+    func multiTabClosingWatchStoreCachingAndCycling() throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let player = MockPlaybackEngine()
+        let appState = AppState(
+            innerTube: service,
+            playerEngine: player,
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let v1 = VideoItem(id: "tab-1", title: "Tab 1", channelName: "Ch1")
+        let v2 = VideoItem(id: "tab-2", title: "Tab 2", channelName: "Ch2")
+
+        let t1 = appState.openVideoInBackgroundTab(v1)
+        let t2 = appState.openVideoInBackgroundTab(v2)
+
+        // When player is idle, clicking a background tab starts playback automatically.
+        appState.selectVideoTab(t1.id)
+        #expect(appState.activeVideoTabID == t1.id)
+        #expect(appState.activePlayerTabID == t1.id)
+        #expect(player.loadCallCount == 1)
+
+        // WatchStore instances are cached per tab.
+        let store1a = appState.watchStore(for: t1)
+        let store1b = appState.watchStore(for: t1)
+        let store2 = appState.watchStore(for: t2)
+        #expect(store1a === store1b)
+        #expect(store1a !== store2)
+
+        // Tab cycling traverses [Browse (nil), t1, t2] without tearing down activePlayerTabID.
+        appState.selectNextTab()
+        #expect(appState.activeVideoTabID == t2.id)
+        #expect(appState.activePlayerTabID == t1.id)
+        appState.selectNextTab()
+        #expect(appState.activeVideoTabID == nil)
+        #expect(appState.activePlayerTabID == t1.id)
+        appState.selectPreviousTab()
+        #expect(appState.activeVideoTabID == t2.id)
+        appState.selectPreviousTab()
+        #expect(appState.activeVideoTabID == t1.id)
+
+        // Closing the active live tab stops playback and focuses neighbor t2 WITHOUT auto-starting audio.
+        appState.closeActiveVideoTab()
+        #expect(appState.openVideoTabs.map(\.id) == [t2.id])
+        #expect(appState.activeVideoTabID == t2.id)
+        #expect(appState.activePlayerTabID == nil)
+        #expect(player.stopCallCount == 1)
+        #expect(player.loadCallCount == 1)
+
+        // Seeking on an unloaded tab activates playback cleanly at the requested timestamp.
+        appState.seekInTab(t2.id, to: 88)
+        #expect(appState.activePlayerTabID == t2.id)
+        #expect(player.loadCallCount == 2)
+        #expect(player.lastLoadedStartSeconds == 88)
     }
 }

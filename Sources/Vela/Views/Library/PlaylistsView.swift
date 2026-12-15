@@ -43,7 +43,6 @@ struct PlaylistsView: View {
                 }
             }
         }
-        .navigationTitle("Плейлисты")
         .task(id: appState.auth.isAuthenticated) {
             if appState.auth.isAuthenticated && appState.userPlaylists.isEmpty {
                 await appState.refreshPlaylists()

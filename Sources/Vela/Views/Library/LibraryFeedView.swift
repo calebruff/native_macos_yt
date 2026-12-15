@@ -25,11 +25,13 @@ struct LibraryFeedView: View {
                     emptyDescription: emptyDescription,
                     emptySystemImage: emptyIcon,
                     isExternallyLoading: appState.isBootstrapping,
+                    openTabVideoIDs: appState.openVideoTabVideoIDs,
                     onSelectVideo: { appState.openVideo($0) },
                     onOpenChannel: { appState.openChannel($0) },
                     onWatchLater: { video in
                         Task { await appState.saveToWatchLater(videoId: video.id) }
-                    }
+                    },
+                    onOpenInBackgroundTab: { appState.openVideoInBackgroundTab($0) }
                 )
                 .task(id: FeedTaskKey(
                     source: source,
@@ -42,7 +44,6 @@ struct LibraryFeedView: View {
                 }
             }
         }
-        .navigationTitle(title)
     }
 
     private var emptyDescription: String {

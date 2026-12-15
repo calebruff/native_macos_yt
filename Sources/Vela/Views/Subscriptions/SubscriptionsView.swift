@@ -48,11 +48,13 @@ struct SubscriptionsView: View {
                         emptyTitle: appState.selectedSubscriptionChannel == nil ? "Нет новых видео" : "На канале пока нет видео",
                         emptyDescription: "Попробуйте выбрать другой канал или обновить ленту.",
                         isExternallyLoading: appState.isBootstrapping,
+                        openTabVideoIDs: appState.openVideoTabVideoIDs,
                         onSelectVideo: { appState.openVideo($0) },
                         onOpenChannel: { appState.openChannel($0) },
                         onWatchLater: { video in
                             Task { await appState.saveToWatchLater(videoId: video.id) }
-                        }
+                        },
+                        onOpenInBackgroundTab: { appState.openVideoInBackgroundTab($0) }
                     )
                     .task(id: FeedTaskKey(
                         source: activeSource,
@@ -66,7 +68,6 @@ struct SubscriptionsView: View {
                 }
             }
         }
-        .navigationTitle(appState.selectedSubscriptionChannel?.title ?? "Подписки")
         .task(id: appState.auth.isAuthenticated) {
             if appState.auth.isAuthenticated && appState.subscribedChannels.isEmpty {
                 await appState.loadSidebarMetadata()
