@@ -345,3 +345,434 @@ struct AppUpdateTests {
         }
     }
 }
+
+private final class StubUpdateURLProtocol: URLProtocol {
+    enum Action: Sendable {
+        case response(statusCode: Int, headers: [String: String] = [:], data: Data, finalURL: URL? = nil)
+        case redirect(to: URL, statusCode: Int = 302)
+    }
+
+    typealias Handler = @Sendable (URLRequest) -> Action
+
+    final class Registry: @unchecked Sendable {
+        static let shared = Registry()
+        private let lock = NSLock()
+        private var handler: Handler?
+        private var recordedRequests: [URLRequest] = []
+
+        func configure(_ handler: @escaping Handler) {
+            lock.withLock {
+                self.handler = handler
+                self.recordedRequests = []
+            }
+        }
+
+        func clear() {
+            lock.withLock {
+                self.handler = nil
+                self.recordedRequests = []
+            }
+        }
+
+        func recordAndTakeHandler(_ request: URLRequest) -> Handler? {
+            lock.withLock {
+                recordedRequests.append(request)
+                return handler
+            }
+        }
+
+        func requests() -> [URLRequest] {
+            lock.withLock {
+                recordedRequests
+            }
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Registry.shared.recordAndTakeHandler(request),
+              let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+
+        switch handler(request) {
+        case .response(let statusCode, let headers, let data, let finalURL):
+            let response = HTTPURLResponse(
+                url: finalURL ?? url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+
+        case .redirect(let targetURL, let statusCode):
+            let redirectResponse = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": targetURL.absoluteString]
+            )!
+            var nextRequest = request
+            nextRequest.url = targetURL
+            client?.urlProtocol(self, wasRedirectedTo: nextRequest, redirectResponse: redirectResponse)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite("GitHubReleaseUpdateClient Network & Fallback", .serialized)
+struct GitHubReleaseUpdateClientFallbackTests {
+    private func makeStubClient() -> GitHubReleaseUpdateClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubUpdateURLProtocol.self]
+        let session = URLSession(configuration: config)
+        return GitHubReleaseUpdateClient(owner: "calebruff", repo: "native_macos_yt", session: session)
+    }
+
+    private func xmlEscaped(_ string: String) -> String {
+        string
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    @Test("HTTP 403 rate limit falls back to GitHub releases Atom + expanded_assets while preserving SHA-256 and Ed25519 verification")
+    func rateLimitFallsBackToWebReleasesAndPreservesVerification() async throws {
+        defer { StubUpdateURLProtocol.Registry.shared.clear() }
+
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
+        let dmgHash = "ca8a23ee6abb157f4b6ddaa196b92726b974a62cae54ce763490ddb435edc834"
+        let sigBase64 = try privateKey
+            .signature(for: GitHubReleaseUpdateClient.ed25519SignaturePayload(sha256Hex: dmgHash))
+            .base64EncodedString()
+
+        let notesHTML = """
+        <h3>What&#39;s Changed</h3>
+        <ul>
+        <li><strong>Tabbed Video Watching:</strong> Tabs &amp; session restore.</li>
+        <li><strong>SHA-256 (<code>Vela-0.2.0-arm64.dmg</code>):</strong> <code>\(dmgHash)</code></li>
+        <li><strong>Signature (<code>Vela-0.2.0-arm64.dmg</code>):</strong> <code>ed25519:\(sigBase64)</code></li>
+        </ul>
+        """
+
+        let atomXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Release notes from native_macos_yt</title>
+          <updated>2026-12-15T09:57:19Z</updated>
+          <entry>
+            <id>tag:github.com,2008:Repository/1/v0.2.0</id>
+            <updated>2026-12-15T09:57:19Z</updated>
+            <link rel="alternate" type="text/html" href="https://github.com/calebruff/native_macos_yt/releases/tag/v0.2.0"/>
+            <title>Vela v0.2.0</title>
+            <content type="html">\(xmlEscaped(notesHTML))</content>
+          </entry>
+          <entry>
+            <id>tag:github.com,2008:Repository/1/v0.1.4</id>
+            <updated>2026-12-02T19:10:20Z</updated>
+            <link rel="alternate" type="text/html" href="https://github.com/calebruff/native_macos_yt/releases/tag/v0.1.4"/>
+            <title>Vela v0.1.4</title>
+            <content type="html">&lt;p&gt;Older release&lt;/p&gt;</content>
+          </entry>
+        </feed>
+        """
+
+        let expandedAssetsHTML = """
+        <div class="Box">
+          <ul>
+            <li class="Box-row">
+              <a href="/calebruff/native_macos_yt/releases/download/v0.2.0/Vela-0.2.0-arm64.dmg"><span>Vela-0.2.0-arm64.dmg</span></a>
+              <span class="Truncate-text">sha256:\(dmgHash)</span>
+              <span class="color-fg-muted">3.52 MB</span>
+            </li>
+            <li class="Box-row">
+              <a href="/calebruff/native_macos_yt/archive/refs/tags/v0.2.0.zip">Source code (zip)</a>
+            </li>
+            <li class="Box-row">
+              <a href="/calebruff/native_macos_yt/archive/refs/tags/v0.2.0.tar.gz">Source code (tar.gz)</a>
+            </li>
+          </ul>
+        </div>
+        """
+
+        StubUpdateURLProtocol.Registry.shared.configure { request in
+            let urlString = request.url?.absoluteString ?? ""
+            if urlString.contains("api.github.com/") {
+                return .response(
+                    statusCode: 403,
+                    headers: ["Content-Type": "application/json"],
+                    data: Data("{\"message\":\"API rate limit exceeded\"}".utf8)
+                )
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases.atom" {
+                return .response(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/atom+xml"],
+                    data: Data(atomXML.utf8)
+                )
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases/expanded_assets/v0.2.0" {
+                return .response(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/html"],
+                    data: Data(expandedAssetsHTML.utf8)
+                )
+            }
+            return .response(statusCode: 404, data: Data())
+        }
+
+        let client = makeStubClient()
+        let lookup = try await client.fetchLatestReleaseLookup(
+            includePrereleases: true,
+            preferredArchitecture: .arm64
+        )
+
+        guard case let .release(info) = lookup else {
+            Issue.record("Expected .release from rate-limit fallback, got \(lookup)")
+            return
+        }
+
+        #expect(info.tagName == "v0.2.0")
+        #expect(info.version == SemanticVersion("0.2.0"))
+        #expect(info.title == "Vela v0.2.0")
+        #expect(info.isPrerelease == false)
+        #expect(info.assetName == "Vela-0.2.0-arm64.dmg")
+        #expect(info.assetDownloadURL.absoluteString == "https://github.com/calebruff/native_macos_yt/releases/download/v0.2.0/Vela-0.2.0-arm64.dmg")
+        #expect(info.expectedSHA256 == dmgHash)
+        #expect(info.expectedEd25519Signature == sigBase64)
+        #expect(
+            GitHubReleaseUpdateClient.verifyEd25519Signature(
+                info.expectedEd25519Signature ?? "",
+                publicKeyBase64: publicKeyBase64,
+                sha256Hex: info.expectedSHA256 ?? ""
+            ) == true
+        )
+        #expect(info.assetSizeBytes > 3_500_000)
+        #expect(!info.notes.contains("<h3"))
+        #expect(!info.notes.contains("<li"))
+        #expect(!info.notes.contains("&lt;"))
+        #expect(info.notes.contains("What's Changed"))
+        #expect(info.notes.contains("Tabs & session restore."))
+        #expect(info.publishedAt != nil)
+    }
+
+    @Test("HTTP 429 fallback resolves /releases/latest for stable-only lookups and returns .none when only prereleases exist")
+    func rateLimitFallbackRespectsStableOnlyMode() async throws {
+        defer { StubUpdateURLProtocol.Registry.shared.clear() }
+
+        let atomXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <updated>2026-12-16T10:00:00Z</updated>
+            <link rel="alternate" href="https://github.com/calebruff/native_macos_yt/releases/tag/v0.3.0-beta.1"/>
+            <title>Vela v0.3.0 Beta 1</title>
+            <content type="html">&lt;p&gt;Beta&lt;/p&gt;</content>
+          </entry>
+          <entry>
+            <updated>2026-12-15T09:57:19Z</updated>
+            <link rel="alternate" href="https://github.com/calebruff/native_macos_yt/releases/tag/v0.2.0"/>
+            <title>Vela v0.2.0</title>
+            <content type="html">&lt;p&gt;Stable notes&lt;/p&gt;</content>
+          </entry>
+        </feed>
+        """
+
+        let expandedAssetsHTML = """
+        <ul>
+          <li>
+            <a href="/calebruff/native_macos_yt/releases/download/v0.2.0/Vela-0.2.0-arm64.dmg">Vela-0.2.0-arm64.dmg</a>
+            <span>sha256:\(String(repeating: "c", count: 64))</span>
+          </li>
+        </ul>
+        """
+
+        StubUpdateURLProtocol.Registry.shared.configure { request in
+            let urlString = request.url?.absoluteString ?? ""
+            if urlString.contains("api.github.com/") {
+                return .response(statusCode: 429, data: Data())
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases.atom" {
+                return .response(statusCode: 200, data: Data(atomXML.utf8))
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases/latest" {
+                return .redirect(to: URL(string: "https://github.com/calebruff/native_macos_yt/releases/tag/v0.2.0")!)
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases/tag/v0.2.0" {
+                return .response(statusCode: 200, data: Data("<html>Stable</html>".utf8))
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases/expanded_assets/v0.2.0" {
+                return .response(statusCode: 200, data: Data(expandedAssetsHTML.utf8))
+            }
+            return .response(statusCode: 404, data: Data())
+        }
+
+        let client = makeStubClient()
+        let stableLookup = try await client.fetchLatestReleaseLookup(
+            includePrereleases: false,
+            preferredArchitecture: .arm64
+        )
+        guard case let .release(stableInfo) = stableLookup else {
+            Issue.record("Expected stable release v0.2.0, got \(stableLookup)")
+            return
+        }
+        #expect(stableInfo.tagName == "v0.2.0")
+        #expect(stableInfo.isPrerelease == false)
+
+        // When /releases/latest redirects to /releases (no non-prerelease published), stable-only returns .none.
+        StubUpdateURLProtocol.Registry.shared.configure { request in
+            let urlString = request.url?.absoluteString ?? ""
+            if urlString.contains("api.github.com/") {
+                return .response(statusCode: 403, data: Data())
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases.atom" {
+                return .response(statusCode: 200, data: Data(atomXML.utf8))
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases/latest" {
+                return .redirect(to: URL(string: "https://github.com/calebruff/native_macos_yt/releases")!)
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases" {
+                return .response(statusCode: 200, data: Data("<html>All releases</html>".utf8))
+            }
+            return .response(statusCode: 404, data: Data())
+        }
+
+        let noStableLookup = try await client.fetchLatestReleaseLookup(
+            includePrereleases: false,
+            preferredArchitecture: .arm64
+        )
+        #expect(noStableLookup == .none)
+    }
+
+    @Test("Rate-limit fallback reports .noCompatibleAsset when matching architecture installer is missing")
+    func rateLimitFallbackReportsNoCompatibleAssetOnArchMismatch() async throws {
+        defer { StubUpdateURLProtocol.Registry.shared.clear() }
+
+        let atomXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <updated>2026-12-15T09:57:19Z</updated>
+            <link rel="alternate" href="https://github.com/calebruff/native_macos_yt/releases/tag/v0.2.0"/>
+            <title>Vela v0.2.0</title>
+            <content type="html">&lt;p&gt;ARM64 build&lt;/p&gt;</content>
+          </entry>
+        </feed>
+        """
+        let expandedAssetsHTML = """
+        <ul>
+          <li><a href="/calebruff/native_macos_yt/releases/download/v0.2.0/Vela-0.2.0-arm64.dmg">Vela-0.2.0-arm64.dmg</a></li>
+        </ul>
+        """
+
+        StubUpdateURLProtocol.Registry.shared.configure { request in
+            let urlString = request.url?.absoluteString ?? ""
+            if urlString.contains("api.github.com/") {
+                return .response(statusCode: 403, data: Data())
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases.atom" {
+                return .response(statusCode: 200, data: Data(atomXML.utf8))
+            }
+            if urlString == "https://github.com/calebruff/native_macos_yt/releases/expanded_assets/v0.2.0" {
+                return .response(statusCode: 200, data: Data(expandedAssetsHTML.utf8))
+            }
+            return .response(statusCode: 404, data: Data())
+        }
+
+        let client = makeStubClient()
+        let lookup = try await client.fetchLatestReleaseLookup(
+            includePrereleases: true,
+            preferredArchitecture: .x86_64
+        )
+        if case let .noCompatibleAsset(tag, version, _) = lookup {
+            #expect(tag == "v0.2.0")
+            #expect(version == SemanticVersion("0.2.0"))
+        } else {
+            Issue.record("Expected .noCompatibleAsset on x86_64 for arm64-only fallback release, got \(lookup)")
+        }
+    }
+
+    @Test("API client sends If-None-Match ETag and serves cached releases on HTTP 304")
+    func etagCachingUses304NotModified() async throws {
+        defer { StubUpdateURLProtocol.Registry.shared.clear() }
+
+        let json = """
+        [
+          {
+            "tag_name": "v0.2.0",
+            "name": "Vela v0.2.0",
+            "body": "Cached release",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-15T09:57:19Z",
+            "html_url": "https://github.com/calebruff/native_macos_yt/releases/tag/v0.2.0",
+            "assets": [
+              {
+                "name": "Vela-0.2.0-arm64.dmg",
+                "size": 3687519,
+                "browser_download_url": "https://github.com/calebruff/native_macos_yt/releases/download/v0.2.0/Vela-0.2.0-arm64.dmg",
+                "digest": "sha256:\(String(repeating: "d", count: 64))"
+              }
+            ]
+          }
+        ]
+        """
+
+        StubUpdateURLProtocol.Registry.shared.configure { request in
+            if request.value(forHTTPHeaderField: "If-None-Match") == "\"v020-etag\"" {
+                return .response(statusCode: 304, data: Data())
+            }
+            return .response(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json", "ETag": "\"v020-etag\""],
+                data: Data(json.utf8)
+            )
+        }
+
+        let client = makeStubClient()
+        let first = try await client.fetchLatestReleaseLookup(includePrereleases: true, preferredArchitecture: .arm64)
+        let second = try await client.fetchLatestReleaseLookup(includePrereleases: true, preferredArchitecture: .arm64)
+
+        guard case let .release(firstInfo) = first,
+              case let .release(secondInfo) = second else {
+            Issue.record("Expected both initial and 304-cached lookups to return .release")
+            return
+        }
+        #expect(firstInfo == secondInfo)
+        #expect(secondInfo.tagName == "v0.2.0")
+
+        let recorded = StubUpdateURLProtocol.Registry.shared.requests()
+        #expect(recorded.count == 2)
+        #expect(recorded[0].value(forHTTPHeaderField: "If-None-Match") == nil)
+        #expect(recorded[1].value(forHTTPHeaderField: "If-None-Match") == "\"v020-etag\"")
+    }
+
+    @Test("HTTP 403 error is preserved when web fallback also fails")
+    func fallbackFailurePreservesRateLimitError() async throws {
+        defer { StubUpdateURLProtocol.Registry.shared.clear() }
+
+        StubUpdateURLProtocol.Registry.shared.configure { request in
+            let urlString = request.url?.absoluteString ?? ""
+            if urlString.contains("api.github.com/") {
+                return .response(statusCode: 403, data: Data())
+            }
+            return .response(statusCode: 503, data: Data())
+        }
+
+        let client = makeStubClient()
+        do {
+            _ = try await client.fetchLatestReleaseLookup(includePrereleases: true, preferredArchitecture: .arm64)
+            Issue.record("Expected AppUpdateError.httpError(403)")
+        } catch let error as AppUpdateError {
+            #expect(error == .httpError(403))
+        }
+    }
+}

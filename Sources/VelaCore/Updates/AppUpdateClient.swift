@@ -185,8 +185,8 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
         switch self {
         case .invalidResponse:
             return "Не удалось распознать ответ GitHub Releases."
-        case .httpError(403):
-            return "GitHub временно ограничил число запросов (HTTP 403). Попробуйте позже."
+        case .httpError(let code) where code == 403 || code == 429:
+            return "GitHub временно ограничил число запросов (HTTP \(code)). Попробуйте позже."
         case .httpError(404):
             return "Релизы на GitHub не найдены (HTTP 404). Проверьте, что репозиторий публичный."
         case .httpError(let code):
@@ -239,12 +239,48 @@ public extension AppUpdateService {
     }
 }
 
+private final class CachedAPIResponseStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var etag: String?
+    private var data: Data?
+
+    func snapshot() -> (etag: String?, data: Data?) {
+        lock.withLock { (etag, data) }
+    }
+
+    func store(etag: String?, data: Data) {
+        let trimmed = etag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.withLock {
+            self.etag = (trimmed?.isEmpty == false) ? trimmed : nil
+            self.data = data
+        }
+    }
+}
+
+private final class TrustedGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        if let targetURL = request.url, GitHubReleaseUpdateClient.isAllowedReleaseURL(targetURL) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
 public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
     public let owner: String
     public let repo: String
     public let releasesPageURL: URL
 
     private let session: URLSession
+    private let ownsSession: Bool
+    private let cachedAPIResponse = CachedAPIResponseStore()
 
     public init(
         owner: String = "calebruff",
@@ -256,11 +292,19 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         self.releasesPageURL = URL(string: "https://github.com/\(owner)/\(repo)/releases")!
         if let session {
             self.session = session
+            self.ownsSession = false
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 20
             config.timeoutIntervalForResource = 300
-            self.session = URLSession(configuration: config)
+            self.session = URLSession(configuration: config, delegate: TrustedGitHubRedirectDelegate(), delegateQueue: nil)
+            self.ownsSession = true
+        }
+    }
+
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
         }
     }
 
@@ -274,14 +318,28 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
     }
 
     public func fetchLatestReleaseLookup(includePrereleases: Bool) async throws -> AppReleaseLookup {
+        try await fetchLatestReleaseLookup(
+            includePrereleases: includePrereleases,
+            preferredArchitecture: .current
+        )
+    }
+
+    func fetchLatestReleaseLookup(
+        includePrereleases: Bool,
+        preferredArchitecture: UpdateArchitecture
+    ) async throws -> AppReleaseLookup {
         guard let apiURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=10") else {
             throw AppUpdateError.invalidResponse
         }
 
+        let cached = cachedAPIResponse.snapshot()
         var request = URLRequest(url: apiURL)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("Vela-macOS", forHTTPHeaderField: "User-Agent")
+        if let etag = cached.etag, !etag.isEmpty, cached.data != nil {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
 
         let data: Data
         let response: URLResponse
@@ -295,15 +353,41 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw AppUpdateError.invalidResponse
         }
-        guard (200...299).contains(http.statusCode) else {
-            throw AppUpdateError.httpError(http.statusCode)
+        if let finalURL = http.url, !Self.isAllowedReleaseURL(finalURL) {
+            throw AppUpdateError.untrustedDownloadURL
         }
 
-        return try Self.inspectLatestRelease(
-            from: data,
-            includePrereleases: includePrereleases,
-            preferredArchitecture: .current
-        )
+        if http.statusCode == 304, let cachedData = cached.data {
+            return try Self.inspectLatestRelease(
+                from: cachedData,
+                includePrereleases: includePrereleases,
+                preferredArchitecture: preferredArchitecture
+            )
+        }
+
+        if (200...299).contains(http.statusCode) {
+            cachedAPIResponse.store(etag: http.value(forHTTPHeaderField: "ETag"), data: data)
+            return try Self.inspectLatestRelease(
+                from: data,
+                includePrereleases: includePrereleases,
+                preferredArchitecture: preferredArchitecture
+            )
+        }
+
+        if http.statusCode == 403 || http.statusCode == 429 {
+            do {
+                return try await fetchLatestReleaseViaWebFallback(
+                    includePrereleases: includePrereleases,
+                    preferredArchitecture: preferredArchitecture
+                )
+            } catch let error as CancellationError {
+                throw error
+            } catch {
+                throw AppUpdateError.httpError(http.statusCode)
+            }
+        }
+
+        throw AppUpdateError.httpError(http.statusCode)
     }
 
     public func downloadAsset(
@@ -379,6 +463,23 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         let raw: RawRelease
         let version: SemanticVersion
         let htmlURL: URL
+        let publishedAtOverride: Date?
+
+        init(raw: RawRelease, version: SemanticVersion, htmlURL: URL, publishedAtOverride: Date? = nil) {
+            self.raw = raw
+            self.version = version
+            self.htmlURL = htmlURL
+            self.publishedAtOverride = publishedAtOverride
+        }
+    }
+
+    struct AtomReleaseEntry: Equatable, Sendable {
+        let tagName: String
+        let version: SemanticVersion
+        let title: String
+        let notes: String
+        let publishedAt: Date?
+        let htmlURL: URL
     }
 
     private static func decodeValidReleases(from data: Data, includePrereleases: Bool) throws -> [CandidateRelease] {
@@ -418,7 +519,7 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         let isoPlain = ISO8601DateFormatter()
         isoPlain.formatOptions = [.withInternetDateTime]
 
-        let publishedDate: Date? = candidate.raw.publishedAt.flatMap {
+        let publishedDate: Date? = candidate.publishedAtOverride ?? candidate.raw.publishedAt.flatMap {
             isoWithFraction.date(from: $0) ?? isoPlain.date(from: $0)
         }
         let rawTitle = (candidate.raw.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -448,6 +549,415 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
             expectedSHA256: expectedHash,
             expectedEd25519Signature: expectedSig
         )
+    }
+
+    // MARK: - Web Fallback (GitHub API rate limit bypass)
+
+    private func fetchLatestReleaseViaWebFallback(
+        includePrereleases: Bool,
+        preferredArchitecture: UpdateArchitecture
+    ) async throws -> AppReleaseLookup {
+        guard let atomURL = URL(string: "https://github.com/\(owner)/\(repo)/releases.atom") else {
+            throw AppUpdateError.invalidResponse
+        }
+        let (atomData, _) = try await fetchTrustedWebData(from: atomURL)
+        let entries = try Self.parseAtomReleases(from: atomData, owner: owner, repo: repo)
+
+        let selected: AtomReleaseEntry
+        let isPrerelease: Bool
+
+        if includePrereleases {
+            guard let top = entries.first else {
+                return .none
+            }
+            selected = top
+            isPrerelease = (top.version.prerelease != nil)
+        } else {
+            guard let latestURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/latest") else {
+                throw AppUpdateError.invalidResponse
+            }
+            let (latestData, latestHTTP) = try await fetchTrustedWebData(from: latestURL)
+            guard let finalURL = latestHTTP.url,
+                  let latestTag = Self.extractReleaseTag(from: finalURL, owner: owner, repo: repo),
+                  let latestVersion = SemanticVersion(latestTag) else {
+                return .none
+            }
+            if let matchingEntry = entries.first(where: { $0.tagName == latestTag }) {
+                selected = matchingEntry
+            } else {
+                let rawHTML = String(decoding: latestData, as: UTF8.self)
+                selected = AtomReleaseEntry(
+                    tagName: latestTag,
+                    version: latestVersion,
+                    title: latestTag,
+                    notes: Self.htmlToPlainText(rawHTML),
+                    publishedAt: nil,
+                    htmlURL: finalURL
+                )
+            }
+            isPrerelease = false
+        }
+
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        let encodedTag = selected.tagName.addingPercentEncoding(withAllowedCharacters: allowed) ?? selected.tagName
+        guard let assetsURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/expanded_assets/\(encodedTag)") else {
+            throw AppUpdateError.invalidResponse
+        }
+
+        let (assetsData, _) = try await fetchTrustedWebData(from: assetsURL)
+        let assetsHTML = String(decoding: assetsData, as: UTF8.self)
+        let rawAssets = Self.parseExpandedAssetsHTML(
+            assetsHTML,
+            owner: owner,
+            repo: repo,
+            tagName: selected.tagName
+        )
+
+        let rawRelease = RawRelease(
+            tagName: selected.tagName,
+            name: selected.title,
+            body: selected.notes,
+            draft: false,
+            prerelease: isPrerelease,
+            publishedAt: nil,
+            htmlURL: selected.htmlURL.absoluteString,
+            assets: rawAssets
+        )
+        let candidate = CandidateRelease(
+            raw: rawRelease,
+            version: selected.version,
+            htmlURL: selected.htmlURL,
+            publishedAtOverride: selected.publishedAt
+        )
+        if let info = Self.makeReleaseInfo(from: candidate, preferredArchitecture: preferredArchitecture) {
+            return .release(info)
+        }
+        return .noCompatibleAsset(
+            tagName: selected.tagName,
+            version: selected.version,
+            htmlURL: selected.htmlURL
+        )
+    }
+
+    private func fetchTrustedWebData(from url: URL) async throws -> (Data, HTTPURLResponse) {
+        guard Self.isAllowedReleaseURL(url) else {
+            throw AppUpdateError.untrustedDownloadURL
+        }
+
+        var request = URLRequest(url: url)
+        request.setValue("Vela-macOS", forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,application/atom+xml,application/xml", forHTTPHeaderField: "Accept")
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if error is CancellationError { throw error }
+            throw AppUpdateError.networkError(error.localizedDescription)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw AppUpdateError.invalidResponse
+        }
+        if let finalURL = http.url, !Self.isAllowedReleaseURL(finalURL) {
+            throw AppUpdateError.untrustedDownloadURL
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw AppUpdateError.httpError(http.statusCode)
+        }
+        return (data, http)
+    }
+
+    static func extractReleaseTag(from url: URL, owner: String, repo: String) -> String? {
+        guard url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com" else {
+            return nil
+        }
+        let parts = url.pathComponents
+        guard parts.count == 6,
+              parts[1].caseInsensitiveCompare(owner) == .orderedSame,
+              parts[2].caseInsensitiveCompare(repo) == .orderedSame,
+              parts[3] == "releases",
+              parts[4] == "tag" else {
+            return nil
+        }
+        let tag = parts[5]
+        guard !tag.isEmpty, tag != ".", tag != ".." else {
+            return nil
+        }
+        return tag
+    }
+
+    static func parseAtomReleases(
+        from data: Data,
+        owner: String,
+        repo: String
+    ) throws -> [AtomReleaseEntry] {
+        let delegate = AtomFeedXMLDelegate(owner: owner, repo: repo)
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.shouldProcessNamespaces = false
+        guard parser.parse() else {
+            throw AppUpdateError.invalidResponse
+        }
+        return delegate.entries.sorted { $0.version > $1.version }
+    }
+
+    static func parseExpandedAssetsHTML(
+        _ html: String,
+        owner: String,
+        repo: String,
+        tagName: String
+    ) -> [RawAsset] {
+        var results: [RawAsset] = []
+        var seenURLs: Set<String> = []
+
+        if let liRegex = try? NSRegularExpression(
+            pattern: "<li\\b[^>]*>[\\s\\S]*?</li>",
+            options: [.caseInsensitive]
+        ) {
+            let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)
+            for match in liRegex.matches(in: html, range: fullRange) {
+                guard let blockRange = Range(match.range, in: html) else { continue }
+                let block = String(html[blockRange])
+                let anchors = extractReleaseAssetLinks(from: block, owner: owner, repo: repo, tagName: tagName)
+                guard !anchors.isEmpty else { continue }
+
+                let digest = anchors.count == 1 ? extractUniqueSHA256Digest(from: block) : nil
+                let sizeBytes = anchors.count == 1 ? parseApproximateAssetSize(from: block) : 0
+
+                for anchor in anchors where seenURLs.insert(anchor.urlString).inserted {
+                    results.append(
+                        RawAsset(
+                            name: anchor.filename,
+                            size: sizeBytes,
+                            browserDownloadURL: anchor.urlString,
+                            digest: digest
+                        )
+                    )
+                }
+            }
+        }
+
+        if results.isEmpty {
+            let anchors = extractReleaseAssetLinks(from: html, owner: owner, repo: repo, tagName: tagName)
+            for anchor in anchors where seenURLs.insert(anchor.urlString).inserted {
+                results.append(
+                    RawAsset(
+                        name: anchor.filename,
+                        size: 0,
+                        browserDownloadURL: anchor.urlString,
+                        digest: nil
+                    )
+                )
+            }
+        }
+
+        return results
+    }
+
+    private static func extractReleaseAssetLinks(
+        from html: String,
+        owner: String,
+        repo: String,
+        tagName: String
+    ) -> [(filename: String, urlString: String)] {
+        guard let hrefRegex = try? NSRegularExpression(
+            pattern: "<a\\b[^>]*href=(?:\"([^\"]+)\"|'([^']+)')",
+            options: [.caseInsensitive]
+        ),
+        let baseURL = URL(string: "https://github.com") else {
+            return []
+        }
+
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        var links: [(filename: String, urlString: String)] = []
+        var seenInBlock: Set<String> = []
+
+        for match in hrefRegex.matches(in: html, range: range) {
+            let hrefRange: NSRange
+            if match.range(at: 1).location != NSNotFound {
+                hrefRange = match.range(at: 1)
+            } else if match.range(at: 2).location != NSNotFound {
+                hrefRange = match.range(at: 2)
+            } else {
+                continue
+            }
+            guard let swiftRange = Range(hrefRange, in: html) else { continue }
+            let rawHref = decodeHTMLEntities(String(html[swiftRange])).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawHref.isEmpty,
+                  let resolvedURL = URL(string: rawHref, relativeTo: baseURL)?.absoluteURL,
+                  resolvedURL.scheme?.lowercased() == "https",
+                  resolvedURL.host?.lowercased() == "github.com" else {
+                continue
+            }
+
+            let parts = resolvedURL.pathComponents
+            guard parts.count == 7,
+                  parts[1].caseInsensitiveCompare(owner) == .orderedSame,
+                  parts[2].caseInsensitiveCompare(repo) == .orderedSame,
+                  parts[3] == "releases",
+                  parts[4] == "download",
+                  parts[5] == tagName else {
+                continue
+            }
+
+            let filename = parts[6]
+            guard !filename.isEmpty, filename != ".", filename != ".." else {
+                continue
+            }
+
+            let urlString = resolvedURL.absoluteString
+            if seenInBlock.insert(urlString).inserted {
+                links.append((filename: filename, urlString: urlString))
+            }
+        }
+
+        return links
+    }
+
+    private static func extractUniqueSHA256Digest(from htmlBlock: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+            pattern: "sha256:([0-9a-fA-F]{64})",
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+        let range = NSRange(htmlBlock.startIndex..<htmlBlock.endIndex, in: htmlBlock)
+        var uniqueHashes: Set<String> = []
+        for match in regex.matches(in: htmlBlock, range: range) {
+            if match.numberOfRanges > 1,
+               let capture = Range(match.range(at: 1), in: htmlBlock) {
+                uniqueHashes.insert(String(htmlBlock[capture]).lowercased())
+            }
+        }
+        guard uniqueHashes.count == 1, let hash = uniqueHashes.first else {
+            return nil
+        }
+        return "sha256:\(hash)"
+    }
+
+    private static func parseApproximateAssetSize(from htmlBlock: String) -> Int64 {
+        guard let regex = try? NSRegularExpression(
+            pattern: ">\\s*(\\d+(?:\\.\\d+)?)\\s*(Bytes|B|KiB|KB|MiB|MB|GiB|GB)\\s*<",
+            options: [.caseInsensitive]
+        ) else {
+            return 0
+        }
+        let range = NSRange(htmlBlock.startIndex..<htmlBlock.endIndex, in: htmlBlock)
+        guard let match = regex.firstMatch(in: htmlBlock, range: range),
+              match.numberOfRanges >= 3,
+              let numRange = Range(match.range(at: 1), in: htmlBlock),
+              let unitRange = Range(match.range(at: 2), in: htmlBlock),
+              let value = Double(htmlBlock[numRange]),
+              value.isFinite, value > 0 else {
+            return 0
+        }
+
+        let unit = htmlBlock[unitRange].lowercased()
+        let multiplier: Double
+        switch unit {
+        case "bytes", "b":
+            multiplier = 1
+        case "kb", "kib":
+            multiplier = 1024
+        case "mb", "mib":
+            multiplier = 1024 * 1024
+        case "gb", "gib":
+            multiplier = 1024 * 1024 * 1024
+        default:
+            return 0
+        }
+        let total = (value * multiplier).rounded()
+        guard total > 0, total < Double(Int64.max) else { return 0 }
+        return Int64(total)
+    }
+
+    static func htmlToPlainText(_ html: String) -> String {
+        var text = html
+        if let stripped = try? NSRegularExpression(
+            pattern: "<(?:script|style)\\b[^>]*>[\\s\\S]*?</(?:script|style)>",
+            options: [.caseInsensitive]
+        ) {
+            text = stripped.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "")
+        }
+        if let brRegex = try? NSRegularExpression(pattern: "<br\\s*/?>", options: [.caseInsensitive]) {
+            text = brRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "\n")
+        }
+        if let liOpenRegex = try? NSRegularExpression(pattern: "<li\\b[^>]*>", options: [.caseInsensitive]) {
+            text = liOpenRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "\n• ")
+        }
+        if let blockCloseRegex = try? NSRegularExpression(
+            pattern: "</(?:p|div|li|ul|ol|h[1-6]|tr|blockquote|pre)>",
+            options: [.caseInsensitive]
+        ) {
+            text = blockCloseRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "\n")
+        }
+        if let tagRegex = try? NSRegularExpression(pattern: "<[^>]+>") {
+            text = tagRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "")
+        }
+
+        text = decodeHTMLEntities(text)
+
+        let rawLines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        let normalizedLines = rawLines.map { line -> String in
+            let collapsed = line.replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
+            return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let joined = normalizedLines.joined(separator: "\n")
+        let collapsedNewlines = joined.replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
+        return collapsedNewlines.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodeHTMLEntities(_ text: String) -> String {
+        guard text.contains("&"),
+              let regex = try? NSRegularExpression(pattern: "&(?:#([0-9]+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));") else {
+            return text
+        }
+        let nsString = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsString.length))
+        guard !matches.isEmpty else { return text }
+
+        let result = NSMutableString()
+        var cursor = 0
+        for match in matches {
+            if match.range.location > cursor {
+                result.append(nsString.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
+            }
+            var replacement: String?
+            if match.range(at: 1).location != NSNotFound {
+                let digits = nsString.substring(with: match.range(at: 1))
+                if let code = UInt32(digits), let scalar = UnicodeScalar(code) {
+                    replacement = String(scalar)
+                }
+            } else if match.range(at: 2).location != NSNotFound {
+                let hex = nsString.substring(with: match.range(at: 2))
+                if let code = UInt32(hex, radix: 16), let scalar = UnicodeScalar(code) {
+                    replacement = String(scalar)
+                }
+            } else if match.range(at: 3).location != NSNotFound {
+                switch nsString.substring(with: match.range(at: 3)).lowercased() {
+                case "amp": replacement = "&"
+                case "lt": replacement = "<"
+                case "gt": replacement = ">"
+                case "quot": replacement = "\""
+                case "apos": replacement = "'"
+                case "nbsp": replacement = " "
+                default: replacement = nil
+                }
+            }
+            result.append(replacement ?? nsString.substring(with: match.range))
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < nsString.length {
+            result.append(nsString.substring(from: cursor))
+        }
+        return result as String
     }
 
     public static func isAllowedReleaseURL(_ url: URL) -> Bool {
@@ -726,7 +1236,7 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         }
     }
 
-    private struct RawAsset: Decodable {
+    struct RawAsset: Decodable {
         let name: String
         let size: Int64
         let browserDownloadURL: String
@@ -738,6 +1248,139 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
             case browserDownloadURL = "browser_download_url"
             case digest
         }
+    }
+}
+
+private final class AtomFeedXMLDelegate: NSObject, XMLParserDelegate {
+    private let owner: String
+    private let repo: String
+
+    private(set) var entries: [GitHubReleaseUpdateClient.AtomReleaseEntry] = []
+
+    private var insideEntry = false
+    private var elementDepthInsideEntry = 0
+    private var activeField = ""
+    private var titleBuffer = ""
+    private var updatedBuffer = ""
+    private var contentBuffer = ""
+    private var alternateLinkURL: URL?
+
+    private let isoWithFraction: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fmt
+    }()
+
+    private let isoPlain: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        return fmt
+    }()
+
+    init(owner: String, repo: String) {
+        self.owner = owner
+        self.repo = repo
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        if elementName == "entry" {
+            insideEntry = true
+            elementDepthInsideEntry = 0
+            activeField = ""
+            titleBuffer = ""
+            updatedBuffer = ""
+            contentBuffer = ""
+            alternateLinkURL = nil
+            return
+        }
+
+        guard insideEntry else { return }
+        elementDepthInsideEntry += 1
+
+        if elementDepthInsideEntry == 1 {
+            if elementName == "link",
+               let href = attributeDict["href"],
+               (attributeDict["rel"] == nil || attributeDict["rel"] == "alternate"),
+               let baseURL = URL(string: "https://github.com"),
+               let resolved = URL(string: href, relativeTo: baseURL)?.absoluteURL {
+                alternateLinkURL = resolved
+            } else if elementName == "title" || elementName == "updated" || elementName == "content" {
+                activeField = elementName
+            } else {
+                activeField = ""
+            }
+        } else {
+            activeField = ""
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        appendActiveFieldText(string)
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if let string = String(data: CDATABlock, encoding: .utf8) {
+            appendActiveFieldText(string)
+        }
+    }
+
+    private func appendActiveFieldText(_ string: String) {
+        guard insideEntry else { return }
+        switch activeField {
+        case "title":
+            titleBuffer += string
+        case "updated":
+            updatedBuffer += string
+        case "content":
+            contentBuffer += string
+        default:
+            break
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        guard insideEntry else { return }
+
+        if elementName == "entry" && elementDepthInsideEntry == 0 {
+            if let htmlURL = alternateLinkURL,
+               let tagName = GitHubReleaseUpdateClient.extractReleaseTag(from: htmlURL, owner: owner, repo: repo),
+               let version = SemanticVersion(tagName) {
+                let rawTitle = titleBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = rawTitle.isEmpty ? tagName : rawTitle
+                let updatedString = updatedBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                let publishedAt = isoWithFraction.date(from: updatedString) ?? isoPlain.date(from: updatedString)
+                let plainNotes = GitHubReleaseUpdateClient.htmlToPlainText(contentBuffer)
+                entries.append(
+                    GitHubReleaseUpdateClient.AtomReleaseEntry(
+                        tagName: tagName,
+                        version: version,
+                        title: title,
+                        notes: plainNotes,
+                        publishedAt: publishedAt,
+                        htmlURL: htmlURL
+                    )
+                )
+            }
+            insideEntry = false
+            activeField = ""
+            return
+        }
+
+        if elementDepthInsideEntry == 1 {
+            activeField = ""
+        }
+        elementDepthInsideEntry = max(0, elementDepthInsideEntry - 1)
     }
 }
 
