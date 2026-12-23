@@ -6,6 +6,20 @@ public enum InnerTubeParsers {
 
     public static func parseFeed(data: Data, allowShelfSections: Bool) throws -> FeedPage {
         let root = try JSONNode.parse(data: data)
+        let rootDict = root.dictionary
+        guard !rootDict.isEmpty, rootDict["error"] == nil else {
+            throw InnerTubeError.invalidResponse
+        }
+
+        let hasErrorAlert = root["alerts"]?.array.contains { alert in
+            let type = alert["alertRenderer"]?["type"]?.string
+                ?? alert["alertWithButtonRenderer"]?["type"]?.string
+            return type?.uppercased() == "ERROR"
+        } == true
+        guard !hasErrorAlert else {
+            throw InnerTubeError.invalidResponse
+        }
+
         var items: [VideoItem] = []
         var continuation: String?
 
@@ -14,10 +28,54 @@ public enum InnerTubeParsers {
             walkFeedNode(node, allowShelfSections: allowShelfSections, items: &items, continuation: &continuation)
         }
 
+        let filtered = ContentFilter.filterVideos(items)
+        if filtered.isEmpty && continuation == nil {
+            guard Self.hasConfirmedFeedEnvelope(in: root, rootDict: rootDict) else {
+                throw InnerTubeError.invalidResponse
+            }
+        }
+
         return FeedPage(
-            items: ContentFilter.filterVideos(items),
+            items: filtered,
             continuation: continuation
         )
+    }
+
+    private static func hasConfirmedFeedEnvelope(in root: JSONNode, rootDict: [String: JSONNode]) -> Bool {
+        if let browseTabs = root["contents"]?["twoColumnBrowseResultsRenderer"]?["tabs"]?.array,
+           browseTabs.contains(where: { $0["tabRenderer"]?["content"] != nil }) {
+            return true
+        }
+        if let singleTabs = root["contents"]?["singleColumnBrowseResultsRenderer"]?["tabs"]?.array,
+           singleTabs.contains(where: { $0["tabRenderer"]?["content"] != nil }) {
+            return true
+        }
+        if root["contents"]?["twoColumnSearchResultsRenderer"]?["primaryContents"] != nil {
+            return true
+        }
+        if rootDict["onResponseReceivedActions"] != nil
+            || rootDict["onResponseReceivedCommands"] != nil
+            || rootDict["onResponseReceivedEndpoints"] != nil
+            || rootDict["items"] != nil
+            || rootDict["topbar"] != nil {
+            return true
+        }
+        if let contentsDict = root["contents"]?.dictionary {
+            let directContainers: Set<String> = [
+                "sectionListRenderer",
+                "richGridRenderer",
+                "playlistVideoListRenderer",
+                "itemSectionRenderer",
+                "gridRenderer",
+                "shelfRenderer",
+                "tabbedSearchResultsRenderer",
+                "messageRenderer"
+            ]
+            if !Set(contentsDict.keys).isDisjoint(with: directContainers) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func initialFeedRoots(from root: JSONNode) -> [JSONNode] {
@@ -635,6 +693,9 @@ public enum InnerTubeParsers {
 
     public static func parseWatchDetails(videoId: String, data: Data) throws -> WatchDetails {
         let root = try JSONNode.parse(data: data)
+        guard root["error"] == nil else {
+            throw InnerTubeError.invalidResponse
+        }
 
         // Intentionally inspect ONLY `results.results.contents` and NEVER `secondaryResults`.
         let contents = root["contents"]?["twoColumnWatchNextResults"]?["results"]?["results"]?["contents"]?.array ?? []
@@ -643,32 +704,22 @@ public enum InnerTubeParsers {
         var viewsText: String?
         var publishedText: String?
         var likeCountText: String?
-        var isLiked = false
-        var isSavedToWatchLater: Bool? = nil
+        var buttonIsLiked: Bool?
+        var buttonIsSavedToWatchLater: Bool?
 
         var channelName = ""
         var channelId: String?
         var channelAvatarURL: URL?
         var subscriberCountText: String?
-        var isSubscribed = false
+        var buttonIsSubscribed: Bool?
         var descriptionText = ""
+
+        var likeEntityKeys: Set<String> = []
+        var subscribeEntityKeys: Set<String> = []
+        var watchLaterEntityKeys: Set<String> = []
 
         var commentsCountText: String?
         var commentsContinuation: String?
-
-        // Check entity mutations for live like/subscribe/watch-later states
-        let mutations = root["frameworkUpdates"]?["entityBatchUpdate"]?["mutations"]?.array ?? []
-        for mutation in mutations {
-            if let likeStatus = mutation["payload"]?["likeStatusEntity"]?["likeStatus"]?.string {
-                isLiked = (likeStatus == "LIKE")
-            }
-            if let subState = mutation["payload"]?["subscriptionStateEntity"]?["subscribed"]?.bool {
-                isSubscribed = subState
-            }
-            if let savedWL = mutation["payload"]?["watchLaterStatusEntity"]?["isSaved"]?.bool {
-                isSavedToWatchLater = savedWL
-            }
-        }
 
         for item in contents {
             if let primary = item["videoPrimaryInfoRenderer"] {
@@ -686,27 +737,48 @@ public enum InnerTubeParsers {
 
                     for button in topButtons {
                         if let segVM = button["segmentedLikeDislikeButtonViewModel"] {
+                            for keyNode in segVM.collectAll(key: "likeStatusEntityKey") {
+                                if let key = keyNode.string, !key.isEmpty {
+                                    likeEntityKeys.insert(key)
+                                }
+                            }
+                            for entityNode in segVM.collectAll(key: "likeStatusEntity") {
+                                if let key = entityNode["key"]?.string, !key.isEmpty {
+                                    likeEntityKeys.insert(key)
+                                }
+                            }
                             let toggleVM = segVM["likeButtonViewModel"]?["likeButtonViewModel"]?["toggleButtonViewModel"]?["toggleButtonViewModel"]
                             let count = toggleVM?["defaultButtonViewModel"]?["buttonViewModel"]?["title"]?.string
                             if let count, !count.isEmpty {
                                 likeCountText = count
                             }
                             if let toggled = toggleVM?["isTogglingDisabled"]?.bool, toggled == false,
-                               segVM["likeButtonViewModel"]?["likeButtonViewModel"]?["likeStatusEntity"]?["likeStatus"]?.string == "LIKE" {
-                                isLiked = true
+                               let status = segVM["likeButtonViewModel"]?["likeButtonViewModel"]?["likeStatusEntity"]?["likeStatus"]?.string {
+                                if status == "LIKE" {
+                                    buttonIsLiked = true
+                                } else if status == "DISLIKE" || status == "INDIFFERENT" {
+                                    buttonIsLiked = false
+                                }
                             }
                         } else if let segLegacy = button["segmentedLikeDislikeButtonRenderer"] {
                             let toggle = segLegacy["likeButton"]?["toggleButtonRenderer"]
                             likeCountText = toggle?["defaultText"]?.textValue() ?? likeCountText
                             if let toggled = toggle?["isToggled"]?.bool {
-                                isLiked = toggled
+                                buttonIsLiked = toggled
                             }
                         }
                     }
 
                     for node in topButtons + flexItems + menuItems {
+                        for keyName in ["watchLaterStatusEntityKey", "statusEntityKey"] {
+                            for keyNode in node.collectAll(key: keyName) {
+                                if let key = keyNode.string, !key.isEmpty {
+                                    watchLaterEntityKeys.insert(key)
+                                }
+                            }
+                        }
                         if let parsedWL = parseWatchLaterState(from: node) {
-                            isSavedToWatchLater = parsedWL
+                            buttonIsSavedToWatchLater = parsedWL
                         }
                     }
                 }
@@ -716,11 +788,23 @@ public enum InnerTubeParsers {
                 let owner = secondary["owner"]?["videoOwnerRenderer"]
                 channelName = owner?["title"]?.textValue() ?? channelName
                 channelId = owner?["navigationEndpoint"]?["browseEndpoint"]?["browseId"]?.string ?? channelId
+                if channelId == nil {
+                    channelId = secondary["subscribeButton"]?["subscribeButtonRenderer"]?["channelId"]?.string
+                }
                 channelAvatarURL = owner?["thumbnail"]?.firstURL(preferringMaxWidth: 160) ?? channelAvatarURL
                 subscriberCountText = owner?["subscriberCountText"]?.textValue() ?? subscriberCountText
 
-                if let subBool = secondary["subscribeButton"]?["subscribeButtonRenderer"]?["subscribed"]?.bool {
-                    isSubscribed = subBool
+                if let subscribeButton = secondary["subscribeButton"] {
+                    for keyName in ["subscriptionStateEntityKey", "stateEntityStoreKey"] {
+                        for keyNode in subscribeButton.collectAll(key: keyName) {
+                            if let key = keyNode.string, !key.isEmpty {
+                                subscribeEntityKeys.insert(key)
+                            }
+                        }
+                    }
+                    if let subBool = subscribeButton["subscribeButtonRenderer"]?["subscribed"]?.bool {
+                        buttonIsSubscribed = subBool
+                    }
                 }
 
                 if let attrDesc = secondary["attributedDescription"]?["content"]?.string {
@@ -745,6 +829,101 @@ public enum InnerTubeParsers {
                 }
             }
         }
+
+        struct EntityStatusCandidate {
+            let entityKey: String?
+            let targetId: String?
+            let value: Bool
+        }
+
+        func resolveEntityStatus(
+            candidates: [EntityStatusCandidate],
+            expectedKeys: Set<String>,
+            expectedTargetId: String?
+        ) -> Bool? {
+            if !expectedKeys.isEmpty {
+                let keyMatches = candidates.filter { candidate in
+                    guard let key = candidate.entityKey, expectedKeys.contains(key) else {
+                        return false
+                    }
+                    if let expectedTargetId, !expectedTargetId.isEmpty, let targetId = candidate.targetId {
+                        return targetId == expectedTargetId
+                    }
+                    return true
+                }
+                if let match = keyMatches.last {
+                    return match.value
+                }
+            }
+
+            if let expectedTargetId, !expectedTargetId.isEmpty {
+                if let idMatch = candidates.last(where: { $0.targetId == expectedTargetId }) {
+                    return idMatch.value
+                }
+            }
+
+            if expectedKeys.isEmpty,
+               candidates.count == 1,
+               let single = candidates.first,
+               single.targetId == nil {
+                return single.value
+            }
+
+            return nil
+        }
+
+        let mutations = root["frameworkUpdates"]?["entityBatchUpdate"]?["mutations"]?.array ?? []
+        var likeCandidates: [EntityStatusCandidate] = []
+        var subscribeCandidates: [EntityStatusCandidate] = []
+        var watchLaterCandidates: [EntityStatusCandidate] = []
+
+        for mutation in mutations {
+            let mutationKey = mutation["entityKey"]?.string
+            if let likeEntity = mutation["payload"]?["likeStatusEntity"],
+               let likeStatus = likeEntity["likeStatus"]?.string {
+                likeCandidates.append(EntityStatusCandidate(
+                    entityKey: mutationKey ?? likeEntity["key"]?.string,
+                    targetId: likeEntity["videoId"]?.string,
+                    value: (likeStatus == "LIKE")
+                ))
+            }
+            if let subEntity = mutation["payload"]?["subscriptionStateEntity"],
+               let subState = subEntity["subscribed"]?.bool {
+                subscribeCandidates.append(EntityStatusCandidate(
+                    entityKey: mutationKey ?? subEntity["key"]?.string,
+                    targetId: subEntity["channelId"]?.string,
+                    value: subState
+                ))
+            }
+            if let wlEntity = mutation["payload"]?["watchLaterStatusEntity"],
+               let savedWL = wlEntity["isSaved"]?.bool {
+                watchLaterCandidates.append(EntityStatusCandidate(
+                    entityKey: mutationKey ?? wlEntity["key"]?.string,
+                    targetId: wlEntity["videoId"]?.string,
+                    value: savedWL
+                ))
+            }
+        }
+
+        let resolvedLike = resolveEntityStatus(
+            candidates: likeCandidates,
+            expectedKeys: likeEntityKeys,
+            expectedTargetId: videoId
+        )
+        let resolvedSubscribed = resolveEntityStatus(
+            candidates: subscribeCandidates,
+            expectedKeys: subscribeEntityKeys,
+            expectedTargetId: channelId
+        )
+        let resolvedWatchLater = resolveEntityStatus(
+            candidates: watchLaterCandidates,
+            expectedKeys: watchLaterEntityKeys,
+            expectedTargetId: videoId
+        )
+
+        let isLiked = resolvedLike ?? buttonIsLiked ?? false
+        let isSubscribed = resolvedSubscribed ?? buttonIsSubscribed ?? false
+        let isSavedToWatchLater = resolvedWatchLater ?? buttonIsSavedToWatchLater
 
         if commentsContinuation == nil, let panels = root["engagementPanels"]?.array {
             for panel in panels {

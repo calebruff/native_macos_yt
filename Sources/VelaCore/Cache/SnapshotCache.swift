@@ -33,6 +33,19 @@ public actor SnapshotCache {
         return try? decoder.decode(T.self, from: data)
     }
 
+    @discardableResult
+    public func update<T: Codable & Sendable>(
+        _ type: T.Type,
+        key: String,
+        namespace: String? = nil,
+        transform: @Sendable (T?) -> T
+    ) -> T {
+        let current = load(type, key: key, namespace: namespace)
+        let updated = transform(current)
+        save(updated, key: key, namespace: namespace)
+        return updated
+    }
+
     public func clear(namespace: String) {
         guard !namespace.isEmpty else { return }
         let targetDir = targetDirectory(for: namespace)

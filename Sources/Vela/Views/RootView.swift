@@ -95,10 +95,15 @@ struct RootView: View {
                 appState.playerEngine.stop()
             }
         }
-        .sheet(isPresented: Binding(
-            get: { appState.auth.isShowingLoginSheet },
-            set: { appState.auth.isShowingLoginSheet = $0 }
-        )) {
+        .sheet(
+            isPresented: Binding(
+                get: { appState.auth.isShowingLoginSheet },
+                set: { appState.auth.isShowingLoginSheet = $0 }
+            ),
+            onDismiss: {
+                Task { await appState.syncSessionCookiesIfNeeded() }
+            }
+        ) {
             GoogleSignInSheet(authManager: appState.auth) {
                 Task { await appState.onAuthenticated() }
             }

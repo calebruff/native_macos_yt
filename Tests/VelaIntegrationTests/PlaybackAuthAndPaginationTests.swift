@@ -939,4 +939,104 @@ struct PlaybackAuthAndPaginationTests {
         ctx.evaluateScript("panelRect = { left: 320, top: 90, right: 570, bottom: 310, width: 250, height: 220 }; popupVisible = false;")
         #expect(syncAndLastRects().isEmpty)
     }
+
+    @Test("Fallback ad skipper does not resume playback when paused or page superseded")
+    func adBlockFallbackDoesNotResumeWhenPausedOrSuperseded() throws {
+        func makeAdContext() throws -> JSContext {
+            let ctx = try #require(JSContext())
+            ctx.exceptionHandler = { _, exception in
+                Issue.record("Unexpected JS exception in adBlockFallback test: \(String(describing: exception))")
+            }
+            ctx.evaluateScript("""
+            var window = this, ad = false, starts = 0, stops = 0, events = [], hooks = {}, ticks = {};
+            var location = { protocol: 'https:', hostname: 'www.youtube.com', pathname: '/watch', search: '?v=AAA12345678' };
+            var webkit = { messageHandlers: { velaPlayer: { postMessage: function(m) { events.push(m); } } } };
+            function setTimeout(fn, ms) { return 1; }
+            function setInterval(fn, ms) { ticks[ms] = fn; return ms; }
+            function clearInterval(ms) { delete ticks[ms]; }
+            function addEventListener() {}
+            function dispatchEvent() {}
+            function Event() {}
+            function MutationObserver(fn) { this.observe = function() {}; }
+            var vid = {
+              currentTime: 13, duration: 120, muted: false, playbackRate: 1.5, paused: false, ended: false, seeking: false, readyState: 4,
+              dataset: {},
+              play: function() { starts++; this.paused = false; return Promise.resolve(); },
+              pause: function() { stops++; this.paused = true; },
+              addEventListener: function(k, fn) { hooks[k] = fn; }
+            };
+            var player = {
+              classList: { contains: function(name) { return ad && name === 'ad-showing'; } },
+              querySelector: function() { return vid; },
+              getVideoData: function() { return { video_id: 'AAA12345678', title: 'Demo', author: 'Author' }; }
+            };
+            var document = {
+              documentElement: {}, readyState: 'complete',
+              addEventListener: function() {},
+              querySelectorAll: function() { return []; },
+              querySelector: function(s) { return s.indexOf('video') >= 0 ? vid : null; },
+              getElementById: function(k) { return k === 'movie_player' ? player : {}; }
+            };
+            """)
+            ctx.evaluateScript(YouTubeAdBlockRules.adBlockUserScript)
+            ctx.evaluateScript(YouTubeEmbedPlayerEngine.playerBridgeUserScript)
+            try #require(ctx.evaluateScript("typeof ticks[250] === 'function' && typeof velaPause === 'function' && typeof hooks.pause === 'function'")?.toBool() == true)
+            return ctx
+        }
+
+        let pausedCtx = try makeAdContext()
+        pausedCtx.evaluateScript("ad = true; vid.duration = 15; vid.currentTime = 1; ticks[250](); velaPause(); hooks.pause();")
+        #expect(pausedCtx.evaluateScript("vid.paused && vid.muted && starts === 0 && stops === 1")?.toBool() == true)
+        pausedCtx.evaluateScript("ad = false; vid.duration = 120; vid.currentTime = 13; ticks[250]();")
+        #expect(pausedCtx.evaluateScript("vid.playbackRate === 1.5 && !vid.muted")?.toBool() == true)
+        #expect(pausedCtx.evaluateScript("vid.paused")?.toBool() == true)
+        #expect(pausedCtx.evaluateScript("starts")?.toInt32() == 0)
+
+        let supersededCtx = try makeAdContext()
+        supersededCtx.evaluateScript("ad = true; ticks[250](); window.__velaPageSuperseded = true; velaStop(); hooks.pause(); ad = false; ticks[250]();")
+        #expect(supersededCtx.evaluateScript("vid.paused && starts === 0")?.toBool() == true)
+    }
+
+    @Test("Navigation failures before and after didCommit transition player engine to error while cancelled loads are ignored", arguments: [false, true])
+    func navigationFailuresBeforeAndAfterCommitTransitionToError(afterCommit: Bool) throws {
+        @MainActor
+        final class OfflineNavigationDelegate: NSObject, WKNavigationDelegate {
+            func webView(
+                _ webView: WKWebView,
+                decidePolicyFor navigationAction: WKNavigationAction,
+                decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+            ) {
+                decisionHandler(.cancel)
+            }
+        }
+
+        let guardDelegate = OfflineNavigationDelegate()
+        let engine = YouTubeEmbedPlayerEngine()
+        engine.setAdBlockEnabled(false)
+        let view = engine.webView
+        view.navigationDelegate = guardDelegate
+        defer {
+            engine.stop()
+            view.stopLoading()
+            withExtendedLifetime(guardDelegate) {}
+        }
+
+        engine.load(videoId: "AAA12345678", title: "Offline Test", channelName: "Channel")
+        let nav = try #require(Mirror(reflecting: engine).children.first(where: { $0.label == "pendingNavigation" })?.value as? WKNavigation)
+        #expect(engine.state == .loading)
+
+        if afterCommit {
+            engine.webView(view, didCommit: nav)
+        }
+        engine.webView(view, didFail: nav, withError: URLError(.notConnectedToInternet))
+        if case .error = engine.state {} else {
+            Issue.record("Expected .error after navigation failure, got \(engine.state)")
+        }
+
+        // Cancelled navigation errors must not enter .error.
+        engine.load(videoId: "AAA12345678", title: "Cancelled Test", channelName: "Channel")
+        let cancelNav = try #require(Mirror(reflecting: engine).children.first(where: { $0.label == "pendingNavigation" })?.value as? WKNavigation)
+        engine.webView(view, didFailProvisionalNavigation: cancelNav, withError: URLError(.cancelled))
+        #expect(engine.state == .loading)
+    }
 }

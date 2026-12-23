@@ -16,6 +16,8 @@ private enum MockFailure: Error, LocalizedError {
 actor MockInnerTubeService: InnerTubeService {
     var homeHandler: (@Sendable (String?) async throws -> FeedPage)?
     var subscriptionsHandler: (@Sendable (String?) async throws -> FeedPage)?
+    var channelVideosHandler: (@Sendable (String, String?) async throws -> FeedPage)?
+    var historyHandler: (@Sendable (String?) async throws -> FeedPage)?
     var channelsHandler: (@Sendable () async throws -> [ChannelSummary])?
     var playlistsHandler: (@Sendable () async throws -> [PlaylistSummary])?
     var accountHandler: (@Sendable () async throws -> AccountInfo)?
@@ -40,6 +42,14 @@ actor MockInnerTubeService: InnerTubeService {
 
     func setHomeHandler(_ handler: (@Sendable (String?) async throws -> FeedPage)?) {
         homeHandler = handler
+    }
+
+    func setChannelVideosHandler(_ handler: (@Sendable (String, String?) async throws -> FeedPage)?) {
+        channelVideosHandler = handler
+    }
+
+    func setHistoryHandler(_ handler: (@Sendable (String?) async throws -> FeedPage)?) {
+        historyHandler = handler
     }
 
     func setAccountHandler(_ handler: (@Sendable () async throws -> AccountInfo)?) {
@@ -119,11 +129,17 @@ actor MockInnerTubeService: InnerTubeService {
     }
 
     func fetchChannelVideos(channelId: String, continuation: String?) async throws -> FeedPage {
-        FeedPage(items: [])
+        if let channelVideosHandler {
+            return try await channelVideosHandler(channelId, continuation)
+        }
+        return FeedPage(items: [])
     }
 
     func fetchHistory(continuation: String?) async throws -> FeedPage {
-        FeedPage(items: [])
+        if let historyHandler {
+            return try await historyHandler(continuation)
+        }
+        return FeedPage(items: [])
     }
 
     func fetchPlaylist(playlistId: String, continuation: String?) async throws -> FeedPage {

@@ -18,8 +18,11 @@ public protocol InnerTubeService: Sendable {
     func fetchWatchDetails(videoId: String) async throws -> WatchDetails
     func fetchComments(continuation: String) async throws -> CommentsPage
     func setLikeStatus(videoId: String, liked: Bool) async throws
+    func setLikeStatus(videoId: String, liked: Bool, expectedSessionNamespace: String?) async throws
     func editWatchLater(videoId: String, add: Bool) async throws
+    func editWatchLater(videoId: String, add: Bool, expectedSessionNamespace: String?) async throws
     func setSubscription(channelId: String, subscribe: Bool) async throws
+    func setSubscription(channelId: String, subscribe: Bool, expectedSessionNamespace: String?) async throws
 }
 
 public extension InnerTubeService {
@@ -51,5 +54,17 @@ public extension InnerTubeService {
 
     func searchVideos(query: String) async throws -> FeedPage {
         try await searchVideos(query: query, continuation: nil)
+    }
+
+    func setLikeStatus(videoId: String, liked: Bool, expectedSessionNamespace: String?) async throws {
+        try await setLikeStatus(videoId: videoId, liked: liked)
+    }
+
+    func editWatchLater(videoId: String, add: Bool, expectedSessionNamespace: String?) async throws {
+        try await editWatchLater(videoId: videoId, add: add)
+    }
+
+    func setSubscription(channelId: String, subscribe: Bool, expectedSessionNamespace: String?) async throws {
+        try await setSubscription(channelId: channelId, subscribe: subscribe)
     }
 }

@@ -59,6 +59,9 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     private var pendingNavigation: WKNavigation?
 
     @ObservationIgnored
+    private var activeNavigation: WKNavigation?
+
+    @ObservationIgnored
     private var pendingReloadTask: Task<Void, Never>?
 
     @ObservationIgnored
@@ -328,9 +331,13 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     private func performNavigation(_ request: URLRequest) {
         let wv = playerWebView
         wv.scrollableMenuRects = []
+        pendingNavigation = nil
+        activeNavigation = nil
         wv.evaluateJavaScript("window.__velaPageSuperseded = true; window.velaStop && window.velaStop();", completionHandler: nil)
         wv.stopLoading()
-        pendingNavigation = wv.load(request)
+        let nav = wv.load(request)
+        pendingNavigation = nav
+        activeNavigation = nav
     }
 
     private func loadDirectWatchRequest(
@@ -586,6 +593,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         pendingReloadTask?.cancel()
         pendingReloadTask = nil
         pendingNavigation = nil
+        activeNavigation = nil
         if isPictureInPictureActive {
             isPictureInPictureActive = false
             _webView?.isInPictureInPicture = false
@@ -846,23 +854,41 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         if pendingNavigation === navigation {
             pendingNavigation = nil
         }
+        if activeNavigation == nil && currentVideoId != nil {
+            activeNavigation = navigation
+        }
     }
 
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
-        if pendingNavigation === navigation {
-            pendingNavigation = nil
-        }
+        handleNavigationFailure(navigation, error: error)
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        handleNavigationFailure(navigation, error: error)
+    }
+
+    private func handleNavigationFailure(_ navigation: WKNavigation?, error: any Error) {
         if pendingNavigation === navigation {
             pendingNavigation = nil
         }
+        guard let navigation, activeNavigation === navigation else {
+            return
+        }
+        activeNavigation = nil
+        guard currentVideoId != nil else { return }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
+        state = .error(error.localizedDescription)
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if pendingNavigation === navigation {
             pendingNavigation = nil
+        }
+        if activeNavigation === navigation {
+            activeNavigation = nil
         }
         runJS("window.velaEnsurePlaybackStarted && window.velaEnsurePlaybackStarted();")
         if let host = webView.url?.host?.lowercased(), Self.allowedYouTubeHosts.contains(host) {
@@ -1094,6 +1120,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       if (!isEmbed && !isWatch) return;
 
       window.__velaPageSuperseded = false;
+      window.__velaExplicitlyPaused = false;
       window.addEventListener('pagehide', function() {
         window.__velaPageSuperseded = true;
       });
@@ -1101,6 +1128,10 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       var playbackProgressed = false;
       var userInteracted = false;
       var explicitlyPausedByBridge = false;
+      function isUserPaused() {
+        return !!(explicitlyPausedByBridge || window.__velaExplicitlyPaused);
+      }
+      var lastTrustedInteractionAt = 0;
       var startupDeadline = Date.now() + 10000;
       var lastKickAt = 0;
       var kickAttempts = 0;
@@ -1111,6 +1142,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       function markUserInteraction(e) {
         if (e && e.isTrusted) {
           userInteracted = true;
+          lastTrustedInteractionAt = Date.now();
         }
       }
       document.addEventListener('pointerdown', markUserInteraction, true);
@@ -1217,8 +1249,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
       function kickStartPlayback(forceWake) {
         if (window.__velaPageSuperseded || isAdShowing()) return;
-        if (!forceWake && (playbackProgressed || userInteracted || explicitlyPausedByBridge)) return;
-        if (forceWake && explicitlyPausedByBridge) return;
+        if (!forceWake && (playbackProgressed || userInteracted || isUserPaused())) return;
+        if (forceWake && isUserPaused()) return;
 
         var v = getVideo();
         if (!v || v.ended) return;
@@ -1240,10 +1272,10 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
           if (pState === 1 && p && typeof p.pauseVideo === 'function' && typeof p.playVideo === 'function') {
             playVideoElement(v);
             setTimeout(function() {
-              if (v.paused && !v.ended && !userInteracted && !explicitlyPausedByBridge && !window.__velaPageSuperseded) {
+              if (v.paused && !v.ended && !userInteracted && !isUserPaused() && !window.__velaPageSuperseded) {
                 try { p.pauseVideo(); } catch (_) {}
                 setTimeout(function() {
-                  if (!v.ended && !userInteracted && !explicitlyPausedByBridge && !window.__velaPageSuperseded) {
+                  if (!v.ended && !userInteracted && !isUserPaused() && !window.__velaPageSuperseded) {
                     try { p.playVideo(); } catch (_) {}
                     if (v.paused) playVideoElement(v);
                   }
@@ -1268,7 +1300,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             if (p && typeof p.pauseVideo === 'function' && typeof p.playVideo === 'function') {
               try { p.pauseVideo(); } catch (_) {}
               setTimeout(function() {
-                if (!v.ended && !userInteracted && !explicitlyPausedByBridge && !window.__velaPageSuperseded) {
+                if (!v.ended && !userInteracted && !isUserPaused() && !window.__velaPageSuperseded) {
                   try { p.playVideo(); } catch (_) {}
                   playVideoElement(v);
                 }
@@ -1276,7 +1308,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             } else {
               try { v.pause(); } catch (_) {}
               setTimeout(function() {
-                if (!v.ended && !userInteracted && !explicitlyPausedByBridge && !window.__velaPageSuperseded) {
+                if (!v.ended && !userInteracted && !isUserPaused() && !window.__velaPageSuperseded) {
                   playVideoElement(v);
                 }
               }, 100);
@@ -1473,15 +1505,26 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
           kickStartPlayback(false);
         });
         v.addEventListener('play', function() {
+          if (!window.__velaPageSuperseded && (Date.now() - lastTrustedInteractionAt <= 1500)) {
+            explicitlyPausedByBridge = false;
+            window.__velaExplicitlyPaused = false;
+          }
           reportVideoChangeIfNeeded();
           post({ type: 'state', state: 1, time: v.currentTime || 0, duration: v.duration || 0 });
         });
         v.addEventListener('playing', function() {
+          if (!window.__velaPageSuperseded && (Date.now() - lastTrustedInteractionAt <= 1500)) {
+            explicitlyPausedByBridge = false;
+            window.__velaExplicitlyPaused = false;
+          }
           reportVideoChangeIfNeeded();
           markProgressIfAdvancing(v);
           post({ type: 'state', state: 1, time: v.currentTime || 0, duration: v.duration || 0 });
         });
         v.addEventListener('pause', function() {
+          if (explicitlyPausedByBridge || window.__velaPageSuperseded || (Date.now() - lastTrustedInteractionAt <= 1500)) {
+            window.__velaExplicitlyPaused = true;
+          }
           post({ type: 'state', state: 2, time: v.currentTime || 0, duration: v.duration || 0 });
         });
         v.addEventListener('waiting', function() {
@@ -1516,7 +1559,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       }
 
       var startupWatchdog = setInterval(function() {
-        if (playbackProgressed || userInteracted || explicitlyPausedByBridge || window.__velaPageSuperseded || Date.now() > startupDeadline) {
+        if (playbackProgressed || userInteracted || isUserPaused() || window.__velaPageSuperseded || Date.now() > startupDeadline) {
           clearInterval(startupWatchdog);
           startupWatchdog = null;
           return;
@@ -1535,7 +1578,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       };
 
       window.velaWakePlayback = function() {
-        if (!window.__velaPageSuperseded && !explicitlyPausedByBridge) {
+        if (!window.__velaPageSuperseded && !isUserPaused()) {
           var v = getVideo();
           if (v && !v.ended && (v.paused || v.readyState >= 2)) {
             kickStartPlayback(true);
@@ -1545,6 +1588,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
       window.velaPlay = function() {
         explicitlyPausedByBridge = false;
+        window.__velaExplicitlyPaused = false;
         userInteracted = false;
         var p = getPlayer();
         if (p && typeof p.playVideo === 'function') { p.playVideo(); return; }
@@ -1554,6 +1598,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
       window.velaPause = function() {
         explicitlyPausedByBridge = true;
+        window.__velaExplicitlyPaused = true;
         var p = getPlayer();
         if (p && typeof p.pauseVideo === 'function') { p.pauseVideo(); return; }
         var v = getVideo();
@@ -1617,6 +1662,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
       window.velaStop = function() {
         explicitlyPausedByBridge = true;
+        window.__velaExplicitlyPaused = true;
+        window.__velaPageSuperseded = true;
         var v = getVideo();
         if (v) v.pause();
       };

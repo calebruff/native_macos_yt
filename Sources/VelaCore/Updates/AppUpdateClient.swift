@@ -1384,7 +1384,15 @@ private final class AtomFeedXMLDelegate: NSObject, XMLParserDelegate {
     }
 }
 
-private final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private enum State {
+        case idle
+        case cancelledBeforeStart
+        case running(CheckedContinuation<URL, Error>)
+        case completedPendingDelivery(Result<URL, Error>)
+        case completed
+    }
+
     private let lock = NSLock()
     private let destinationURL: URL
     private let expectedBytes: Int64
@@ -1392,9 +1400,8 @@ private final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegat
 
     private weak var task: URLSessionDownloadTask?
     private var session: URLSession?
-    private var continuation: CheckedContinuation<URL, Error>?
+    private var state: State = .idle
     private var moveError: Error?
-    private var isCompleted = false
 
     init(
         destinationURL: URL,
@@ -1415,17 +1422,59 @@ private final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegat
 
     func start(with continuation: CheckedContinuation<URL, Error>) {
         lock.lock()
-        self.continuation = continuation
-        let taskToResume = self.task
-        lock.unlock()
-        taskToResume?.resume()
+        switch state {
+        case .idle:
+            state = .running(continuation)
+            let taskToResume = self.task
+            lock.unlock()
+            taskToResume?.resume()
+        case .cancelledBeforeStart:
+            state = .completed
+            let taskToCancel = self.task
+            let activeSession = self.session
+            self.task = nil
+            self.session = nil
+            lock.unlock()
+            taskToCancel?.cancel()
+            activeSession?.invalidateAndCancel()
+            continuation.resume(throwing: CancellationError())
+        case .completedPendingDelivery(let result):
+            state = .completed
+            let activeSession = self.session
+            self.task = nil
+            self.session = nil
+            lock.unlock()
+            activeSession?.finishTasksAndInvalidate()
+            continuation.resume(with: result)
+        case .running, .completed:
+            lock.unlock()
+            continuation.resume(throwing: AppUpdateError.invalidResponse)
+        }
     }
 
     func cancel() {
         lock.lock()
-        let taskToCancel = self.task
-        lock.unlock()
-        taskToCancel?.cancel()
+        switch state {
+        case .idle:
+            state = .cancelledBeforeStart
+            let taskToCancel = self.task
+            lock.unlock()
+            taskToCancel?.cancel()
+        case .running(let continuation):
+            if let taskToCancel = self.task {
+                lock.unlock()
+                taskToCancel.cancel()
+            } else {
+                state = .completed
+                let activeSession = self.session
+                self.session = nil
+                lock.unlock()
+                activeSession?.invalidateAndCancel()
+                continuation.resume(throwing: CancellationError())
+            }
+        case .cancelledBeforeStart, .completedPendingDelivery, .completed:
+            lock.unlock()
+        }
     }
 
     func urlSession(
@@ -1518,20 +1567,25 @@ private final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegat
         lock.unlock()
     }
 
-    private func finish(with result: Result<URL, Error>) {
+    func finish(with result: Result<URL, Error>) {
         lock.lock()
-        guard !isCompleted else {
+        switch state {
+        case .idle, .cancelledBeforeStart:
+            state = .completedPendingDelivery(result)
+            let activeSession = self.session
+            self.session = nil
             lock.unlock()
-            return
+            activeSession?.finishTasksAndInvalidate()
+        case .running(let continuation):
+            state = .completed
+            let activeSession = self.session
+            self.task = nil
+            self.session = nil
+            lock.unlock()
+            activeSession?.finishTasksAndInvalidate()
+            continuation.resume(with: result)
+        case .completedPendingDelivery, .completed:
+            lock.unlock()
         }
-        isCompleted = true
-        let cont = continuation
-        continuation = nil
-        let activeSession = session
-        session = nil
-        lock.unlock()
-
-        activeSession?.finishTasksAndInvalidate()
-        cont?.resume(with: result)
     }
 }

@@ -1,12 +1,34 @@
 import SwiftUI
 import VelaCore
+import VelaState
 
 struct DescriptionSectionView: View {
     let details: WatchDetails
-    let currentTime: TimeInterval
+    let tabID: UUID
+    let fallbackCurrentTime: TimeInterval
+    let appState: AppState
     let onSeek: (TimeInterval) -> Void
 
     @State private var isExpanded = false
+    @State private var cachedDescription: AttributedString?
+    @State private var cachedDescriptionSource: String?
+
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private static let timestampRegex = try? NSRegularExpression(pattern: #"\b(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\b"#)
+
+    init(
+        details: WatchDetails,
+        tabID: UUID,
+        fallbackCurrentTime: TimeInterval,
+        appState: AppState,
+        onSeek: @escaping (TimeInterval) -> Void
+    ) {
+        self.details = details
+        self.tabID = tabID
+        self.fallbackCurrentTime = fallbackCurrentTime
+        self.appState = appState
+        self.onSeek = onSeek
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -34,41 +56,17 @@ struct DescriptionSectionView: View {
             .font(.subheadline)
 
             if !details.chapters.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Array(details.chapters.enumerated()), id: \.element.id) { index, chapter in
-                            let isCurrent = isCurrentChapter(index: index, chapters: details.chapters)
-                            Button {
-                                onSeek(chapter.startSeconds)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Text(chapter.timeText)
-                                        .font(.caption.monospacedDigit().weight(.semibold))
-                                        .foregroundStyle(isCurrent ? Color.primary : .secondary)
-                                    Text(chapter.title)
-                                        .font(.caption.weight(isCurrent ? .semibold : .regular))
-                                        .foregroundStyle(isCurrent ? Color.primary : .secondary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule()
-                                        .fill(isCurrent ? Color.primary.opacity(0.2) : Color.secondary.opacity(0.12))
-                                )
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(isCurrent ? Color.primary.opacity(0.6) : .clear, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
+                WatchChaptersStripView(
+                    chapters: details.chapters,
+                    tabID: tabID,
+                    fallbackCurrentTime: fallbackCurrentTime,
+                    appState: appState,
+                    onSeek: onSeek
+                )
             }
 
             if !details.descriptionText.isEmpty {
-                Text(attributedDescription(from: details.descriptionText))
+                Text(cachedDescription ?? AttributedString(details.descriptionText))
                     .font(.subheadline)
                     .lineSpacing(3)
                     .lineLimit(isExpanded ? nil : 4)
@@ -94,6 +92,12 @@ struct DescriptionSectionView: View {
                     }
             }
         }
+        .onAppear {
+            updateCachedDescriptionIfNeeded(for: details.descriptionText)
+        }
+        .onChange(of: details.descriptionText) { _, newText in
+            updateCachedDescriptionIfNeeded(for: newText)
+        }
         .padding(16)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -101,17 +105,17 @@ struct DescriptionSectionView: View {
         )
     }
 
-    private func isCurrentChapter(index: Int, chapters: [VideoChapter]) -> Bool {
-        let start = chapters[index].startSeconds
-        let nextStart = (index + 1 < chapters.count) ? chapters[index + 1].startSeconds : .infinity
-        return currentTime >= start && currentTime < nextStart
+    private func updateCachedDescriptionIfNeeded(for raw: String) {
+        guard cachedDescriptionSource != raw else { return }
+        cachedDescriptionSource = raw
+        cachedDescription = Self.attributedDescription(from: raw)
     }
 
-    private func attributedDescription(from raw: String) -> AttributedString {
+    private static func attributedDescription(from raw: String) -> AttributedString {
         var result = AttributedString(raw)
 
         // Link HTTP(S) URLs
-        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+        if let detector = linkDetector {
             let nsRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
             for match in detector.matches(in: raw, range: nsRange) {
                 if let url = match.url,
@@ -125,7 +129,7 @@ struct DescriptionSectionView: View {
         }
 
         // Link video timestamps like 01:23 or 1:05:10
-        if let tsRegex = try? NSRegularExpression(pattern: #"\b(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\b"#) {
+        if let tsRegex = timestampRegex {
             let nsRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
             for match in tsRegex.matches(in: raw, range: nsRange) {
                 guard let fullRange = Range(match.range, in: raw),
@@ -143,5 +147,58 @@ struct DescriptionSectionView: View {
         }
 
         return result
+    }
+}
+
+private struct WatchChaptersStripView: View {
+    let chapters: [VideoChapter]
+    let tabID: UUID
+    let fallbackCurrentTime: TimeInterval
+    let appState: AppState
+    let onSeek: (TimeInterval) -> Void
+
+    private var currentTime: TimeInterval {
+        appState.isTabLoadedInPlayer(tabID) ? appState.playerEngine.currentTime : fallbackCurrentTime
+    }
+
+    var body: some View {
+        let playbackTime = currentTime
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(chapters.enumerated()), id: \.element.id) { index, chapter in
+                    let isCurrent = isCurrentChapter(index: index, playbackTime: playbackTime)
+                    Button {
+                        onSeek(chapter.startSeconds)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(chapter.timeText)
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(isCurrent ? Color.primary : .secondary)
+                            Text(chapter.title)
+                                .font(.caption.weight(isCurrent ? .semibold : .regular))
+                                .foregroundStyle(isCurrent ? Color.primary : .secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(isCurrent ? Color.primary.opacity(0.2) : Color.secondary.opacity(0.12))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(isCurrent ? Color.primary.opacity(0.6) : .clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func isCurrentChapter(index: Int, playbackTime: TimeInterval) -> Bool {
+        let start = chapters[index].startSeconds
+        let nextStart = (index + 1 < chapters.count) ? chapters[index + 1].startSeconds : .infinity
+        return playbackTime >= start && playbackTime < nextStart
     }
 }

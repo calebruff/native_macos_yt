@@ -2,6 +2,31 @@ import Foundation
 import Observation
 import VelaCore
 
+public struct FeedPageLoadOutcome: Sendable {
+    public let items: [VideoItem]
+    public let isFullRefresh: Bool
+    public let hasMorePages: Bool
+    public let externalVersionAtStart: UInt64
+    public let reconcilesCompleteCollection: Bool
+    public let readVersionAtStart: UInt64
+
+    public init(
+        items: [VideoItem],
+        isFullRefresh: Bool,
+        hasMorePages: Bool,
+        externalVersionAtStart: UInt64,
+        reconcilesCompleteCollection: Bool? = nil,
+        readVersionAtStart: UInt64 = 0
+    ) {
+        self.items = items
+        self.isFullRefresh = isFullRefresh
+        self.hasMorePages = hasMorePages
+        self.externalVersionAtStart = externalVersionAtStart
+        self.reconcilesCompleteCollection = reconcilesCompleteCollection ?? (isFullRefresh && !hasMorePages)
+        self.readVersionAtStart = readVersionAtStart
+    }
+}
+
 @MainActor
 @Observable
 public final class FeedStore {
@@ -17,13 +42,26 @@ public final class FeedStore {
 
     @ObservationIgnored private var hasLoadedOnce = false
     @ObservationIgnored private var requestGeneration: UInt64 = 0
+    @ObservationIgnored private var itemMutationVersion: UInt64 = 0
+    @ObservationIgnored private var removedVideoVersions: [String: UInt64] = [:]
     @ObservationIgnored private var activeRefreshTask: Task<FeedPage, Error>?
     @ObservationIgnored private var activeLoadMoreTask: Task<FeedPage, Error>?
+    @ObservationIgnored private var fullTraversalStartExternalVersion: UInt64?
+    @ObservationIgnored private var fullTraversalGeneration: UInt64?
+    @ObservationIgnored private var paginationSnapshotGeneration: UInt64?
+    @ObservationIgnored private var paginationSnapshotLocalVersion: UInt64?
+    @ObservationIgnored private var paginationSnapshotExternalVersion: UInt64?
+    @ObservationIgnored private var paginationReadVersion: UInt64 = 0
+    @ObservationIgnored private var seenPaginationTokens: Set<String> = []
 
     @ObservationIgnored private let snapshotCache: SnapshotCache
     @ObservationIgnored private let thumbnailPipeline: ThumbnailPipeline
     @ObservationIgnored private let maxConsecutiveEmptyFilteredPages: Int
     @ObservationIgnored private let onItemsLoaded: (@MainActor ([VideoItem]) -> Void)?
+    @ObservationIgnored private let onRefreshStarted: (@MainActor () -> UInt64)?
+    @ObservationIgnored private let externalVersionProvider: (@MainActor () -> UInt64)?
+    @ObservationIgnored private let externalItemFilter: (@MainActor ([VideoItem], UInt64) -> [VideoItem])?
+    @ObservationIgnored private let onFeedPageLoaded: (@MainActor (FeedPageLoadOutcome) -> Void)?
     @ObservationIgnored private let isSessionActive: (@MainActor () -> Bool)?
 
     public init(
@@ -33,6 +71,10 @@ public final class FeedStore {
         cacheNamespace: String? = nil,
         maxConsecutiveEmptyFilteredPages: Int = 4,
         onItemsLoaded: (@MainActor ([VideoItem]) -> Void)? = nil,
+        onRefreshStarted: (@MainActor () -> UInt64)? = nil,
+        externalVersionProvider: (@MainActor () -> UInt64)? = nil,
+        externalItemFilter: (@MainActor ([VideoItem], UInt64) -> [VideoItem])? = nil,
+        onFeedPageLoaded: (@MainActor (FeedPageLoadOutcome) -> Void)? = nil,
         isSessionActive: (@MainActor () -> Bool)? = nil
     ) {
         self.source = source
@@ -41,6 +83,10 @@ public final class FeedStore {
         self.cacheNamespace = cacheNamespace
         self.maxConsecutiveEmptyFilteredPages = max(0, maxConsecutiveEmptyFilteredPages)
         self.onItemsLoaded = onItemsLoaded
+        self.onRefreshStarted = onRefreshStarted
+        self.externalVersionProvider = externalVersionProvider
+        self.externalItemFilter = externalItemFilter
+        self.onFeedPageLoaded = onFeedPageLoaded
         self.isSessionActive = isSessionActive
     }
 
@@ -53,15 +99,38 @@ public final class FeedStore {
             return
         }
         let generation = requestGeneration
+        let localStartVersion = itemMutationVersion
+        let externalStartVersion = externalVersionProvider?() ?? 0
         if let cached = await snapshotCache.load(FeedPage.self, key: snapshotKey, namespace: cacheNamespace),
            generation == requestGeneration,
            !Task.isCancelled,
            isSessionStillActive(),
            items.isEmpty,
            !cached.items.isEmpty {
-            items = ContentFilter.filterVideos(cached.items)
+            let resolved = applyingMutations(
+                to: ContentFilter.filterVideos(cached.items),
+                localStartVersion: localStartVersion,
+                externalStartVersion: externalStartVersion
+            )
+            fullTraversalStartExternalVersion = nil
+            fullTraversalGeneration = nil
+            paginationSnapshotGeneration = nil
+            paginationSnapshotLocalVersion = nil
+            paginationSnapshotExternalVersion = nil
+            paginationReadVersion = 0
+            seenPaginationTokens.removeAll()
+            items = resolved
             continuation = cached.continuation
-            onItemsLoaded?(items)
+            onItemsLoaded?(resolved)
+            onFeedPageLoaded?(
+                FeedPageLoadOutcome(
+                    items: resolved,
+                    isFullRefresh: false,
+                    hasMorePages: true,
+                    externalVersionAtStart: externalStartVersion,
+                    reconcilesCompleteCollection: false
+                )
+            )
         }
     }
 
@@ -74,14 +143,25 @@ public final class FeedStore {
     }
 
     public func refresh(using client: any InnerTubeService, force: Bool = false) async {
-        guard isSessionStillActive() else { return }
+        _ = await performRefresh(using: client, force: force)
+    }
+
+    @discardableResult
+    func performRefresh(using client: any InnerTubeService, force: Bool = false) async -> Bool {
+        guard isSessionStillActive() else { return false }
         if isLoading {
-            guard force else { return }
+            guard force else { return false }
             activeRefreshTask?.cancel()
             activeRefreshTask = nil
         }
         requestGeneration &+= 1
         let generation = requestGeneration
+        let localStartVersion = itemMutationVersion
+        let externalStartVersion = externalVersionProvider?() ?? 0
+        let readVersionAtStart = onRefreshStarted?() ?? 0
+        fullTraversalStartExternalVersion = nil
+        fullTraversalGeneration = nil
+        seenPaginationTokens.removeAll()
         activeLoadMoreTask?.cancel()
         activeLoadMoreTask = nil
         isLoadingMore = false
@@ -98,32 +178,76 @@ public final class FeedStore {
 
         do {
             let firstPage = try await runRefreshStep(continuation: nil, using: client)
-            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
+            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return false }
 
-            var filtered = ContentFilter.filterVideos(firstPage.items)
+            var filtered = applyingMutations(
+                to: ContentFilter.filterVideos(firstPage.items),
+                localStartVersion: localStartVersion,
+                externalStartVersion: externalStartVersion
+            )
             var nextToken = firstPage.continuation
-            var visitedTokens: Set<String> = []
+            var seenTokens: Set<String> = []
+            var hitCircularToken = false
             var extraPages = 0
 
             while filtered.isEmpty,
                   let token = nextToken,
                   !token.isEmpty,
                   extraPages < maxConsecutiveEmptyFilteredPages,
-                  visitedTokens.insert(token).inserted {
-                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
+                  seenTokens.insert(token).inserted {
+                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return false }
                 extraPages += 1
                 let nextPage = try await runRefreshStep(continuation: token, using: client)
-                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
-                filtered = ContentFilter.filterVideos(nextPage.items)
-                nextToken = nextPage.continuation
+                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return false }
+                filtered = applyingMutations(
+                    to: ContentFilter.filterVideos(nextPage.items),
+                    localStartVersion: localStartVersion,
+                    externalStartVersion: externalStartVersion
+                )
+                let candidateNext = nextPage.continuation
+                if let candidateNext, !candidateNext.isEmpty, seenTokens.contains(candidateNext) {
+                    hitCircularToken = true
+                    nextToken = nil
+                    break
+                }
+                nextToken = candidateNext
             }
 
+            filtered = applyingMutations(
+                to: filtered,
+                localStartVersion: localStartVersion,
+                externalStartVersion: externalStartVersion
+            )
+            let hasMore = !(nextToken?.isEmpty ?? true)
+            let reconcilesAll = !hasMore && !hitCircularToken
+            seenPaginationTokens = seenTokens
+            paginationSnapshotGeneration = generation
+            paginationSnapshotLocalVersion = localStartVersion
+            paginationSnapshotExternalVersion = externalStartVersion
+            paginationReadVersion = readVersionAtStart
+            if hasMore && !hitCircularToken {
+                fullTraversalStartExternalVersion = externalStartVersion
+                fullTraversalGeneration = generation
+            } else {
+                fullTraversalStartExternalVersion = nil
+                fullTraversalGeneration = nil
+            }
             items = filtered
             continuation = nextToken
             hasLoadedOnce = true
             lastRefreshedAt = Date()
             refreshErrorMessage = nil
-            onItemsLoaded?(items)
+            onItemsLoaded?(filtered)
+            onFeedPageLoaded?(
+                FeedPageLoadOutcome(
+                    items: filtered,
+                    isFullRefresh: true,
+                    hasMorePages: hasMore,
+                    externalVersionAtStart: externalStartVersion,
+                    reconcilesCompleteCollection: reconcilesAll,
+                    readVersionAtStart: readVersionAtStart
+                )
+            )
 
             if let snapshotKey, let cacheNamespace, isSessionStillActive() {
                 await snapshotCache.save(
@@ -132,19 +256,21 @@ public final class FeedStore {
                     namespace: cacheNamespace
                 )
             }
-            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
+            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return true }
             prefetchThumbnails(for: items.prefix(12))
+            return true
         } catch {
             if error is CancellationError || Task.isCancelled {
-                return
+                return false
             }
-            guard requestGeneration == generation, isSessionStillActive() else { return }
+            guard requestGeneration == generation, isSessionStillActive() else { return false }
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             if items.isEmpty {
                 errorMessage = message
             } else {
                 refreshErrorMessage = message
             }
+            return false
         }
     }
 
@@ -183,6 +309,15 @@ public final class FeedStore {
         }
 
         let generation = requestGeneration
+        let filterLocalVersion = (paginationSnapshotGeneration == generation)
+            ? (paginationSnapshotLocalVersion ?? itemMutationVersion)
+            : itemMutationVersion
+        let filterExternalVersion = (paginationSnapshotGeneration == generation)
+            ? (paginationSnapshotExternalVersion ?? (externalVersionProvider?() ?? 0))
+            : (externalVersionProvider?() ?? 0)
+        let outcomeReadVersion = (paginationSnapshotGeneration == generation) ? paginationReadVersion : 0
+        let chainStartVersion = (fullTraversalGeneration == generation) ? fullTraversalStartExternalVersion : nil
+        let existingIDsAtStart = Set(items.map(\.id))
         isLoadingMore = true
 
         defer {
@@ -193,45 +328,140 @@ public final class FeedStore {
         }
 
         do {
-            var accumulated = items
-            let initialCount = accumulated.count
+            var fetchedItems: [VideoItem] = []
+            var seenNewIDs: Set<String> = []
             var nextToken: String? = initialToken
-            var visitedTokens: Set<String> = []
+            var seenTokens = seenPaginationTokens
+            var hitCircularToken = false
             var pagesFetched = 0
             var newlyFetchedItems: [VideoItem] = []
 
             while let token = nextToken,
                   !token.isEmpty,
-                  pagesFetched <= maxConsecutiveEmptyFilteredPages,
-                  visitedTokens.insert(token).inserted {
-                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
+                  pagesFetched <= maxConsecutiveEmptyFilteredPages {
+                guard seenTokens.insert(token).inserted else {
+                    hitCircularToken = true
+                    nextToken = nil
+                    break
+                }
+                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else {
+                    if requestGeneration == generation {
+                        fullTraversalStartExternalVersion = nil
+                        fullTraversalGeneration = nil
+                    }
+                    return
+                }
                 let nextPage = try await runLoadMoreStep(continuation: token, using: client)
-                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
+                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else {
+                    if requestGeneration == generation {
+                        fullTraversalStartExternalVersion = nil
+                        fullTraversalGeneration = nil
+                    }
+                    return
+                }
                 pagesFetched += 1
                 newlyFetchedItems.append(contentsOf: nextPage.items)
-                accumulated = ContentFilter.filterVideos(accumulated + nextPage.items)
-                nextToken = nextPage.continuation
-                if accumulated.count > initialCount {
+                let filteredPage = applyingMutations(
+                    to: ContentFilter.filterVideos(nextPage.items),
+                    localStartVersion: filterLocalVersion,
+                    externalStartVersion: filterExternalVersion
+                )
+                var addedNewItem = false
+                for item in filteredPage {
+                    fetchedItems.append(item)
+                    if !existingIDsAtStart.contains(item.id) && seenNewIDs.insert(item.id).inserted {
+                        addedNewItem = true
+                    }
+                }
+                let candidateNext = nextPage.continuation
+                if let candidateNext, !candidateNext.isEmpty, seenTokens.contains(candidateNext) {
+                    hitCircularToken = true
+                    nextToken = nil
+                    break
+                }
+                nextToken = candidateNext
+                if addedNewItem {
                     break
                 }
             }
 
-            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
-            items = accumulated
+            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else {
+                if requestGeneration == generation {
+                    fullTraversalStartExternalVersion = nil
+                    fullTraversalGeneration = nil
+                }
+                return
+            }
+            let survivingExisting = applyingMutations(
+                to: items,
+                localStartVersion: filterLocalVersion,
+                externalStartVersion: filterExternalVersion
+            )
+            let resolvedFetched = applyingMutations(
+                to: fetchedItems,
+                localStartVersion: filterLocalVersion,
+                externalStartVersion: filterExternalVersion
+            )
+            let merged = ContentFilter.filterVideos(survivingExisting + resolvedFetched)
+            let hasMore = !(nextToken?.isEmpty ?? true)
+            let reconcilesAll = !hasMore && !hitCircularToken && (chainStartVersion != nil)
+            seenPaginationTokens = seenTokens
+            if !hasMore || hitCircularToken {
+                fullTraversalStartExternalVersion = nil
+                fullTraversalGeneration = nil
+            }
+            items = merged
             continuation = nextToken
-            onItemsLoaded?(items)
+            onItemsLoaded?(merged)
+            onFeedPageLoaded?(
+                FeedPageLoadOutcome(
+                    items: merged,
+                    isFullRefresh: false,
+                    hasMorePages: hasMore,
+                    externalVersionAtStart: reconcilesAll ? (chainStartVersion ?? filterExternalVersion) : filterExternalVersion,
+                    reconcilesCompleteCollection: reconcilesAll,
+                    readVersionAtStart: outcomeReadVersion
+                )
+            )
             prefetchThumbnails(for: newlyFetchedItems.prefix(10))
         } catch {
+            if requestGeneration == generation {
+                fullTraversalStartExternalVersion = nil
+                fullTraversalGeneration = nil
+            }
             // Keep existing items; user can scroll or retry refresh.
         }
     }
 
+    public func removeVideo(id: String) {
+        itemMutationVersion &+= 1
+        removedVideoVersions[id] = itemMutationVersion
+        if removedVideoVersions.count > 256 {
+            let cutoff = itemMutationVersion > 128 ? itemMutationVersion - 128 : 0
+            removedVideoVersions = removedVideoVersions.filter { $0.value >= cutoff }
+        }
+        items.removeAll { $0.id == id }
+    }
+
+    public func clearRemovedVideo(id: String) {
+        removedVideoVersions.removeValue(forKey: id)
+    }
+
     public func reset() {
         requestGeneration &+= 1
+        itemMutationVersion &+= 1
+        removedVideoVersions.removeAll()
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
         activeLoadMoreTask?.cancel()
         activeLoadMoreTask = nil
+        fullTraversalStartExternalVersion = nil
+        fullTraversalGeneration = nil
+        paginationSnapshotGeneration = nil
+        paginationSnapshotLocalVersion = nil
+        paginationSnapshotExternalVersion = nil
+        paginationReadVersion = 0
+        seenPaginationTokens.removeAll()
         isLoading = false
         isLoadingMore = false
         items = []
@@ -240,6 +470,23 @@ public final class FeedStore {
         refreshErrorMessage = nil
         lastRefreshedAt = nil
         hasLoadedOnce = false
+    }
+
+    private func applyingMutations(
+        to videos: [VideoItem],
+        localStartVersion: UInt64,
+        externalStartVersion: UInt64
+    ) -> [VideoItem] {
+        var result = videos.filter { item in
+            if let removedVersion = removedVideoVersions[item.id], removedVersion > localStartVersion {
+                return false
+            }
+            return true
+        }
+        if let externalItemFilter {
+            result = externalItemFilter(result, externalStartVersion)
+        }
+        return result
     }
 
     private func isSessionStillActive() -> Bool {
@@ -309,8 +556,12 @@ public final class FeedStore {
         let urls = slice.compactMap(\.thumbnailURL)
         guard !urls.isEmpty else { return }
         let pipeline = thumbnailPipeline
+        let targetPixels = ThumbnailPipeline.targetPixelSize(
+            points: ThumbnailPipeline.defaultCardThumbnailPoints,
+            displayScale: ThumbnailPipeline.defaultDisplayScale()
+        )
         Task {
-            await pipeline.prefetch(urls: urls, maxPixelSize: 680)
+            await pipeline.prefetch(urls: urls, maxPixelSize: targetPixels)
         }
     }
 }

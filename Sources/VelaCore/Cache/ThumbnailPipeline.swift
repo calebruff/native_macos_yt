@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import ImageIO
@@ -11,6 +12,16 @@ private final class CGImageBox: NSObject {
 
 public actor ThumbnailPipeline {
     public static let shared = ThumbnailPipeline()
+    public static let defaultCardThumbnailPoints: Int = 640
+
+    public static func targetPixelSize(points: Int, displayScale: CGFloat) -> Int {
+        max(120, Int(Double(points) * Double(max(1.0, displayScale))))
+    }
+
+    @MainActor
+    public static func defaultDisplayScale() -> CGFloat {
+        max(1.0, NSScreen.main?.backingScaleFactor ?? NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0)
+    }
 
     private let memoryCache = NSCache<NSString, CGImageBox>()
     private let session: URLSession
@@ -19,8 +30,10 @@ public actor ThumbnailPipeline {
     private let trimWriteInterval: Int
     private var writesSinceLastTrim = 0
     private var estimatedDiskBytes: Int?
+    private var cacheGeneration: UInt64 = 0
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
     private var inFlightDownloads: [String: Task<Data?, Never>] = [:]
+    private var prefetchTasks: [UUID: Task<Void, Never>] = [:]
 
     public init(
         session: URLSession? = nil,
@@ -54,39 +67,47 @@ public actor ThumbnailPipeline {
     }
 
     public func image(for url: URL, maxPixelSize: Int = 720) async -> CGImage? {
+        let generation = cacheGeneration
         let memoryKey = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
         if let cached = memoryCache.object(forKey: memoryKey as NSString) {
             return cached.image
         }
 
         if let existingTask = inFlight[memoryKey] {
-            return await existingTask.value
+            let existingResult = await existingTask.value
+            guard cacheGeneration == generation, !Task.isCancelled else { return nil }
+            return existingResult
         }
 
         let diskKey = Self.diskCacheKey(for: url)
         let diskURL = diskDirectory.appendingPathComponent(diskKey)
 
         let task = Task<CGImage?, Never> {
+            guard !Task.isCancelled, self.cacheGeneration == generation else { return nil }
             if let diskData = Self.readDiskData(at: diskURL),
                let decoded = Self.downsample(data: diskData, maxPixelSize: maxPixelSize) {
+                guard !Task.isCancelled, self.cacheGeneration == generation else { return nil }
                 Self.touchDiskFile(at: diskURL)
                 return decoded
             }
 
-            guard let data = await self.downloadOriginalData(for: url, diskKey: diskKey),
+            guard let data = await self.downloadOriginalData(for: url, diskKey: diskKey, generation: generation),
+                  !Task.isCancelled,
+                  self.cacheGeneration == generation,
                   let decoded = Self.downsample(data: data, maxPixelSize: maxPixelSize) else {
                 return nil
             }
 
-            self.persistOriginalDataToDisk(data, at: diskURL)
+            self.persistOriginalDataToDisk(data, at: diskURL, expectedGeneration: generation)
             return decoded
         }
 
         inFlight[memoryKey] = task
         let result = await task.value
+        guard cacheGeneration == generation else { return nil }
         inFlight[memoryKey] = nil
 
-        if let result {
+        if let result, !Task.isCancelled {
             let cost = result.bytesPerRow * result.height
             memoryCache.setObject(CGImageBox(result), forKey: memoryKey as NSString, cost: cost)
         }
@@ -94,19 +115,29 @@ public actor ThumbnailPipeline {
     }
 
     public func prefetch(urls: [URL], maxPixelSize: Int = 720) {
+        let generation = cacheGeneration
         for url in urls.prefix(16) {
             let key = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
             if memoryCache.object(forKey: key as NSString) != nil || inFlight[key] != nil {
                 continue
             }
-            Task(priority: .utility) {
+            let prefetchID = UUID()
+            let task = Task(priority: .utility) {
+                defer { self.prefetchTasks.removeValue(forKey: prefetchID) }
+                guard !Task.isCancelled, self.cacheGeneration == generation else { return }
                 _ = await self.image(for: url, maxPixelSize: maxPixelSize)
             }
+            prefetchTasks[prefetchID] = task
         }
     }
 
     public func clearAll() {
+        cacheGeneration &+= 1
         memoryCache.removeAllObjects()
+        for task in prefetchTasks.values {
+            task.cancel()
+        }
+        prefetchTasks.removeAll()
         for task in inFlight.values {
             task.cancel()
         }
@@ -197,9 +228,11 @@ public actor ThumbnailPipeline {
         return totalBytes
     }
 
-    private func downloadOriginalData(for url: URL, diskKey: String) async -> Data? {
+    private func downloadOriginalData(for url: URL, diskKey: String, generation: UInt64) async -> Data? {
         if let existing = inFlightDownloads[diskKey] {
-            return await existing.value
+            let data = await existing.value
+            guard !Task.isCancelled, cacheGeneration == generation else { return nil }
+            return data
         }
 
         let downloadTask = Task<Data?, Never> { [session] in
@@ -215,12 +248,13 @@ public actor ThumbnailPipeline {
 
         inFlightDownloads[diskKey] = downloadTask
         let result = await downloadTask.value
+        guard cacheGeneration == generation else { return nil }
         inFlightDownloads[diskKey] = nil
         return result
     }
 
-    private func persistOriginalDataToDisk(_ data: Data, at diskURL: URL) {
-        guard maxDiskBytes > 0, data.count <= maxDiskBytes else { return }
+    private func persistOriginalDataToDisk(_ data: Data, at diskURL: URL, expectedGeneration: UInt64) {
+        guard cacheGeneration == expectedGeneration, maxDiskBytes > 0, data.count <= maxDiskBytes else { return }
         let previousSize = (try? diskURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         if (try? data.write(to: diskURL, options: .atomic)) != nil {
             Self.touchDiskFile(at: diskURL)

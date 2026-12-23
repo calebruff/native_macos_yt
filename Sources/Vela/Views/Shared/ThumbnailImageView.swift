@@ -4,7 +4,7 @@ import VelaCore
 
 struct ThumbnailImageView: View {
     let url: URL?
-    var maxPixelSize: Int = 680
+    var maxPixelSize: Int = ThumbnailPipeline.defaultCardThumbnailPoints
 
     @Environment(\.displayScale) private var displayScale
     @State private var cgImage: CGImage?
@@ -24,7 +24,7 @@ struct ThumbnailImageView: View {
         .task(id: url) {
             cgImage = nil
             guard let url else { return }
-            let targetPixels = max(120, Int(Double(maxPixelSize) * max(1.0, displayScale)))
+            let targetPixels = ThumbnailPipeline.targetPixelSize(points: maxPixelSize, displayScale: displayScale)
             let loaded = await ThumbnailPipeline.shared.image(for: url, maxPixelSize: targetPixels)
             if !Task.isCancelled {
                 cgImage = loaded

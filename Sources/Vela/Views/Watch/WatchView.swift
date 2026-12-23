@@ -18,18 +18,37 @@ struct WatchView: View {
     }
 
     var body: some View {
-        let isLoadedInPlayer = appState.isTabLoadedInPlayer(tab.id)
-        let activePlaybackTime = isLoadedInPlayer ? appState.playerEngine.currentTime : tab.session.currentTime
-
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 playerSection
                 headerAndActionsSection
 
                 if let details = store.details {
+                    if let error = store.detailsError {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Spacer()
+                            Button("Повторить") {
+                                Task { await store.reload(using: appState.innerTube) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
                     DescriptionSectionView(
                         details: details,
-                        currentTime: activePlaybackTime,
+                        tabID: tab.id,
+                        fallbackCurrentTime: tab.session.currentTime,
+                        appState: appState,
                         onSeek: { seconds in
                             appState.seekInTab(tab.id, to: seconds)
                         }
@@ -70,11 +89,14 @@ struct WatchView: View {
             .padding(.vertical, 18)
             .frame(maxWidth: .infinity)
         }
-        .task(id: tab.id) {
+        .task(id: "\(tab.id.uuidString)-\(tab.video.id)") {
             store = appState.watchStore(for: tab)
             if store.details == nil && !store.isLoadingDetails {
                 await store.loadDetails(using: appState.innerTube)
             }
+        }
+        .onChange(of: tab.video.id) { _, _ in
+            store = appState.watchStore(for: tab)
         }
         .onChange(of: appState.playerEngine.currentVideoId) { _, newVideoId in
             guard appState.isTabLoadedInPlayer(tab.id),
@@ -108,7 +130,7 @@ struct WatchView: View {
             Task {
                 await store.reload(using: appState.innerTube)
                 if appState.isTabLoadedInPlayer(tab.id), case .error = appState.playerEngine.state {
-                    appState.activatePlayback(for: tab.id)
+                    appState.reloadPlayback(for: tab.id)
                 }
             }
         }

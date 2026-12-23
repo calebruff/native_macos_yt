@@ -775,4 +775,58 @@ struct GitHubReleaseUpdateClientFallbackTests {
             #expect(error == .httpError(403))
         }
     }
+
+    @Test("DownloadTaskCoordinator delivers cancellation and completed results when cancel or finish races ahead of start")
+    func downloadTaskCoordinatorHandlesCancelAndFinishBeforeStart() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-download-coord-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. cancel -> finish -> start must resume immediately with CancellationError without hanging.
+        do {
+            let coordinator = DownloadTaskCoordinator(
+                destinationURL: tempDir.appendingPathComponent("one.dmg"),
+                expectedBytes: 100,
+                onProgress: { _ in }
+            )
+            coordinator.cancel()
+            coordinator.finish(with: .failure(CancellationError()))
+            await #expect(throws: CancellationError.self) {
+                _ = try await withCheckedThrowingContinuation { continuation in
+                    coordinator.start(with: continuation)
+                }
+            }
+        }
+
+        // 2. cancel -> start without prior delegate finish must resume immediately with CancellationError.
+        do {
+            let coordinator = DownloadTaskCoordinator(
+                destinationURL: tempDir.appendingPathComponent("two.dmg"),
+                expectedBytes: 100,
+                onProgress: { _ in }
+            )
+            coordinator.cancel()
+            await #expect(throws: CancellationError.self) {
+                _ = try await withCheckedThrowingContinuation { continuation in
+                    coordinator.start(with: continuation)
+                }
+            }
+        }
+
+        // 3. finish(.success) -> start must deliver the finished file URL immediately.
+        do {
+            let expectedURL = tempDir.appendingPathComponent("three.dmg")
+            let coordinator = DownloadTaskCoordinator(
+                destinationURL: expectedURL,
+                expectedBytes: 100,
+                onProgress: { _ in }
+            )
+            coordinator.finish(with: .success(expectedURL))
+            let delivered = try await withCheckedThrowingContinuation { continuation in
+                coordinator.start(with: continuation)
+            }
+            #expect(delivered == expectedURL)
+        }
+    }
 }

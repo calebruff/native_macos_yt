@@ -62,7 +62,8 @@ struct SubscriptionsView: View {
                         generation: appState.sessionGeneration,
                         isBootstrapping: appState.isBootstrapping
                     )) {
-                        guard appState.auth.isAuthenticated, !appState.isBootstrapping else { return }
+                        guard (appState.auth.isAuthenticated || appState.selectedSubscriptionChannel != nil),
+                              !appState.isBootstrapping else { return }
                         await appState.feedStore(for: activeSource).loadIfNeeded(using: appState.innerTube)
                     }
                 }

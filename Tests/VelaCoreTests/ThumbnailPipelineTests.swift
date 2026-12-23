@@ -255,4 +255,85 @@ struct ThumbnailPipelineTests {
         }
         StubURLProtocol.Registry.shared.clear(urls: urls)
     }
+
+    @Test("clearAll cancels queued prefetch tasks so they cannot write back to disk", arguments: [false, true])
+    func clearAllCancelsQueuedPrefetchesWithoutDiskLeak(queued: Bool) async throws {
+        let tempDir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let id = UUID().uuidString
+        let initialURL = URL(string: "https://thumbs.vela.test/\(id)/initial.png")!
+        let sampleData = try Self.makePNGData(width: 64, height: 64, seed: 7)
+        StubURLProtocol.Registry.shared.register(url: initialURL, data: sampleData)
+
+        let queuedURLs = (0..<8).map { URL(string: "https://thumbs.vela.test/\(id)/queued-\($0).png")! }
+        for (idx, url) in queuedURLs.enumerated() {
+            let payload = try Self.makePNGData(width: 64, height: 64, seed: UInt8(20 + idx))
+            StubURLProtocol.Registry.shared.register(url: url, data: payload)
+        }
+        defer { StubURLProtocol.Registry.shared.clear(urls: [initialURL] + queuedURLs) }
+
+        let pipeline = ThumbnailPipeline(
+            session: Self.makeStubSession(),
+            diskDirectory: tempDir,
+            maxDiskBytes: 2 * 1024 * 1024,
+            trimWriteInterval: 1
+        )
+
+        let loaded = await pipeline.image(for: initialURL, maxPixelSize: 64)
+        #expect(loaded != nil)
+        #expect(await pipeline.diskCacheUsage() > 0)
+
+        await pipeline.clearAll()
+        #expect(await pipeline.diskCacheUsage() == 0)
+
+        if queued {
+            await pipeline.prefetchThenClearForTest(urls: queuedURLs)
+        }
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(await pipeline.diskCacheUsage() == 0)
+    }
+
+    @Test("Prefetch aligns with display-scaled card pixel size so image view hits memory cache without re-download")
+    func prefetchMatchesScaledCardMemoryCacheKey() async throws {
+        let tempDir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        #expect(ThumbnailPipeline.targetPixelSize(points: 640, displayScale: 1.0) == 640)
+        #expect(ThumbnailPipeline.targetPixelSize(points: 640, displayScale: 2.0) == 1280)
+
+        let id = UUID().uuidString
+        let url = URL(string: "https://thumbs.vela.test/\(id)/scaled-prefetch.png")!
+        let payload = try Self.makePNGData(width: 240, height: 135, seed: 42)
+        StubURLProtocol.Registry.shared.register(url: url, data: payload)
+        defer { StubURLProtocol.Registry.shared.clear(urls: [url]) }
+
+        let pipeline = ThumbnailPipeline(
+            session: Self.makeStubSession(),
+            diskDirectory: tempDir,
+            maxDiskBytes: 2 * 1024 * 1024,
+            trimWriteInterval: 1
+        )
+        let targetPixels = await MainActor.run {
+            ThumbnailPipeline.targetPixelSize(
+                points: ThumbnailPipeline.defaultCardThumbnailPoints,
+                displayScale: ThumbnailPipeline.defaultDisplayScale()
+            )
+        }
+
+        await pipeline.prefetch(urls: [url], maxPixelSize: targetPixels)
+        for _ in 0..<100 where StubURLProtocol.Registry.shared.hitCount(for: url) == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let prefetched = await pipeline.image(for: url, maxPixelSize: targetPixels)
+        #expect(prefetched != nil)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: url) == 1)
+    }
+}
+
+private extension ThumbnailPipeline {
+    func prefetchThenClearForTest(urls: [URL]) {
+        prefetch(urls: urls)
+        clearAll()
+    }
 }

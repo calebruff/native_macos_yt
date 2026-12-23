@@ -501,7 +501,7 @@ public enum YouTubeAdBlockRules: Sendable {
         var preAdState = null;
 
         function handleActiveAdFallback() {
-          if (!window.__velaAdBlockEnabled) return;
+          if (!window.__velaAdBlockEnabled || window.__velaPageSuperseded) return;
 
           try {
             var enforcementNodes = document.querySelectorAll('ytd-enforcement-message-view-model');
@@ -545,7 +545,11 @@ public enum YouTubeAdBlockRules: Sendable {
 
           if (isAdClass || isSSAP) {
             if (video && !preAdState) {
-              preAdState = { muted: !!video.muted, rate: video.playbackRate || 1.0 };
+              preAdState = {
+                muted: !!video.muted,
+                rate: video.playbackRate || 1.0,
+                wasPaused: !!video.paused
+              };
             }
             if (video) {
               if (!video.muted) video.muted = true;
@@ -580,7 +584,11 @@ public enum YouTubeAdBlockRules: Sendable {
               if (preAdState.rate > 0 && isFinite(preAdState.rate)) {
                 video.playbackRate = preAdState.rate;
               }
-              if (video.paused && !video.ended) {
+              if (!preAdState.wasPaused
+                  && !window.__velaExplicitlyPaused
+                  && !window.__velaPageSuperseded
+                  && video.paused
+                  && !video.ended) {
                 video.play().catch(function() {});
               }
             } catch (_) {}

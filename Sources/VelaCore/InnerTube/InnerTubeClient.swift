@@ -27,6 +27,7 @@ public actor InnerTubeClient: InnerTubeService {
     private var session: URLSession
     private let ownsSession: Bool
     private var credentials: AuthCredentials
+    private var sessionNamespace: String?
     private var credentialGeneration: UInt64 = 0
     private var clientVersion: String
     private var visitorData: String?
@@ -67,6 +68,7 @@ public actor InnerTubeClient: InnerTubeService {
         }
 
         self.credentials = credentials
+        self.sessionNamespace = credentials.cacheNamespace
         self.sessionRecoveryHandler = sessionRecoveryHandler
         self.onSessionExpired = onSessionExpired
         self.clientVersion = "2.20261101.00.00"
@@ -86,7 +88,8 @@ public actor InnerTubeClient: InnerTubeService {
     }
 
     public func updateCredentials(_ newCredentials: AuthCredentials) {
-        let accountChanged = (self.credentials.cacheNamespace != newCredentials.cacheNamespace)
+        let targetNamespace = newCredentials.cacheNamespace
+        let accountChanged = (self.sessionNamespace != targetNamespace)
         self.credentials = newCredentials
         if let vData = newCredentials.visitorData, !vData.isEmpty {
             self.visitorData = vData
@@ -94,6 +97,7 @@ public actor InnerTubeClient: InnerTubeService {
             self.visitorData = nil
         }
         if accountChanged || !newCredentials.isAuthenticated {
+            self.sessionNamespace = newCredentials.isAuthenticated ? targetNamespace : nil
             credentialGeneration &+= 1
             self.cachedTopbarPremium = nil
             self.cachedTopbarAvatarURL = nil
@@ -358,21 +362,36 @@ public actor InnerTubeClient: InnerTubeService {
     // MARK: - Account Actions
 
     public func setLikeStatus(videoId: String, liked: Bool) async throws {
-        try requireAuth()
+        try await setLikeStatus(videoId: videoId, liked: liked, expectedSessionNamespace: nil)
+    }
+
+    public func setLikeStatus(videoId: String, liked: Bool, expectedSessionNamespace: String?) async throws {
+        try requireAuth(expectedSessionNamespace: expectedSessionNamespace)
         let path = liked ? "like/like" : "like/removelike"
         let data = try await post(
             path: path,
             extraBody: ["target": ["videoId": videoId]],
             allowTransportRetry: false,
-            allowLoggedOutRetry: false
+            allowLoggedOutRetry: false,
+            expectedSessionNamespace: expectedSessionNamespace
         )
-        guard !data.isEmpty, (try? JSONNode.parse(data: data))?.keys != nil else {
+        if Self.responseIndicatesLoggedOut(data: data) {
+            throw InnerTubeError.notAuthenticated
+        }
+        guard !data.isEmpty,
+              let root = try? JSONNode.parse(data: data),
+              root.keys != nil,
+              root["error"] == nil else {
             throw InnerTubeError.invalidResponse
         }
     }
 
     public func editWatchLater(videoId: String, add: Bool) async throws {
-        try requireAuth()
+        try await editWatchLater(videoId: videoId, add: add, expectedSessionNamespace: nil)
+    }
+
+    public func editWatchLater(videoId: String, add: Bool, expectedSessionNamespace: String?) async throws {
+        try requireAuth(expectedSessionNamespace: expectedSessionNamespace)
         let action: [String: String] = add
             ? ["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId]
             : ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": videoId]
@@ -383,33 +402,52 @@ public actor InnerTubeClient: InnerTubeService {
                 "actions": [action]
             ],
             allowTransportRetry: false,
-            allowLoggedOutRetry: false
+            allowLoggedOutRetry: false,
+            expectedSessionNamespace: expectedSessionNamespace
         )
         guard !data.isEmpty,
               let root = try? JSONNode.parse(data: data),
+              root["error"] == nil,
               root["status"]?.string == "STATUS_SUCCEEDED" else {
+            if Self.responseIndicatesLoggedOut(data: data) {
+                throw InnerTubeError.notAuthenticated
+            }
             throw InnerTubeError.invalidResponse
         }
     }
 
     public func setSubscription(channelId: String, subscribe: Bool) async throws {
-        try requireAuth()
+        try await setSubscription(channelId: channelId, subscribe: subscribe, expectedSessionNamespace: nil)
+    }
+
+    public func setSubscription(channelId: String, subscribe: Bool, expectedSessionNamespace: String?) async throws {
+        try requireAuth(expectedSessionNamespace: expectedSessionNamespace)
         let path = subscribe ? "subscription/subscribe" : "subscription/unsubscribe"
         let data = try await post(
             path: path,
             extraBody: ["channelIds": [channelId]],
             allowTransportRetry: false,
-            allowLoggedOutRetry: false
+            allowLoggedOutRetry: false,
+            expectedSessionNamespace: expectedSessionNamespace
         )
-        guard !data.isEmpty, (try? JSONNode.parse(data: data))?.keys != nil else {
+        if Self.responseIndicatesLoggedOut(data: data) {
+            throw InnerTubeError.notAuthenticated
+        }
+        guard !data.isEmpty,
+              let root = try? JSONNode.parse(data: data),
+              root.keys != nil,
+              root["error"] == nil else {
             throw InnerTubeError.invalidResponse
         }
     }
 
     // MARK: - Request Mechanics
 
-    private func requireAuth() throws {
+    private func requireAuth(expectedSessionNamespace: String? = nil) throws {
         guard credentials.isAuthenticated else {
+            throw InnerTubeError.notAuthenticated
+        }
+        if let expectedSessionNamespace, sessionNamespace != expectedSessionNamespace {
             throw InnerTubeError.notAuthenticated
         }
     }
@@ -463,7 +501,8 @@ public actor InnerTubeClient: InnerTubeService {
         path: String,
         extraBody: [String: any Sendable] = [:],
         allowTransportRetry: Bool = true,
-        allowLoggedOutRetry: Bool = true
+        allowLoggedOutRetry: Bool = true,
+        expectedSessionNamespace: String? = nil
     ) async throws -> Data {
         guard var components = URLComponents(
             url: Self.baseEndpoint.appendingPathComponent(path),
@@ -476,15 +515,22 @@ public actor InnerTubeClient: InnerTubeService {
             throw InnerTubeError.invalidResponse
         }
 
+        if let expectedSessionNamespace, sessionNamespace != expectedSessionNamespace {
+            throw InnerTubeError.notAuthenticated
+        }
+
         let initialGeneration = credentialGeneration
-        let initialNamespace = credentials.cacheNamespace
+        let initialNamespace = sessionNamespace
         let initialWasAuthenticated = credentials.isAuthenticated
 
         for attempt in 0...1 {
             try Task.checkCancellation()
+            if let expectedSessionNamespace, sessionNamespace != expectedSessionNamespace {
+                throw InnerTubeError.notAuthenticated
+            }
             if attempt > 0 {
                 guard credentialGeneration == initialGeneration,
-                      credentials.cacheNamespace == initialNamespace,
+                      sessionNamespace == initialNamespace,
                       credentials.isAuthenticated == initialWasAuthenticated else {
                     throw initialWasAuthenticated ? InnerTubeError.notAuthenticated : InnerTubeError.invalidResponse
                 }
@@ -526,7 +572,7 @@ public actor InnerTubeClient: InnerTubeService {
                     && allowTransportRetry
                     && Self.isRecoverableTransportError(error)
                     && credentialGeneration == initialGeneration
-                    && credentials.cacheNamespace == initialNamespace
+                    && sessionNamespace == initialNamespace
                     && credentials.isAuthenticated == initialWasAuthenticated {
                     performSessionReset()
                     continue
@@ -579,11 +625,15 @@ public actor InnerTubeClient: InnerTubeService {
         let parsed = HTTPCookie.cookies(withResponseHeaderFields: headers, for: responseURL)
         guard !parsed.isEmpty else { return }
 
-        let previousNamespace = self.credentials.cacheNamespace
+        let expiredNamespace = self.sessionNamespace ?? self.credentials.cacheNamespace
         let updated = self.credentials.mergingResponseCookies(parsed, for: responseURL)
         let becameUnauthenticated = self.credentials.isAuthenticated && !updated.isAuthenticated
         self.credentials = updated
+        if self.sessionNamespace == nil, updated.isAuthenticated {
+            self.sessionNamespace = updated.cacheNamespace
+        }
         if becameUnauthenticated {
+            self.sessionNamespace = nil
             credentialGeneration &+= 1
             self.cachedTopbarPremium = nil
             self.cachedTopbarAvatarURL = nil
@@ -591,7 +641,7 @@ public actor InnerTubeClient: InnerTubeService {
             self.inFlightRecovery?.task.cancel()
             self.inFlightRecovery = nil
             if let handler = onSessionExpired {
-                Task { await handler(previousNamespace) }
+                Task { await handler(expiredNamespace) }
             }
         }
     }
@@ -607,7 +657,8 @@ public actor InnerTubeClient: InnerTubeService {
 
         let handler = sessionRecoveryHandler
         let hadHandler = (handler != nil)
-        let expectedNamespace = credentials.cacheNamespace
+        let expectedSessionNamespace = sessionNamespace
+        let expectedCredentialNamespace = credentials.cacheNamespace
         let recoveryID = UUID()
 
         let task = Task<Bool, Never> { [weak self] in
@@ -617,12 +668,13 @@ public actor InnerTubeClient: InnerTubeService {
             let applied = await self.applyRecoveredCredentials(
                 refreshed,
                 hadHandler: hadHandler,
-                expectedNamespace: expectedNamespace,
+                expectedSessionNamespace: expectedSessionNamespace,
+                expectedCredentialNamespace: expectedCredentialNamespace,
                 generation: generation
             )
             guard applied, !Task.isCancelled else { return false }
             await self.finishSessionRecoveryReset(generation: generation)
-            return await self.isRecoveryStillValid(expectedNamespace: expectedNamespace, generation: generation)
+            return await self.isRecoveryStillValid(expectedSessionNamespace: expectedSessionNamespace, generation: generation)
         }
 
         inFlightRecovery = (recoveryID, task)
@@ -636,16 +688,19 @@ public actor InnerTubeClient: InnerTubeService {
     private func applyRecoveredCredentials(
         _ refreshed: AuthCredentials?,
         hadHandler: Bool,
-        expectedNamespace: String?,
+        expectedSessionNamespace: String?,
+        expectedCredentialNamespace: String?,
         generation: UInt64
     ) -> Bool {
         guard generation == credentialGeneration,
               credentials.isAuthenticated,
-              credentials.cacheNamespace == expectedNamespace else {
+              sessionNamespace == expectedSessionNamespace else {
             return false
         }
         if let refreshed {
-            guard refreshed.isAuthenticated, refreshed.cacheNamespace == expectedNamespace else {
+            let matchesExpectedAccount = refreshed.cacheNamespace == expectedSessionNamespace
+                || (expectedCredentialNamespace != nil && refreshed.cacheNamespace == expectedCredentialNamespace)
+            guard refreshed.isAuthenticated, matchesExpectedAccount else {
                 return false
             }
             self.credentials = refreshed
@@ -663,10 +718,10 @@ public actor InnerTubeClient: InnerTubeService {
         await bootstrapClientContext()
     }
 
-    private func isRecoveryStillValid(expectedNamespace: String?, generation: UInt64) -> Bool {
+    private func isRecoveryStillValid(expectedSessionNamespace: String?, generation: UInt64) -> Bool {
         generation == credentialGeneration
             && credentials.isAuthenticated
-            && credentials.cacheNamespace == expectedNamespace
+            && sessionNamespace == expectedSessionNamespace
     }
 
     private static func isRecoverableTransportError(_ error: Error) -> Bool {

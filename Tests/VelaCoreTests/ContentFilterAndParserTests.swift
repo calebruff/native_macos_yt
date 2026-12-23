@@ -1021,4 +1021,270 @@ struct ContentFilterAndParserTests {
         )
         #expect(addDetails.isSavedToWatchLater == false)
     }
+
+    @Test("Feed parser rejects error payloads and unrecognized envelopes while allowing valid empty feeds")
+    func parseFeedRejectsErrorsAndAllowsValidEmptyFeeds() throws {
+        let apiErrorData = Data(#"{"error":{"code":500,"message":"backend error"}}"#.utf8)
+        #expect(throws: InnerTubeError.self) {
+            try InnerTubeParsers.parseFeed(data: apiErrorData, allowShelfSections: true)
+        }
+
+        let alertErrorData = Data(#"{"alerts":[{"alertRenderer":{"type":"ERROR"}}]}"#.utf8)
+        #expect(throws: InnerTubeError.self) {
+            try InnerTubeParsers.parseFeed(data: alertErrorData, allowShelfSections: true)
+        }
+
+        let alertWithContentsErrorData = Data("""
+        {
+          "alerts": [{"alertRenderer":{"type":"ERROR","text":{"simpleText":"Unable to load playlist"}}}],
+          "contents": {"twoColumnBrowseResultsRenderer":{"tabs":[]}}
+        }
+        """.utf8)
+        #expect(throws: InnerTubeError.self) {
+            try InnerTubeParsers.parseFeed(data: alertWithContentsErrorData, allowShelfSections: true)
+        }
+
+        let contextOnlyData = Data(#"{"responseContext":{}}"#.utf8)
+        #expect(throws: InnerTubeError.self) {
+            try InnerTubeParsers.parseFeed(data: contextOnlyData, allowShelfSections: true)
+        }
+
+        let emptyTabsData = Data(#"{"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[]}}}"#.utf8)
+        #expect(throws: InnerTubeError.self) {
+            try InnerTubeParsers.parseFeed(data: emptyTabsData, allowShelfSections: true)
+        }
+
+        let unknownData = Data(#"{"unexpected":true}"#.utf8)
+        #expect(throws: InnerTubeError.self) {
+            try InnerTubeParsers.parseFeed(data: unknownData, allowShelfSections: true)
+        }
+
+        let validEmptyBrowseJSON = """
+        {
+          "responseContext": {},
+          "contents": {
+            "twoColumnBrowseResultsRenderer": {
+              "tabs": [
+                {
+                  "tabRenderer": {
+                    "selected": true,
+                    "content": { "richGridRenderer": { "contents": [] } }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+        let emptyPage = try InnerTubeParsers.parseFeed(data: Data(validEmptyBrowseJSON.utf8), allowShelfSections: true)
+        #expect(emptyPage.items.isEmpty)
+        #expect(emptyPage.continuation == nil)
+
+        let shortsOnlyBrowseJSON = """
+        {
+          "contents": {
+            "twoColumnBrowseResultsRenderer": {
+              "tabs": [
+                {
+                  "tabRenderer": {
+                    "selected": true,
+                    "content": {
+                      "richGridRenderer": {
+                        "contents": [
+                          { "richItemRenderer": { "content": { "reelItemRenderer": { "videoId": "short_only" } } } }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+        let shortsOnlyPage = try InnerTubeParsers.parseFeed(data: Data(shortsOnlyBrowseJSON.utf8), allowShelfSections: true)
+        #expect(shortsOnlyPage.items.isEmpty)
+        #expect(shortsOnlyPage.continuation == nil)
+    }
+
+    @Test("Watch details scopes frameworkUpdates entity mutations by target ID and referenced entity key")
+    func parseWatchDetailsScopesEntityMutations() throws {
+        let multiEntityJSON = """
+        {
+          "contents": {
+            "twoColumnWatchNextResults": {
+              "results": {
+                "results": {
+                  "contents": [
+                    { "videoPrimaryInfoRenderer": { "title": { "simpleText": "Alpha" } } },
+                    {
+                      "videoSecondaryInfoRenderer": {
+                        "owner": {
+                          "videoOwnerRenderer": {
+                            "navigationEndpoint": { "browseEndpoint": { "browseId": "CH_TARGET" } }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "frameworkUpdates": {
+            "entityBatchUpdate": {
+              "mutations": [
+                { "payload": { "likeStatusEntity": { "videoId": "VID_TARGET", "likeStatus": "LIKE" } } },
+                { "payload": { "likeStatusEntity": { "videoId": "VID_OTHER", "likeStatus": "DISLIKE" } } },
+                { "payload": { "subscriptionStateEntity": { "channelId": "CH_TARGET", "subscribed": true } } },
+                { "payload": { "subscriptionStateEntity": { "channelId": "CH_OTHER", "subscribed": false } } },
+                { "payload": { "watchLaterStatusEntity": { "videoId": "VID_TARGET", "isSaved": true } } },
+                { "payload": { "watchLaterStatusEntity": { "videoId": "VID_OTHER", "isSaved": false } } }
+              ]
+            }
+          }
+        }
+        """
+        let details = try InnerTubeParsers.parseWatchDetails(videoId: "VID_TARGET", data: Data(multiEntityJSON.utf8))
+        #expect(details.channelId == "CH_TARGET")
+        #expect(details.isLiked)
+        #expect(details.isSubscribed)
+        #expect(details.isSavedToWatchLater == true)
+
+        let mismatchedSingleEntityJSON = """
+        {
+          "contents": { "twoColumnWatchNextResults": { "results": { "results": { "contents": [] } } } },
+          "frameworkUpdates": {
+            "entityBatchUpdate": {
+              "mutations": [
+                { "payload": { "likeStatusEntity": { "videoId": "VID_OTHER", "likeStatus": "LIKE" } } },
+                { "payload": { "subscriptionStateEntity": { "channelId": "CH_OTHER", "subscribed": true } } },
+                { "payload": { "watchLaterStatusEntity": { "videoId": "VID_OTHER", "isSaved": true } } }
+              ]
+            }
+          }
+        }
+        """
+        let mismatched = try InnerTubeParsers.parseWatchDetails(
+            videoId: "VID_TARGET",
+            data: Data(mismatchedSingleEntityJSON.utf8)
+        )
+        #expect(!mismatched.isLiked)
+        #expect(!mismatched.isSubscribed)
+        #expect(mismatched.isSavedToWatchLater == nil)
+
+        let keyedMutationJSON = """
+        {
+          "contents": {
+            "twoColumnWatchNextResults": {
+              "results": {
+                "results": {
+                  "contents": [
+                    {
+                      "videoPrimaryInfoRenderer": {
+                        "videoActions": {
+                          "menuRenderer": {
+                            "topLevelButtons": [
+                              {
+                                "segmentedLikeDislikeButtonViewModel": {
+                                  "likeButtonViewModel": {
+                                    "likeButtonViewModel": {
+                                      "likeStatusEntityKey": "KEY_LIKE_MAIN"
+                                    }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "videoSecondaryInfoRenderer": {
+                        "subscribeButton": {
+                          "subscribeButtonViewModel": {
+                            "stateEntityStoreKey": "KEY_SUB_MAIN"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "frameworkUpdates": {
+            "entityBatchUpdate": {
+              "mutations": [
+                { "entityKey": "KEY_LIKE_MAIN", "payload": { "likeStatusEntity": { "likeStatus": "LIKE" } } },
+                { "entityKey": "KEY_LIKE_NOISE", "payload": { "likeStatusEntity": { "likeStatus": "DISLIKE" } } },
+                { "entityKey": "KEY_SUB_MAIN", "payload": { "subscriptionStateEntity": { "subscribed": true } } },
+                { "entityKey": "KEY_SUB_NOISE", "payload": { "subscriptionStateEntity": { "subscribed": false } } },
+                { "entityKey": "KEY_WL_A", "payload": { "watchLaterStatusEntity": { "isSaved": false } } },
+                { "entityKey": "KEY_WL_B", "payload": { "watchLaterStatusEntity": { "isSaved": true } } }
+              ]
+            }
+          }
+        }
+        """
+        let keyed = try InnerTubeParsers.parseWatchDetails(videoId: "VID_KEYED", data: Data(keyedMutationJSON.utf8))
+        #expect(keyed.isLiked)
+        #expect(keyed.isSubscribed)
+        // Multiple untagged watch-later entities with no referenced key remain unknown rather than blindly using the last one.
+        #expect(keyed.isSavedToWatchLater == nil)
+
+        // Single entity with explicitly mismatched entityKey cannot supply button status.
+        let singleWrongKeyJSON = """
+        {
+          "contents": {
+            "twoColumnWatchNextResults": {
+              "results": {
+                "results": {
+                  "contents": [
+                    {
+                      "videoPrimaryInfoRenderer": {
+                        "videoActions": {
+                          "menuRenderer": {
+                            "topLevelButtons": [
+                              {
+                                "segmentedLikeDislikeButtonViewModel": {
+                                  "likeButtonViewModel": {
+                                    "likeButtonViewModel": { "likeStatusEntityKey": "MAIN_LIKE" }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "videoSecondaryInfoRenderer": {
+                        "subscribeButton": {
+                          "subscribeButtonViewModel": { "stateEntityStoreKey": "MAIN_SUB" }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "frameworkUpdates": {
+            "entityBatchUpdate": {
+              "mutations": [
+                { "entityKey": "OTHER_LIKE", "payload": { "likeStatusEntity": { "likeStatus": "LIKE" } } },
+                { "entityKey": "OTHER_SUB", "payload": { "subscriptionStateEntity": { "subscribed": true } } }
+              ]
+            }
+          }
+        }
+        """
+        let wrongKeyDetails = try InnerTubeParsers.parseWatchDetails(
+            videoId: "VID_WRONG_KEY",
+            data: Data(singleWrongKeyJSON.utf8)
+        )
+        #expect(!wrongKeyDetails.isLiked)
+        #expect(!wrongKeyDetails.isSubscribed)
+    }
 }

@@ -214,22 +214,37 @@ public final class AppState {
     @ObservationIgnored private var watchLaterRemovedBeforeMergeIDs: Set<String> = []
     @ObservationIgnored private var watchLaterMutationVersion: UInt64 = 0
     @ObservationIgnored private var watchLaterLocalMutations: [String: (version: UInt64, saved: Bool)] = [:]
+    @ObservationIgnored private var watchLaterReadSequence: UInt64 = 0
+    @ObservationIgnored private var lastAppliedWatchLaterReadSequence: UInt64 = 0
+    @ObservationIgnored private var subscriptionMutationVersion: UInt64 = 0
+    @ObservationIgnored private var subscriptionLocalMutations: [String: (version: UInt64, subscribed: Bool, summary: ChannelSummary?)] = [:]
+    @ObservationIgnored private var channelsSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var channelsSaveTaskID: UInt64 = 0
     @ObservationIgnored private var pendingSearchHistoryDiskMergeNamespace: String?
     @ObservationIgnored private var searchHistoryRemovedBeforeMergeQueries: Set<String> = []
     @ObservationIgnored private var searchHistoryClearedBeforeMerge = false
     @ObservationIgnored private var searchHistoryMutationVersion: UInt64 = 0
     @ObservationIgnored private var sidebarMetadataTask: Task<(channels: [ChannelSummary]?, playlists: [PlaylistSummary]?, account: AccountInfo?, watchLaterPage: FeedPage?), Never>?
     @ObservationIgnored private var playlistRefreshTask: Task<[PlaylistSummary]?, Never>?
-    @ObservationIgnored private var playlistThumbnailTasks: [String: Task<URL?, Never>] = [:]
+    @ObservationIgnored private var playlistThumbnailTasks: [String: (id: UUID, task: Task<URL?, Never>)] = [:]
     @ObservationIgnored private var attemptedPlaylistThumbnailIDs: Set<String> = []
     @ObservationIgnored private var avatarLoadTask: Task<Void, Never>?
     @ObservationIgnored private var destinationRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionTransitionTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionTransitionTaskID: UInt64 = 0
+    @ObservationIgnored private var activeSessionTransitionNamespace: String?
+    @ObservationIgnored private var appliedSessionNamespace: String?
+    @ObservationIgnored private var watchLaterFeedNeedsRefresh = false
+    @ObservationIgnored private var videoTabAccessTick: UInt64 = 0
+    @ObservationIgnored private var videoTabLastAccessedTick: [UUID: UInt64] = [:]
     @ObservationIgnored private var searchHistorySaveTask: Task<Void, Never>?
     @ObservationIgnored private var searchHistorySaveTaskID: UInt64 = 0
     @ObservationIgnored private var watchLaterSaveTask: Task<Void, Never>?
     @ObservationIgnored private var watchLaterSaveTaskID: UInt64 = 0
     @ObservationIgnored private var sidebarMetadataRequestID: UInt64 = 0
     @ObservationIgnored private var playlistRefreshRequestID: UInt64 = 0
+    @ObservationIgnored private var playlistsStateWriteVersion: UInt64 = 0
+    @ObservationIgnored private var externalSessionTransitionCount: UInt64 = 0
 
     @ObservationIgnored private var lastActivatedDestination: SidebarDestination?
     @ObservationIgnored private var lastActivatedAt: Date = .distantPast
@@ -289,6 +304,12 @@ public final class AppState {
         self.watchLaterOwnerNamespace = initialNamespace
         self.playlistsOwnerNamespace = initialNamespace
         self.searchHistoryOwnerNamespace = initialNamespace
+        self.appliedSessionNamespace = initialNamespace
+        if let authManager = auth as? AuthSessionManager {
+            authManager.onAccountWillChange = { [weak self] in
+                self?.handleAccountWillChange()
+            }
+        }
         if let embed = self.embedPlayerEngine {
             embed.onRestoreFromPictureInPicture = { [weak self] in
                 self?.restoreFromPictureInPicture()
@@ -395,20 +416,21 @@ public final class AppState {
         await attachInnerTubeRecoveryHandlerIfNeeded()
         guard !Task.isCancelled, !isSigningOut else { return }
 
-        let startGeneration = sessionGeneration
+        let startExternalTransitions = externalSessionTransitionCount
         let startNamespace = currentCacheNamespace
 
         await auth.restoreSession()
-        guard startGeneration == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
+        guard startExternalTransitions == externalSessionTransitionCount, !Task.isCancelled, !isSigningOut else { return }
         syncAdBlockStateFromAccountContext()
 
         await innerTube.updateCredentials(auth.credentials)
-        guard startGeneration == sessionGeneration, !Task.isCancelled, !isSigningOut else { return }
+        guard startExternalTransitions == externalSessionTransitionCount, !Task.isCancelled, !isSigningOut else { return }
 
         if currentCacheNamespace != startNamespace {
             sessionGeneration &+= 1
             resetAllFeeds()
         }
+        appliedSessionNamespace = auth.isAuthenticated ? currentCacheNamespace : nil
         let generation = sessionGeneration
 
         if auth.isAuthenticated, let namespace = currentCacheNamespace {
@@ -439,6 +461,37 @@ public final class AppState {
 
     public func onAuthenticated() async {
         guard !isSigningOut else { return }
+        externalSessionTransitionCount &+= 1
+        let targetNamespace = currentCacheNamespace
+        if let existingTask = sessionTransitionTask,
+           activeSessionTransitionNamespace == targetNamespace {
+            await existingTask.value
+            return
+        }
+        sessionTransitionTask?.cancel()
+        sessionTransitionTaskID &+= 1
+        let transitionID = sessionTransitionTaskID
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performAuthenticatedTransition()
+        }
+        sessionTransitionTask = task
+        activeSessionTransitionNamespace = targetNamespace
+        await task.value
+        if sessionTransitionTaskID == transitionID {
+            sessionTransitionTask = nil
+            activeSessionTransitionNamespace = nil
+        }
+    }
+
+    private func handleAccountWillChange() {
+        guard !isSigningOut else { return }
+        appliedSessionNamespace = nil
+        resetSessionPresentationAndState()
+    }
+
+    private func performAuthenticatedTransition() async {
+        guard !isSigningOut, !Task.isCancelled else { return }
         await attachInnerTubeRecoveryHandlerIfNeeded()
         guard !isSigningOut, !Task.isCancelled else { return }
         while !isSigningOut, !Task.isCancelled, auth.isAuthenticated, let targetNamespace = currentCacheNamespace {
@@ -462,6 +515,7 @@ public final class AppState {
         }
         guard !isSigningOut, !Task.isCancelled else { return }
         resetSessionPresentationAndState()
+        appliedSessionNamespace = auth.isAuthenticated ? currentCacheNamespace : nil
 
         let generation = sessionGeneration
         await innerTube.updateCredentials(auth.credentials)
@@ -492,6 +546,13 @@ public final class AppState {
         isSigningOut = true
         defer { isSigningOut = false }
 
+        externalSessionTransitionCount &+= 1
+        sessionTransitionTaskID &+= 1
+        sessionTransitionTask?.cancel()
+        sessionTransitionTask = nil
+        activeSessionTransitionNamespace = nil
+        appliedSessionNamespace = nil
+
         resetSessionPresentationAndState()
         await innerTube.updateCredentials(AuthCredentials(cookieHeader: ""))
         await auth.signOut()
@@ -502,6 +563,9 @@ public final class AppState {
     private func loadCachedAccountState(namespace: String, generation: UInt64) async {
         let cachedChannels = await snapshotCache.load([ChannelSummary].self, key: "subscribed_channels", namespace: namespace)
         guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
+        channelsSaveTask?.cancel()
+        channelsSaveTask = nil
+        subscriptionLocalMutations.removeAll()
         subscribedChannels = cachedChannels ?? []
 
         let cachedPlaylists = await snapshotCache.load([PlaylistSummary].self, key: "user_playlists", namespace: namespace)
@@ -562,11 +626,26 @@ public final class AppState {
     }
 
     public func syncSessionCookiesIfNeeded() async {
-        guard !isSigningOut, auth.isAuthenticated else { return }
+        if let existingTransition = sessionTransitionTask {
+            await existingTransition.value
+        }
+        if !isSigningOut, auth.isAuthenticated, currentCacheNamespace != appliedSessionNamespace {
+            await onAuthenticated()
+            return
+        }
+        guard !isSigningOut else { return }
+        if !auth.isAuthenticated {
+            if appliedSessionNamespace != nil {
+                await handleSessionExpired()
+            }
+            return
+        }
         let generation = sessionGeneration
         switch await auth.syncSessionCookies() {
         case .unchanged, .cookiesRefreshed:
-            break
+            if auth.isAuthenticated, currentCacheNamespace != appliedSessionNamespace {
+                await onAuthenticated()
+            }
         case .accountChanged:
             await onAuthenticated()
         case .sessionExpired:
@@ -594,10 +673,7 @@ public final class AppState {
     }
 
     func handleServerSessionExpired(expiredNamespace: String?) async {
-        guard !isSigningOut, auth.isAuthenticated else { return }
-        if let expiredNamespace, auth.credentials.cacheNamespace != expiredNamespace {
-            return
-        }
+        guard !isSigningOut else { return }
         let generation = sessionGeneration
         let expired = await auth.expireSession(expectedNamespace: expiredNamespace)
         guard expired else { return }
@@ -609,6 +685,8 @@ public final class AppState {
         if let expectedGeneration, sessionGeneration != expectedGeneration {
             return
         }
+        externalSessionTransitionCount &+= 1
+        appliedSessionNamespace = nil
         resetSessionPresentationAndState()
         await innerTube.updateCredentials(AuthCredentials(cookieHeader: ""))
     }
@@ -633,8 +711,13 @@ public final class AppState {
         let generation = sessionGeneration
         sidebarMetadataRequestID &+= 1
         let requestID = sidebarMetadataRequestID
+        playlistsStateWriteVersion &+= 1
+        let playlistsWriteVersion = playlistsStateWriteVersion
+        watchLaterReadSequence &+= 1
+        let watchLaterReadTicket = watchLaterReadSequence
         guard let namespace = currentCacheNamespace else { return }
         let watchLaterMutationVersionAtStart = watchLaterMutationVersion
+        let subscriptionMutationVersionAtStart = subscriptionMutationVersion
         isLoadingSidebarMetadata = true
 
         let client = innerTube
@@ -663,8 +746,13 @@ public final class AppState {
         }
 
         if let channels {
-            subscribedChannels = channels
-            await snapshotCache.save(channels, key: "subscribed_channels", namespace: namespace)
+            let reconciledChannels = Self.reconcileChannels(
+                channels,
+                applying: subscriptionLocalMutations,
+                newerThan: subscriptionMutationVersionAtStart
+            )
+            subscribedChannels = reconciledChannels
+            persistSubscribedChannels(reconciledChannels, namespace: namespace)
         }
         guard !isSigningOut,
               generation == sessionGeneration,
@@ -673,14 +761,19 @@ public final class AppState {
               auth.isAuthenticated,
               currentCacheNamespace == namespace else { return }
 
-        if let playlists {
-            guard let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation),
-                  sidebarMetadataRequestID == requestID else {
-                return
+        if let playlists, playlistsStateWriteVersion == playlistsWriteVersion {
+            if let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation),
+               !isSigningOut,
+               generation == sessionGeneration,
+               sidebarMetadataRequestID == requestID,
+               playlistsStateWriteVersion == playlistsWriteVersion,
+               !Task.isCancelled,
+               auth.isAuthenticated,
+               currentCacheNamespace == namespace {
+                mergePlaylistsPreservingThumbnails(playlists, existing: existingPlaylists)
+                playlistsOwnerNamespace = namespace
+                await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
             }
-            mergePlaylistsPreservingThumbnails(playlists, existing: existingPlaylists)
-            playlistsOwnerNamespace = namespace
-            await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
         }
         guard !isSigningOut,
               generation == sessionGeneration,
@@ -689,13 +782,16 @@ public final class AppState {
               auth.isAuthenticated,
               currentCacheNamespace == namespace else { return }
 
-        if let watchLaterPage {
+        if let watchLaterPage, watchLaterReadTicket >= lastAppliedWatchLaterReadSequence {
             let loadedIDs = Set(watchLaterPage.items.map(\.id))
+            var mergedOwner = watchLaterOwnerNamespace
+            var mergedIDs: Set<String>
+            var shouldClearDiskMerge = false
             if watchLaterPage.continuation == nil {
-                watchLaterVideoIDs = loadedIDs
-                watchLaterOwnerNamespace = namespace
+                mergedIDs = loadedIDs
+                mergedOwner = namespace
             } else if watchLaterOwnerNamespace == namespace {
-                watchLaterVideoIDs.formUnion(loadedIDs)
+                mergedIDs = watchLaterVideoIDs.union(loadedIDs)
             } else {
                 let cachedIDs = await snapshotCache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace) ?? []
                 guard !isSigningOut,
@@ -705,30 +801,63 @@ public final class AppState {
                       auth.isAuthenticated,
                       currentCacheNamespace == namespace else { return }
                 if watchLaterOwnerNamespace == namespace {
+                    mergedIDs = watchLaterVideoIDs
                     if pendingWatchLaterDiskMergeNamespace == namespace {
-                        watchLaterVideoIDs.formUnion(cachedIDs.subtracting(watchLaterRemovedBeforeMergeIDs))
+                        mergedIDs.formUnion(cachedIDs.subtracting(watchLaterRemovedBeforeMergeIDs))
                     }
-                    watchLaterVideoIDs.formUnion(loadedIDs)
+                    mergedIDs.formUnion(loadedIDs)
                 } else {
-                    watchLaterVideoIDs = cachedIDs.union(loadedIDs)
-                    watchLaterOwnerNamespace = namespace
+                    mergedIDs = cachedIDs.union(loadedIDs)
+                    mergedOwner = namespace
                 }
             }
-            for (videoId, mutation) in watchLaterLocalMutations where mutation.version > watchLaterMutationVersionAtStart {
-                if mutation.saved {
-                    watchLaterVideoIDs.insert(videoId)
-                } else {
-                    watchLaterVideoIDs.remove(videoId)
+            if watchLaterReadTicket >= lastAppliedWatchLaterReadSequence {
+                lastAppliedWatchLaterReadSequence = watchLaterReadTicket
+                for (videoId, mutation) in watchLaterLocalMutations where mutation.version > watchLaterMutationVersionAtStart {
+                    if mutation.saved {
+                        mergedIDs.insert(videoId)
+                    } else {
+                        mergedIDs.remove(videoId)
+                    }
                 }
-            }
-            let appliedVersion = watchLaterMutationVersion
-            watchLaterSaveTask?.cancel()
-            watchLaterSaveTask = nil
-            pendingWatchLaterDiskMergeNamespace = nil
-            watchLaterRemovedBeforeMergeIDs.removeAll()
-            await snapshotCache.save(watchLaterVideoIDs, key: "watch_later_ids", namespace: namespace)
-            if generation == sessionGeneration, currentCacheNamespace == namespace {
-                watchLaterLocalMutations = watchLaterLocalMutations.filter { $0.value.version > appliedVersion }
+                watchLaterVideoIDs = mergedIDs
+                watchLaterOwnerNamespace = mergedOwner
+                shouldClearDiskMerge = true
+                let authoritativeWatchLaterIDs = mergedIDs
+                if watchLaterPage.continuation == nil {
+                    for store in watchStoresByTabID.values {
+                        let localVersion = watchLaterLocalMutations[store.activeVideoId]?.version ?? 0
+                        if localVersion <= watchLaterMutationVersionAtStart {
+                            store.syncExternalWatchLaterState(
+                                for: store.activeVideoId,
+                                saved: authoritativeWatchLaterIDs.contains(store.activeVideoId)
+                            )
+                        }
+                    }
+                } else {
+                    for store in watchStoresByTabID.values {
+                        let videoId = store.activeVideoId
+                        guard loadedIDs.contains(videoId) else { continue }
+                        let localVersion = watchLaterLocalMutations[videoId]?.version ?? 0
+                        if localVersion <= watchLaterMutationVersionAtStart {
+                            store.syncExternalWatchLaterState(for: videoId, saved: true)
+                        }
+                    }
+                }
+                if shouldClearDiskMerge {
+                    watchLaterSaveTask?.cancel()
+                    watchLaterSaveTask = nil
+                    pendingWatchLaterDiskMergeNamespace = nil
+                    watchLaterRemovedBeforeMergeIDs.removeAll()
+                }
+                await snapshotCache.save(watchLaterVideoIDs, key: "watch_later_ids", namespace: namespace)
+                if generation == sessionGeneration,
+                   currentCacheNamespace == namespace,
+                   watchLaterLocalMutations.count > 256,
+                   watchLaterMutationVersion > 128 {
+                    let cutoff = watchLaterMutationVersion - 128
+                    watchLaterLocalMutations = watchLaterLocalMutations.filter { $0.value.version >= cutoff }
+                }
             }
         }
         guard !isSigningOut,
@@ -775,6 +904,8 @@ public final class AppState {
         let generation = sessionGeneration
         playlistRefreshRequestID &+= 1
         let requestID = playlistRefreshRequestID
+        playlistsStateWriteVersion &+= 1
+        let playlistsWriteVersion = playlistsStateWriteVersion
         guard let namespace = currentCacheNamespace else { return }
         isLoadingPlaylists = true
 
@@ -792,6 +923,7 @@ public final class AppState {
         guard !isSigningOut,
               generation == sessionGeneration,
               playlistRefreshRequestID == requestID,
+              playlistsStateWriteVersion == playlistsWriteVersion,
               !Task.isCancelled,
               auth.isAuthenticated,
               currentCacheNamespace == namespace else {
@@ -800,7 +932,8 @@ public final class AppState {
 
         if let playlists {
             guard let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation),
-                  playlistRefreshRequestID == requestID else {
+                  playlistRefreshRequestID == requestID,
+                  playlistsStateWriteVersion == playlistsWriteVersion else {
                 return
             }
             attemptedPlaylistThumbnailIDs.removeAll()
@@ -815,25 +948,58 @@ public final class AppState {
               auth.isAuthenticated,
               let namespace = currentCacheNamespace,
               playlistsOwnerNamespace == namespace else { return }
-        guard !attemptedPlaylistThumbnailIDs.contains(playlist.id) else { return }
-        guard playlistThumbnailTasks[playlist.id] == nil else { return }
-        guard let current = userPlaylists.first(where: { $0.id == playlist.id }),
+        let generation = sessionGeneration
+        let playlistID = playlist.id
+
+        while let existing = playlistThumbnailTasks[playlistID] {
+            let wasCancelledAtEntry = existing.task.isCancelled
+            _ = await existing.task.value
+            guard !isSigningOut,
+                  generation == sessionGeneration,
+                  !Task.isCancelled,
+                  auth.isAuthenticated,
+                  currentCacheNamespace == namespace,
+                  playlistsOwnerNamespace == namespace else {
+                return
+            }
+            if existing.task.isCancelled || wasCancelledAtEntry {
+                if playlistThumbnailTasks[playlistID]?.id == existing.id {
+                    playlistThumbnailTasks[playlistID] = nil
+                    attemptedPlaylistThumbnailIDs.remove(playlistID)
+                }
+                continue
+            }
+            return
+        }
+
+        guard !attemptedPlaylistThumbnailIDs.contains(playlistID) else { return }
+        guard let current = userPlaylists.first(where: { $0.id == playlistID }),
               current.thumbnailURL == nil else {
             return
         }
 
-        attemptedPlaylistThumbnailIDs.insert(playlist.id)
-        let generation = sessionGeneration
-        let playlistID = playlist.id
+        attemptedPlaylistThumbnailIDs.insert(playlistID)
+        let requestID = UUID()
         let client = innerTube
         let task = Task<URL?, Never> {
             try? await client.fetchPlaylistLatestThumbnail(playlistId: playlistID)
         }
-        playlistThumbnailTasks[playlistID] = task
+        playlistThumbnailTasks[playlistID] = (id: requestID, task: task)
 
-        let thumbURL = await task.value
-        if generation == sessionGeneration {
+        let thumbURL = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+
+        if generation == sessionGeneration && playlistThumbnailTasks[playlistID]?.id == requestID {
             playlistThumbnailTasks[playlistID] = nil
+            if Task.isCancelled || task.isCancelled {
+                attemptedPlaylistThumbnailIDs.remove(playlistID)
+                return
+            }
+        } else if Task.isCancelled || task.isCancelled {
+            return
         }
 
         guard !isSigningOut,
@@ -851,7 +1017,11 @@ public final class AppState {
         updated[index] = updated[index].withThumbnailURL(thumbURL)
         userPlaylists = updated
         await snapshotCache.save(updated, key: "user_playlists", namespace: namespace)
-        await thumbnailPipeline.prefetch(urls: [thumbURL], maxPixelSize: 640)
+        let targetPixels = ThumbnailPipeline.targetPixelSize(
+            points: ThumbnailPipeline.defaultCardThumbnailPoints,
+            displayScale: ThumbnailPipeline.defaultDisplayScale()
+        )
+        await thumbnailPipeline.prefetch(urls: [thumbURL], maxPixelSize: targetPixels)
     }
 
     private func resolvePlaylistsForMerge(namespace: String, generation: UInt64) async -> [PlaylistSummary]? {
@@ -1018,18 +1188,74 @@ public final class AppState {
             }
         }
 
-        let onItemsLoaded: (@MainActor ([VideoItem]) -> Void)?
+        let onWatchLaterRefreshStarted: (@MainActor () -> UInt64)?
+        let externalVersionProvider: (@MainActor () -> UInt64)?
+        let externalItemFilter: (@MainActor ([VideoItem], UInt64) -> [VideoItem])?
+        let onFeedPageLoaded: (@MainActor (FeedPageLoadOutcome) -> Void)?
         if source == .watchLater {
-            onItemsLoaded = { [weak self] items in
+            onWatchLaterRefreshStarted = { [weak self] in
                 guard let self,
                       let expectedNamespace,
                       !self.isSigningOut,
                       self.sessionGeneration == generation,
                       self.auth.isAuthenticated,
-                      self.currentCacheNamespace == expectedNamespace else { return }
-                let loadedIDs = Set(items.map(\.id))
+                      self.currentCacheNamespace == expectedNamespace else {
+                    return 0
+                }
+                self.watchLaterReadSequence &+= 1
+                return self.watchLaterReadSequence
+            }
+            externalVersionProvider = { [weak self] in
+                guard let self,
+                      let expectedNamespace,
+                      !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.auth.isAuthenticated,
+                      self.currentCacheNamespace == expectedNamespace else {
+                    return 0
+                }
+                return self.watchLaterMutationVersion
+            }
+            externalItemFilter = { [weak self] candidateItems, startVersion in
+                guard let self,
+                      let expectedNamespace,
+                      !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.auth.isAuthenticated,
+                      self.currentCacheNamespace == expectedNamespace else {
+                    return candidateItems
+                }
+                return candidateItems.filter { item in
+                    if let mutation = self.watchLaterLocalMutations[item.id],
+                       mutation.version > startVersion,
+                       !mutation.saved {
+                        return false
+                    }
+                    return true
+                }
+            }
+            onFeedPageLoaded = { [weak self] outcome in
+                guard let self,
+                      let expectedNamespace,
+                      !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.auth.isAuthenticated,
+                      self.currentCacheNamespace == expectedNamespace else {
+                    return
+                }
+                if outcome.readVersionAtStart > 0 {
+                    guard outcome.readVersionAtStart >= self.lastAppliedWatchLaterReadSequence else {
+                        return
+                    }
+                    self.lastAppliedWatchLaterReadSequence = outcome.readVersionAtStart
+                }
+                let loadedIDs = Set(outcome.items.map(\.id))
                 let ownerChanged = self.watchLaterOwnerNamespace != expectedNamespace
-                if ownerChanged {
+                if outcome.reconcilesCompleteCollection {
+                    self.watchLaterVideoIDs = loadedIDs
+                    self.watchLaterOwnerNamespace = expectedNamespace
+                    self.watchLaterRemovedBeforeMergeIDs.removeAll()
+                } else if ownerChanged {
                     self.watchLaterVideoIDs = loadedIDs
                     self.watchLaterOwnerNamespace = expectedNamespace
                     self.watchLaterRemovedBeforeMergeIDs.removeAll()
@@ -1039,10 +1265,44 @@ public final class AppState {
                         self.watchLaterRemovedBeforeMergeIDs.subtract(loadedIDs)
                     }
                 }
-                self.persistWatchLaterIDs(namespace: expectedNamespace, mergeDiskCache: ownerChanged)
+                for (videoId, mutation) in self.watchLaterLocalMutations where mutation.version > outcome.externalVersionAtStart {
+                    if mutation.saved {
+                        self.watchLaterVideoIDs.insert(videoId)
+                    } else {
+                        self.watchLaterVideoIDs.remove(videoId)
+                    }
+                }
+                let syncedIDs = self.watchLaterVideoIDs
+                if outcome.reconcilesCompleteCollection {
+                    for store in self.watchStoresByTabID.values {
+                        let localVersion = self.watchLaterLocalMutations[store.activeVideoId]?.version ?? 0
+                        if localVersion <= outcome.externalVersionAtStart {
+                            store.syncExternalWatchLaterState(
+                                for: store.activeVideoId,
+                                saved: syncedIDs.contains(store.activeVideoId)
+                            )
+                        }
+                    }
+                } else {
+                    for store in self.watchStoresByTabID.values {
+                        let videoId = store.activeVideoId
+                        guard loadedIDs.contains(videoId) else { continue }
+                        let localVersion = self.watchLaterLocalMutations[videoId]?.version ?? 0
+                        if localVersion <= outcome.externalVersionAtStart {
+                            store.syncExternalWatchLaterState(for: videoId, saved: true)
+                        }
+                    }
+                }
+                self.persistWatchLaterIDs(
+                    namespace: expectedNamespace,
+                    mergeDiskCache: ownerChanged && !outcome.reconcilesCompleteCollection
+                )
             }
         } else {
-            onItemsLoaded = nil
+            onWatchLaterRefreshStarted = nil
+            externalVersionProvider = nil
+            externalItemFilter = nil
+            onFeedPageLoaded = nil
         }
 
         let created = FeedStore(
@@ -1050,7 +1310,10 @@ public final class AppState {
             snapshotCache: snapshotCache,
             thumbnailPipeline: thumbnailPipeline,
             cacheNamespace: expectedNamespace,
-            onItemsLoaded: onItemsLoaded,
+            onRefreshStarted: onWatchLaterRefreshStarted,
+            externalVersionProvider: externalVersionProvider,
+            externalItemFilter: externalItemFilter,
+            onFeedPageLoaded: onFeedPageLoaded,
             isSessionActive: { [weak self] in
                 guard let self else { return false }
                 return !self.isSigningOut
@@ -1141,12 +1404,23 @@ public final class AppState {
             }
         } else if let source = destination.feedSource,
                   let existing = feedStores[source],
-                  (isReselectingCurrent || existing.isStale(maxAge: 60)) {
+                  (isReselectingCurrent || existing.isStale(maxAge: 60) || (source == .watchLater && watchLaterFeedNeedsRefresh)) {
+            let forceRefresh = isReselectingCurrent || (source == .watchLater && watchLaterFeedNeedsRefresh)
+            let watchLaterMutationVersionAtStart = watchLaterMutationVersion
+            let expectedNamespace = currentCacheNamespace
             destinationRefreshTask = Task { [weak self] in
                 guard let self, self.sessionGeneration == generation else { return }
                 await self.syncSessionCookiesIfNeeded()
                 guard !self.isSigningOut, self.sessionGeneration == generation, !Task.isCancelled else { return }
-                await existing.refresh(using: self.innerTube, force: isReselectingCurrent)
+                let succeeded = await existing.performRefresh(using: self.innerTube, force: forceRefresh)
+                if source == .watchLater,
+                   succeeded,
+                   !self.isSigningOut,
+                   self.sessionGeneration == generation,
+                   self.currentCacheNamespace == expectedNamespace,
+                   self.watchLaterMutationVersion == watchLaterMutationVersionAtStart {
+                    self.watchLaterFeedNeedsRefresh = false
+                }
             }
         }
     }
@@ -1171,6 +1445,7 @@ public final class AppState {
     public func selectVideoTab(_ tabID: UUID, autoStartIfIdle: Bool = true) {
         guard openVideoTabs.contains(where: { $0.id == tabID }) else { return }
         captureActivePlayerSession()
+        markVideoTabAccessed(tabID)
         activeVideoTabID = tabID
 
         if activePlayerTabID == nil {
@@ -1187,6 +1462,37 @@ public final class AppState {
     public func selectBrowseTab() {
         captureActivePlayerSession()
         activeVideoTabID = nil
+        refreshWatchLaterFeedIfNeededOnBrowseView()
+    }
+
+    private func refreshWatchLaterFeedIfNeededOnBrowseView() {
+        guard !isSigningOut,
+              auth.isAuthenticated,
+              activeVideoTabID == nil,
+              navigationPath.isEmpty,
+              activeFeedSource == .watchLater,
+              watchLaterFeedNeedsRefresh,
+              let watchLaterStore = feedStores[.watchLater] else {
+            return
+        }
+        let generation = sessionGeneration
+        let expectedNamespace = currentCacheNamespace
+        let mutationVersionAtStart = watchLaterMutationVersion
+        destinationRefreshTask?.cancel()
+        destinationRefreshTask = Task { [weak self] in
+            guard let self, self.sessionGeneration == generation else { return }
+            await self.syncSessionCookiesIfNeeded()
+            guard !self.isSigningOut, self.sessionGeneration == generation, !Task.isCancelled else { return }
+            let succeeded = await watchLaterStore.performRefresh(using: self.innerTube, force: true)
+            guard succeeded,
+                  !self.isSigningOut,
+                  self.sessionGeneration == generation,
+                  self.currentCacheNamespace == expectedNamespace,
+                  self.watchLaterMutationVersion == mutationVersionAtStart else {
+                return
+            }
+            self.watchLaterFeedNeedsRefresh = false
+        }
     }
 
     public func activatePlayback(
@@ -1196,18 +1502,16 @@ public final class AppState {
     ) {
         guard openVideoTabs.contains(where: { $0.id == tabID }) else { return }
 
-        if let previousPlayerID = activePlayerTabID, previousPlayerID != tabID {
+        if activePlayerTabID != nil {
             captureActivePlayerSession()
             if playerEngine.isPictureInPictureActive {
                 pictureInPictureTabID = nil
                 pictureInPictureRoute = nil
                 playerEngine.exitPictureInPicture()
             }
-        } else if activePlayerTabID == tabID && playerEngine.isPictureInPictureActive {
-            pictureInPictureTabID = nil
-            pictureInPictureRoute = nil
-            playerEngine.exitPictureInPicture()
         }
+
+        markVideoTabAccessed(tabID)
 
         guard let index = openVideoTabs.firstIndex(where: { $0.id == tabID }) else { return }
         var tab = openVideoTabs[index]
@@ -1266,6 +1570,7 @@ public final class AppState {
 
         openVideoTabs.remove(at: index)
         watchStoresByTabID.removeValue(forKey: tabID)
+        videoTabLastAccessedTick.removeValue(forKey: tabID)
 
         if pictureInPictureTabID == tabID {
             pictureInPictureTabID = nil
@@ -1279,6 +1584,7 @@ public final class AppState {
         if wasActiveTab {
             if openVideoTabs.isEmpty {
                 activeVideoTabID = nil
+                refreshWatchLaterFeedIfNeededOnBrowseView()
             } else {
                 let nextIndex = min(index, openVideoTabs.count - 1)
                 selectVideoTab(openVideoTabs[nextIndex].id, autoStartIfIdle: false)
@@ -1294,11 +1600,14 @@ public final class AppState {
     public func closeAllVideoTabs() {
         openVideoTabs.removeAll()
         watchStoresByTabID.removeAll()
+        videoTabAccessTick = 0
+        videoTabLastAccessedTick.removeAll()
         activeVideoTabID = nil
         activePlayerTabID = nil
         pictureInPictureTabID = nil
         pictureInPictureRoute = nil
         playerEngine.stop()
+        refreshWatchLaterFeedIfNeededOnBrowseView()
     }
 
     public func selectNextTab() {
@@ -1355,6 +1664,7 @@ public final class AppState {
         captureActivePlayerSession()
         activeVideoTabID = nil
         navigationPath.removeAll()
+        refreshWatchLaterFeedIfNeededOnBrowseView()
     }
 
     public func togglePictureInPicture() {
@@ -1455,6 +1765,9 @@ public final class AppState {
 
     public func watchStore(for tab: VideoTab) -> WatchStore {
         if let existing = watchStoresByTabID[tab.id] {
+            if existing.activeVideoId != tab.video.id {
+                existing.retarget(to: tab.video, savedToWatchLater: isVideoInWatchLater(tab.video.id))
+            }
             return existing
         }
         let created = makeWatchStore(for: tab.video)
@@ -1487,6 +1800,9 @@ public final class AppState {
             isLive: tab.video.isLive
         )
         openVideoTabs[index] = tab
+        if let existingStore = watchStoresByTabID[tabID] {
+            existingStore.retarget(to: tab.video, savedToWatchLater: isVideoInWatchLater(tab.video.id))
+        }
     }
 
     private func handleEngineActiveVideoChanged(videoId: String, title: String, channelName: String) {
@@ -1498,13 +1814,17 @@ public final class AppState {
         if tab.video.id != videoId {
             tab.session.currentTime = 0
             tab.session.duration = 0
-            tab.video = VideoItem(
+            let updatedVideo = VideoItem(
                 id: videoId,
                 title: title.isEmpty ? tab.video.title : title,
                 channelName: channelName.isEmpty ? tab.video.channelName : channelName,
                 thumbnailURL: URL(string: "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg")
             )
+            tab.video = updatedVideo
             openVideoTabs[index] = tab
+            if let existingStore = watchStoresByTabID[playerTabID] {
+                existingStore.retarget(to: updatedVideo, savedToWatchLater: isVideoInWatchLater(videoId))
+            }
         } else {
             updateVideoTabMetadata(tabID: playerTabID, videoId: videoId, title: title, channelName: channelName)
         }
@@ -1516,27 +1836,43 @@ public final class AppState {
             if startSeconds > 0 {
                 openVideoTabs[existingIndex].session.currentTime = max(0, startSeconds)
             }
-            return openVideoTabs[existingIndex]
+            let existingTab = openVideoTabs[existingIndex]
+            markVideoTabAccessed(existingTab.id)
+            return existingTab
         }
         evictOverflowTabIfNeeded()
         let snapshot = VideoPlayerSessionSnapshot(currentTime: max(0, startSeconds))
         let tab = VideoTab(video: video, session: snapshot)
         openVideoTabs.append(tab)
+        markVideoTabAccessed(tab.id)
         return tab
+    }
+
+    private func markVideoTabAccessed(_ tabID: UUID) {
+        videoTabAccessTick &+= 1
+        videoTabLastAccessedTick[tabID] = videoTabAccessTick
     }
 
     private func evictOverflowTabIfNeeded() {
         while openVideoTabs.count >= maxOpenVideoTabs {
-            if let victimIndex = openVideoTabs.firstIndex(where: { tab in
+            let candidates = openVideoTabs.enumerated().filter { _, tab in
                 tab.id != activeVideoTabID
                     && tab.id != activePlayerTabID
                     && tab.id != pictureInPictureTabID
-            }) {
-                let removed = openVideoTabs.remove(at: victimIndex)
-                watchStoresByTabID.removeValue(forKey: removed.id)
-            } else {
+            }
+            guard let victim = candidates.min(by: { lhs, rhs in
+                let lhsTick = videoTabLastAccessedTick[lhs.element.id, default: 0]
+                let rhsTick = videoTabLastAccessedTick[rhs.element.id, default: 0]
+                if lhsTick != rhsTick {
+                    return lhsTick < rhsTick
+                }
+                return lhs.offset < rhs.offset
+            }) else {
                 break
             }
+            let removed = openVideoTabs.remove(at: victim.offset)
+            watchStoresByTabID.removeValue(forKey: removed.id)
+            videoTabLastAccessedTick.removeValue(forKey: removed.id)
         }
     }
 
@@ -1565,12 +1901,16 @@ public final class AppState {
         if let engineVideoId = playerEngine.currentVideoId,
            !engineVideoId.isEmpty,
            engineVideoId != tab.video.id {
-            tab.video = VideoItem(
+            let updatedVideo = VideoItem(
                 id: engineVideoId,
                 title: playerEngine.currentTitle.isEmpty ? tab.video.title : playerEngine.currentTitle,
                 channelName: playerEngine.currentChannelName.isEmpty ? tab.video.channelName : playerEngine.currentChannelName,
                 thumbnailURL: URL(string: "https://i.ytimg.com/vi/\(engineVideoId)/hqdefault.jpg")
             )
+            tab.video = updatedVideo
+            if let existingStore = watchStoresByTabID[playerTabID] {
+                existingStore.retarget(to: updatedVideo, savedToWatchLater: isVideoInWatchLater(engineVideoId))
+            }
         } else if !playerEngine.currentTitle.isEmpty || !playerEngine.currentChannelName.isEmpty {
             let existing = tab.video
             tab.video = VideoItem(
@@ -1791,7 +2131,25 @@ public final class AppState {
                     expectedSessionGeneration: generation,
                     expectedCacheNamespace: expectedNamespace
                 )
-            }
+            },
+            onSubscriptionChanged: { [weak self] channelId, subscribed in
+                self?.updateSubscriptionStatus(
+                    channelId: channelId,
+                    subscribed: subscribed,
+                    expectedSessionGeneration: generation,
+                    expectedCacheNamespace: expectedNamespace
+                )
+            },
+            isSessionActive: { [weak self] in
+                guard let self,
+                      !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.currentCacheNamespace == expectedNamespace else {
+                    return false
+                }
+                return true
+            },
+            expectedSessionNamespace: expectedNamespace
         )
     }
 
@@ -1842,7 +2200,121 @@ public final class AppState {
             }
         }
         persistWatchLaterIDs(namespace: activeNamespace, mergeDiskCache: ownerChanged)
-        feedStores[.watchLater]?.reset()
+        for store in watchStoresByTabID.values {
+            store.syncExternalWatchLaterState(for: videoId, saved: saved)
+        }
+        if saved {
+            feedStores[.watchLater]?.clearRemovedVideo(id: videoId)
+            watchLaterFeedNeedsRefresh = true
+            refreshWatchLaterFeedIfNeededOnBrowseView()
+        } else {
+            feedStores[.watchLater]?.removeVideo(id: videoId)
+        }
+    }
+
+    public func updateSubscriptionStatus(
+        channelId: String,
+        subscribed: Bool,
+        expectedSessionGeneration: UInt64? = nil,
+        expectedCacheNamespace: String? = nil
+    ) {
+        guard !isSigningOut,
+              auth.isAuthenticated,
+              let activeNamespace = currentCacheNamespace else {
+            return
+        }
+        if let expectedSessionGeneration, expectedSessionGeneration != sessionGeneration {
+            return
+        }
+        if let expectedCacheNamespace, expectedCacheNamespace != activeNamespace {
+            return
+        }
+
+        subscriptionMutationVersion &+= 1
+        var summary: ChannelSummary?
+        if let existingChannel = subscribedChannels.first(where: { $0.id == channelId }) {
+            summary = existingChannel
+        } else {
+            for store in watchStoresByTabID.values {
+                if (store.details?.channelId ?? store.video.channelId) == channelId {
+                    let title = store.details?.channelName.isEmpty == false ? store.details!.channelName : store.activeChannelName
+                    if !title.isEmpty {
+                        summary = ChannelSummary(
+                            id: channelId,
+                            title: title,
+                            avatarURL: store.details?.channelAvatarURL ?? store.video.channelAvatarURL
+                        )
+                        break
+                    }
+                }
+            }
+        }
+        subscriptionLocalMutations[channelId] = (
+            version: subscriptionMutationVersion,
+            subscribed: subscribed,
+            summary: summary
+        )
+        if subscriptionLocalMutations.count > 256, subscriptionMutationVersion > 128 {
+            let cutoff = subscriptionMutationVersion - 128
+            subscriptionLocalMutations = subscriptionLocalMutations.filter { $0.value.version >= cutoff }
+        }
+
+        for store in watchStoresByTabID.values {
+            store.syncExternalSubscriptionState(for: channelId, subscribed: subscribed)
+        }
+        let reconciledChannels = Self.reconcileChannels(
+            subscribedChannels,
+            applying: [channelId: (version: subscriptionMutationVersion, subscribed: subscribed, summary: summary)],
+            newerThan: 0
+        )
+        if reconciledChannels != subscribedChannels {
+            subscribedChannels = reconciledChannels
+            persistSubscribedChannels(reconciledChannels, namespace: activeNamespace)
+        }
+        feedStores[.subscriptions]?.markStale()
+    }
+
+    private static func reconcileChannels(
+        _ base: [ChannelSummary],
+        applying mutations: [String: (version: UInt64, subscribed: Bool, summary: ChannelSummary?)],
+        newerThan startVersion: UInt64
+    ) -> [ChannelSummary] {
+        var result = base
+        let ordered = mutations.filter { $0.value.version > startVersion }.sorted { $0.value.version < $1.value.version }
+        for (channelId, mutation) in ordered {
+            if mutation.subscribed {
+                if !result.contains(where: { $0.id == channelId }), let summary = mutation.summary {
+                    result.append(summary)
+                }
+            } else {
+                result.removeAll { $0.id == channelId }
+            }
+        }
+        return result
+    }
+
+    private func persistSubscribedChannels(_ channels: [ChannelSummary], namespace: String) {
+        channelsSaveTask?.cancel()
+        channelsSaveTaskID &+= 1
+        let taskID = channelsSaveTaskID
+        let generation = sessionGeneration
+        let cache = snapshotCache
+        channelsSaveTask = Task { [weak self] in
+            defer {
+                if let self, self.channelsSaveTaskID == taskID {
+                    self.channelsSaveTask = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if let self {
+                guard !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.currentCacheNamespace == namespace else {
+                    return
+                }
+            }
+            await cache.save(channels, key: "subscribed_channels", namespace: namespace)
+        }
     }
 
     private func persistWatchLaterIDs(namespace explicitNamespace: String? = nil, mergeDiskCache: Bool = false) {
@@ -1905,10 +2377,17 @@ public final class AppState {
             auth.isShowingLoginSheet = true
             return
         }
+        guard let expectedNamespace = currentCacheNamespace,
+              expectedNamespace == appliedSessionNamespace else {
+            return
+        }
         let generation = sessionGeneration
-        let expectedNamespace = currentCacheNamespace
         do {
-            try await innerTube.editWatchLater(videoId: videoId, add: true)
+            try await innerTube.editWatchLater(
+                videoId: videoId,
+                add: true,
+                expectedSessionNamespace: expectedNamespace
+            )
             guard !isSigningOut,
                   generation == sessionGeneration,
                   currentCacheNamespace == expectedNamespace,
@@ -1989,7 +2468,13 @@ public final class AppState {
     }
 
     public func handleAppDidBecomeActive() async {
-        guard !isSigningOut, auth.isAuthenticated else { return }
+        guard !isSigningOut else { return }
+        if !auth.isAuthenticated {
+            if appliedSessionNamespace != nil {
+                await handleSessionExpired()
+            }
+            return
+        }
         let now = Date()
         guard now.timeIntervalSince(lastActiveSyncAt) >= 30 else { return }
         lastActiveSyncAt = now
@@ -2032,6 +2517,9 @@ public final class AppState {
         navigationPath.removeAll()
         openVideoTabs.removeAll()
         watchStoresByTabID.removeAll()
+        videoTabAccessTick = 0
+        videoTabLastAccessedTick.removeAll()
+        watchLaterFeedNeedsRefresh = false
         activeVideoTabID = nil
         activePlayerTabID = nil
         pictureInPictureTabID = nil
@@ -2055,6 +2543,7 @@ public final class AppState {
         pendingWatchLaterDiskMergeNamespace = nil
         watchLaterRemovedBeforeMergeIDs.removeAll()
         watchLaterLocalMutations.removeAll()
+        subscriptionLocalMutations.removeAll()
         syncAdBlockStateFromAccountContext()
     }
 
@@ -2062,6 +2551,10 @@ public final class AppState {
         sessionGeneration &+= 1
         sidebarMetadataRequestID &+= 1
         playlistRefreshRequestID &+= 1
+        playlistsStateWriteVersion &+= 1
+        watchLaterReadSequence &+= 1
+        lastAppliedWatchLaterReadSequence = watchLaterReadSequence
+        channelsSaveTaskID &+= 1
         searchHistorySaveTaskID &+= 1
         watchLaterSaveTaskID &+= 1
 
@@ -2073,13 +2566,15 @@ public final class AppState {
         avatarLoadTask = nil
         destinationRefreshTask?.cancel()
         destinationRefreshTask = nil
+        channelsSaveTask?.cancel()
+        channelsSaveTask = nil
         searchHistorySaveTask?.cancel()
         searchHistorySaveTask = nil
         watchLaterSaveTask?.cancel()
         watchLaterSaveTask = nil
 
-        for task in playlistThumbnailTasks.values {
-            task.cancel()
+        for entry in playlistThumbnailTasks.values {
+            entry.task.cancel()
         }
         playlistThumbnailTasks.removeAll()
         attemptedPlaylistThumbnailIDs.removeAll()

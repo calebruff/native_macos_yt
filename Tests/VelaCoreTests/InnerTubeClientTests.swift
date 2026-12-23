@@ -1151,4 +1151,179 @@ struct InnerTubeClientTests {
         #expect(requests.count == 1)
         #expect(requests[0].value(forHTTPHeaderField: "User-Agent") == expectedUA)
     }
+
+    @Test("Within-session SAPISID rotation keeps original sessionNamespace for 401 recovery and session expiry")
+    func cookieRotationKeepsOriginalSessionNamespaceForRecoveryAndExpiry() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let initialCreds = AuthCredentials(
+            cookieHeader: "SAPISID=origA; PREF=tz=UTC",
+            sapisid: "origA",
+            cookies: [
+                AuthCookie(name: "SAPISID", value: "origA", domain: ".youtube.com", path: "/", isSecure: true),
+                AuthCookie(name: "PREF", value: "tz=UTC", domain: ".youtube.com", path: "/", isSecure: true)
+            ]
+        )
+        let originalNamespace = initialCreds.cacheNamespace
+        let recoveryCalls = SendableBox(0)
+        let expiredNamespace = SendableBox<String?>(nil)
+        let step = SendableBox(0)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.protocolClasses = [StubInnerTubeURLProtocol.self]
+
+        StubInnerTubeURLProtocol.Registry.shared.configureResponse { _ in
+            let current = step.withLock { s -> Int in s += 1; return s }
+            switch current {
+            case 1:
+                return .success((
+                    url: nil,
+                    statusCode: 200,
+                    headers: ["Set-Cookie": "SAPISID=rotA1; Domain=.youtube.com; Path=/; Secure"],
+                    data: Data("{\"items\":[]}".utf8)
+                ))
+            case 2:
+                return .success((url: nil, statusCode: 401, headers: [:], data: Data("{}".utf8)))
+            case 3:
+                return .success((url: nil, statusCode: 200, headers: [:], data: Data("{\"items\":[]}".utf8)))
+            default:
+                return .success((
+                    url: nil,
+                    statusCode: 200,
+                    headers: ["Set-Cookie": "SAPISID=; Domain=.youtube.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT"],
+                    data: Data("{\"items\":[]}".utf8)
+                ))
+            }
+        }
+
+        let client = InnerTubeClient(
+            credentials: initialCreds,
+            session: URLSession(configuration: config),
+            sessionRecoveryHandler: {
+                recoveryCalls.withLock { $0 += 1 }
+                return initialCreds
+            },
+            onSessionExpired: { namespace in
+                expiredNamespace.withLock { $0 = namespace }
+            }
+        )
+
+        _ = try await client.fetchHome()
+        _ = try await client.fetchHome()
+        #expect(recoveryCalls.withLock { $0 } == 1)
+
+        _ = try await client.fetchHome()
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(expiredNamespace.withLock { $0 } == originalNamespace)
+    }
+
+    @Test("HTTP 200 logged_in=0 and error JSON fail setLikeStatus and setSubscription without triggering recovery")
+    func loggedOutAndErrorResponsesFailLikeAndSubscribeMutations() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let creds = AuthCredentials(
+            cookieHeader: "SAPISID=mutA",
+            sapisid: "mutA",
+            cookies: [AuthCookie(name: "SAPISID", value: "mutA", domain: ".youtube.com", path: "/", isSecure: true)]
+        )
+        let loggedOutBody = Data(#"{"responseContext":{"serviceTrackingParams":[{"service":"GFEEDBACK","params":[{"key":"logged_in","value":"0"}]}]}}"#.utf8)
+        let errorBody = Data(#"{"error":{"code":400,"message":"Bad Request"}}"#.utf8)
+        let recoveryCalls = SendableBox(0)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.protocolClasses = [StubInnerTubeURLProtocol.self]
+
+        StubInnerTubeURLProtocol.Registry.shared.configure { _ in
+            (200, loggedOutBody)
+        }
+        let client = InnerTubeClient(
+            credentials: creds,
+            session: URLSession(configuration: config),
+            sessionRecoveryHandler: {
+                recoveryCalls.withLock { $0 += 1 }
+                return creds
+            }
+        )
+
+        let likeLoggedOutError = await #expect(throws: InnerTubeError.self) {
+            try await client.setLikeStatus(videoId: "vid-like-1", liked: true)
+        }
+        if case .notAuthenticated = likeLoggedOutError {} else {
+            Issue.record("Expected InnerTubeError.notAuthenticated, got \(String(describing: likeLoggedOutError))")
+        }
+        let subLoggedOutError = await #expect(throws: InnerTubeError.self) {
+            try await client.setSubscription(channelId: "ch-sub-1", subscribe: true)
+        }
+        if case .notAuthenticated = subLoggedOutError {} else {
+            Issue.record("Expected InnerTubeError.notAuthenticated, got \(String(describing: subLoggedOutError))")
+        }
+
+        StubInnerTubeURLProtocol.Registry.shared.configure { _ in
+            (200, errorBody)
+        }
+
+        let likeJsonError = await #expect(throws: InnerTubeError.self) {
+            try await client.setLikeStatus(videoId: "vid-like-1", liked: true)
+        }
+        if case .invalidResponse = likeJsonError {} else {
+            Issue.record("Expected InnerTubeError.invalidResponse, got \(String(describing: likeJsonError))")
+        }
+        let subJsonError = await #expect(throws: InnerTubeError.self) {
+            try await client.setSubscription(channelId: "ch-sub-1", subscribe: true)
+        }
+        if case .invalidResponse = subJsonError {} else {
+            Issue.record("Expected InnerTubeError.invalidResponse, got \(String(describing: subJsonError))")
+        }
+        #expect(recoveryCalls.withLock { $0 } == 0)
+    }
+
+    @Test("Mutations reject mismatched expectedSessionNamespace inside actor without sending network requests")
+    func expectedSessionNamespacePreventsCrossAccountMutation() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+
+        let credsA = AuthCredentials(
+            cookieHeader: "SAPISID=accountA",
+            sapisid: "accountA",
+            cookies: [AuthCookie(name: "SAPISID", value: "accountA", domain: ".youtube.com", path: "/", isSecure: true)]
+        )
+        let credsB = AuthCredentials(
+            cookieHeader: "SAPISID=accountB",
+            sapisid: "accountB",
+            cookies: [AuthCookie(name: "SAPISID", value: "accountB", domain: ".youtube.com", path: "/", isSecure: true)]
+        )
+
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.protocolClasses = [StubInnerTubeURLProtocol.self]
+        StubInnerTubeURLProtocol.Registry.shared.configure { _ in
+            (200, Data(#"{"status":"STATUS_SUCCEEDED"}"#.utf8))
+        }
+
+        let client = InnerTubeClient(credentials: credsA, session: URLSession(configuration: config))
+        await client.updateCredentials(credsB)
+
+        let expectedA = credsA.cacheNamespace
+        let likeErr = await #expect(throws: InnerTubeError.self) {
+            try await client.setLikeStatus(videoId: "vid-1", liked: true, expectedSessionNamespace: expectedA)
+        }
+        if case .notAuthenticated = likeErr {} else {
+            Issue.record("Expected .notAuthenticated for like, got \(String(describing: likeErr))")
+        }
+        let wlErr = await #expect(throws: InnerTubeError.self) {
+            try await client.editWatchLater(videoId: "vid-1", add: true, expectedSessionNamespace: expectedA)
+        }
+        if case .notAuthenticated = wlErr {} else {
+            Issue.record("Expected .notAuthenticated for editWatchLater, got \(String(describing: wlErr))")
+        }
+        let subErr = await #expect(throws: InnerTubeError.self) {
+            try await client.setSubscription(channelId: "ch-1", subscribe: true, expectedSessionNamespace: expectedA)
+        }
+        if case .notAuthenticated = subErr {} else {
+            Issue.record("Expected .notAuthenticated for subscribe, got \(String(describing: subErr))")
+        }
+
+        #expect(StubInnerTubeURLProtocol.Registry.shared.requests().isEmpty)
+    }
 }

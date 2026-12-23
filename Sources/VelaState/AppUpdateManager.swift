@@ -184,19 +184,23 @@ public struct DefaultAppUpdateInstaller: AppUpdateInstaller {
         fi
 
         rollback_to_backup() {
-            if [ "$HAD_ORIGINAL" -eq 1 ] && [ -e "$NEW_APP" ]; then
-                if [ -e "$TARGET_APP" ]; then
-                    if atomic_swap "$NEW_APP" "$TARGET_APP"; then
-                        /bin/rm -rf "$NEW_APP" "$WORK_DIR"
+            if [ "$HAD_ORIGINAL" -eq 1 ]; then
+                if [ -e "$NEW_APP" ]; then
+                    if [ -e "$TARGET_APP" ]; then
+                        if atomic_swap "$NEW_APP" "$TARGET_APP"; then
+                            /bin/rm -rf "$NEW_APP" "$WORK_DIR"
+                        else
+                            /bin/rm -rf "$WORK_DIR"
+                        fi
                     else
-                        /bin/rm -rf "$WORK_DIR"
+                        if /bin/mv "$NEW_APP" "$TARGET_APP"; then
+                            /bin/rm -rf "$WORK_DIR"
+                        else
+                            /bin/rm -rf "$WORK_DIR"
+                        fi
                     fi
                 else
-                    if /bin/mv "$NEW_APP" "$TARGET_APP"; then
-                        /bin/rm -rf "$WORK_DIR"
-                    else
-                        /bin/rm -rf "$WORK_DIR"
-                    fi
+                    /bin/rm -rf "$WORK_DIR"
                 fi
             else
                 /bin/rm -rf "$TARGET_APP" "$NEW_APP" "$WORK_DIR"

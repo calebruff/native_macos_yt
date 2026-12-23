@@ -84,6 +84,7 @@ public final class AuthSessionManager: AuthSessionProviding {
 
     @ObservationIgnored private var sessionEpoch: UInt64 = 0
     @ObservationIgnored private var isSigningOut = false
+    @ObservationIgnored public var onAccountWillChange: (@MainActor () -> Void)?
 
     public init(
         innerTube: any InnerTubeService,
@@ -115,22 +116,26 @@ public final class AuthSessionManager: AuthSessionProviding {
             return
         }
 
+        let previousWasAuthenticated = self.credentials.isAuthenticated
+        let previousNamespace = self.credentials.cacheNamespace
         let parsed = Self.extractCredentials(from: allCookies)
-        if parsed.isAuthenticated,
-           let namespace = parsed.cacheNamespace,
-           revokedNamespaces.contains(namespace) {
-            let empty = AuthCredentials(cookieHeader: "")
-            self.credentials = empty
-            await innerTube.updateCredentials(empty)
-            await deleteAuthCookiesIfMatching(namespace: namespace, epoch: epoch)
-            if sessionEpoch != epoch || isSigningOut {
-                await innerTube.updateCredentials(self.credentials)
-            }
-            return
+        let isRevokedSession: Bool = if parsed.isAuthenticated, let namespace = parsed.cacheNamespace {
+            revokedNamespaces.contains(namespace)
+        } else {
+            false
         }
+        let nextCredentials = isRevokedSession ? AuthCredentials(cookieHeader: "") : parsed
+        let lostOrSwitchedAccount = previousWasAuthenticated && previousNamespace != nextCredentials.cacheNamespace
 
-        self.credentials = parsed
-        await innerTube.updateCredentials(parsed)
+        self.credentials = nextCredentials
+        if lostOrSwitchedAccount {
+            onAccountWillChange?()
+        }
+        await innerTube.updateCredentials(nextCredentials)
+
+        if isRevokedSession, let namespace = parsed.cacheNamespace {
+            await deleteAuthCookiesIfMatching(namespace: namespace, epoch: epoch)
+        }
 
         if sessionEpoch != epoch || isSigningOut {
             await innerTube.updateCredentials(self.credentials)
@@ -166,6 +171,7 @@ public final class AuthSessionManager: AuthSessionProviding {
         }
 
         if parsed.cacheNamespace != previousNamespace {
+            onAccountWillChange?()
             self.credentials = parsed
             await innerTube.updateCredentials(parsed)
             if sessionEpoch != epoch || isSigningOut {
@@ -191,17 +197,22 @@ public final class AuthSessionManager: AuthSessionProviding {
     @discardableResult
     public func expireSession(expectedNamespace: String? = nil) async -> Bool {
         guard !isSigningOut else { return false }
-        if let expectedNamespace {
-            guard isAuthenticated, credentials.cacheNamespace == expectedNamespace else {
+        if let expectedNamespace, !expectedNamespace.isEmpty {
+            await recordRevokedSessionNamespace(expectedNamespace)
+            guard !isSigningOut, isAuthenticated, credentials.cacheNamespace == expectedNamespace else {
                 return false
             }
+            return await transitionToExpiredSession(revokingNamespace: expectedNamespace, recordRevocation: false)
         }
-        let targetNamespace = credentials.cacheNamespace ?? expectedNamespace
+        let targetNamespace = credentials.cacheNamespace
         return await transitionToExpiredSession(revokingNamespace: targetNamespace)
     }
 
     @discardableResult
-    private func transitionToExpiredSession(revokingNamespace: String?) async -> Bool {
+    private func transitionToExpiredSession(
+        revokingNamespace: String?,
+        recordRevocation: Bool = true
+    ) async -> Bool {
         sessionEpoch &+= 1
         let epoch = sessionEpoch
         isCheckingSession = false
@@ -209,7 +220,9 @@ public final class AuthSessionManager: AuthSessionProviding {
         self.credentials = empty
 
         if let revokingNamespace, !revokingNamespace.isEmpty {
-            await recordRevokedSessionNamespace(revokingNamespace)
+            if recordRevocation {
+                await recordRevokedSessionNamespace(revokingNamespace)
+            }
             await deleteAuthCookiesIfMatching(namespace: revokingNamespace, epoch: epoch)
         }
 
@@ -231,13 +244,16 @@ public final class AuthSessionManager: AuthSessionProviding {
     }
 
     private func recordRevokedSessionNamespace(_ namespace: String) async {
-        var namespaces = await loadRevokedSessionNamespaces()
-        namespaces.removeAll { $0 == namespace }
-        namespaces.append(namespace)
-        if namespaces.count > Self.maxStoredRevokedNamespaces {
-            namespaces.removeFirst(namespaces.count - Self.maxStoredRevokedNamespaces)
+        let maxStored = Self.maxStoredRevokedNamespaces
+        await snapshotCache.update([String].self, key: Self.revokedNamespacesKey) { existing in
+            var namespaces = existing ?? []
+            namespaces.removeAll { $0 == namespace }
+            namespaces.append(namespace)
+            if namespaces.count > maxStored {
+                namespaces.removeFirst(namespaces.count - maxStored)
+            }
+            return namespaces
         }
-        await snapshotCache.save(namespaces, key: Self.revokedNamespacesKey)
     }
 
     private func deleteAuthCookiesIfMatching(namespace: String, epoch: UInt64) async {
@@ -247,7 +263,8 @@ public final class AuthSessionManager: AuthSessionProviding {
         guard currentCredentials.cacheNamespace == namespace else { return }
         for cookie in currentCookies {
             guard sessionEpoch == epoch, !isSigningOut else { return }
-            if Self.isAuthSessionCookieDomain(cookie.domain) {
+            if Self.isAuthSessionCookieDomain(cookie.domain),
+               Self.isAuthSessionCookieName(cookie.name) {
                 await cookieStore.deleteCookie(cookie)
             }
         }
@@ -331,5 +348,42 @@ public final class AuthSessionManager: AuthSessionProviding {
         return authBaseDomains.contains { base in
             normalized == base || normalized.hasSuffix(".\(base)")
         }
+    }
+
+    private static let authSessionCookieNames: Set<String> = [
+        "SAPISID",
+        "APISID",
+        "HSID",
+        "SSID",
+        "SID",
+        "SIDCC",
+        "LSID",
+        "OSID",
+        "LOGIN_INFO",
+        "ACCOUNT_CHOOSER",
+        "__Secure-OSID",
+        "__Host-GAPS"
+    ]
+
+    public static func isAuthSessionCookieName(_ rawName: String) -> Bool {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return false }
+        if authSessionCookieNames.contains(name) {
+            return true
+        }
+        if name.hasPrefix("__Secure-1P") || name.hasPrefix("__Secure-3P") {
+            let suffix = String(name.dropFirst("__Secure-1P".count))
+            return suffix == "APISID"
+                || suffix == "SID"
+                || suffix == "SIDCC"
+                || suffix == "SIDTS"
+                || suffix == "SIDRTS"
+                || suffix == "LSID"
+        }
+        if name.hasPrefix("__Host-1P") || name.hasPrefix("__Host-3P") {
+            let suffix = String(name.dropFirst("__Host-1P".count))
+            return suffix == "LSID" || suffix == "SID"
+        }
+        return false
     }
 }
