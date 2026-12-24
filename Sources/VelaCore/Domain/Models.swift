@@ -157,13 +157,23 @@ public struct WatchDetails: Sendable, Equatable, Codable {
     public let channelId: String?
     public let channelAvatarURL: URL?
     public let subscriberCountText: String?
-    public let isSubscribed: Bool
+    public let subscriptionStatus: Bool?
+    public var isSubscribed: Bool { subscriptionStatus == true }
     public let likeCountText: String?
-    public let isLiked: Bool
+    public let likeStatus: Bool?
+    public var isLiked: Bool { likeStatus == true }
     public let isSavedToWatchLater: Bool?
     public let chapters: [VideoChapter]
     public let commentsCountText: String?
     public let commentsContinuation: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case videoId, title, viewsText, publishedText, descriptionText, channelName, channelId
+        case channelAvatarURL, subscriberCountText, likeCountText, isSavedToWatchLater
+        case chapters, commentsCountText, commentsContinuation
+        case subscriptionStatus = "isSubscribed"
+        case likeStatus = "isLiked"
+    }
 
     public init(
         videoId: String,
@@ -175,9 +185,9 @@ public struct WatchDetails: Sendable, Equatable, Codable {
         channelId: String? = nil,
         channelAvatarURL: URL? = nil,
         subscriberCountText: String? = nil,
-        isSubscribed: Bool = false,
+        isSubscribed: Bool? = nil,
         likeCountText: String? = nil,
-        isLiked: Bool = false,
+        isLiked: Bool? = nil,
         isSavedToWatchLater: Bool? = nil,
         chapters: [VideoChapter] = [],
         commentsCountText: String? = nil,
@@ -192,9 +202,9 @@ public struct WatchDetails: Sendable, Equatable, Codable {
         self.channelId = channelId
         self.channelAvatarURL = channelAvatarURL
         self.subscriberCountText = subscriberCountText
-        self.isSubscribed = isSubscribed
+        self.subscriptionStatus = isSubscribed
         self.likeCountText = likeCountText
-        self.isLiked = isLiked
+        self.likeStatus = isLiked
         self.isSavedToWatchLater = isSavedToWatchLater
         self.chapters = chapters
         self.commentsCountText = commentsCountText

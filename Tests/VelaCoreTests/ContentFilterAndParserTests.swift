@@ -1298,6 +1298,53 @@ struct ContentFilterAndParserTests {
         }
     }
 
+    @Test("Nested list commands are parsed while unrelated commands are ignored")
+    func nestedListCommands() throws {
+        let data = Data(#"""
+        {"onResponseReceivedActions":[{"commandExecutorCommand":{"commands":[
+            {"showNotificationAction":{}},
+            {"appendContinuationItemsAction":{"continuationItems":[
+                {"playlistVideoRenderer":{"videoId":"B","title":{"simpleText":"Beta"}}},
+                {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"p3"}}}}
+            ]}}
+        ]}}]}
+        """#.utf8)
+        let page = try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
+        #expect(page.items.map(\.id) == ["B"])
+        #expect(page.continuation == "p3")
+        #expect(try InnerTubeParsers.parseComments(data: data).continuation == "p3")
+
+        let notification = Data(#"{"onResponseReceivedActions":[{"commandExecutorCommand":{"commands":[{"showNotificationAction":{}}]}}]}"#.utf8)
+        #expect(throws: InnerTubeError.self) { try InnerTubeParsers.parseFeed(data: notification, allowShelfSections: true) }
+        #expect(throws: InnerTubeError.self) { try InnerTubeParsers.parseComments(data: notification) }
+    }
+
+    @Test("Missing tokens do not end a feed or a comments page")
+    func invalidPaginationRenderer() throws {
+        func response(_ items: String) -> Data {
+            Data(#"{"onResponseReceivedEndpoints":[{"appendContinuationItemsAction":{"continuationItems":[\#(items)]}}]}"#.utf8)
+        }
+        let broken = #"{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":" "}}}}"#
+        let button = #"{"continuationItemRenderer":{"button":{"buttonRenderer":{"command":{"continuationCommand":{"token":"next"}}}}}}"#
+        #expect(throws: InnerTubeError.self) { try InnerTubeParsers.parseFeed(data: response(broken), allowShelfSections: true) }
+        #expect(throws: InnerTubeError.self) { try InnerTubeParsers.parseComments(data: response(broken)) }
+        let page = try InnerTubeParsers.parseFeed(data: response(button + "," + broken), allowShelfSections: true)
+        #expect(page.continuation == "next")
+        #expect(try InnerTubeParsers.parseComments(data: response("")).items.isEmpty)
+    }
+
+    @Test("Watch details distinguish missing status from explicit false and retain Codable keys")
+    func optionalWatchStatus() throws {
+        let data = Data(#"{"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[{"videoPrimaryInfoRenderer":{"title":"A"}}]}}}}}"#.utf8)
+        let details = try InnerTubeParsers.parseWatchDetails(videoId: "A", data: data)
+        #expect(details.likeStatus == nil && details.subscriptionStatus == nil)
+        let explicit = WatchDetails(videoId: "A", title: "A", channelName: "One", isSubscribed: false, isLiked: true)
+        let encoded = try JSONEncoder().encode(explicit)
+        let json = try JSONNode.parse(data: encoded)
+        #expect(json["isSubscribed"]?.bool == false && json["isLiked"]?.bool == true)
+        #expect(try JSONDecoder().decode(WatchDetails.self, from: encoded) == explicit)
+    }
+
     @Test("Only a continuation list can end pagination", arguments: [
         "onResponseReceivedActions", "onResponseReceivedCommands", "onResponseReceivedEndpoints"
     ])

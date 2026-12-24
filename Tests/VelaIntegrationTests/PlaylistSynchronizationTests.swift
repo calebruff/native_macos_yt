@@ -78,6 +78,42 @@ struct PlaylistSynchronizationTests {
         #expect(!app.isVideoInWatchLater(older.id))
     }
 
+    @Test func returnBeforeBothReadsFinish() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        app.selectedDestination = .watchLater
+        let feed = app.feedStore(for: .watchLater)
+        let (old, latest) = (a, b)
+        await service.setPlaylistFeedHandler { _, _ in FeedPage(items: [old]) }
+        await feed.loadIfNeeded(using: service)
+        let oldGate = AsyncGate()
+        let newGate = AsyncGate()
+        await service.setPlaylistFeedHandler { _, _ in
+            await oldGate.arriveAndWaitForRelease()
+            return FeedPage(items: [old])
+        }
+        let oldRequest = Task { await app.refreshActiveFeed() }
+        await oldGate.waitUntilArrived()
+        app.handleSidebarDestinationActivated(.subscriptions)
+        await service.setPlaylistFeedHandler { _, _ in
+            await newGate.arriveAndWaitForRelease()
+            return FeedPage(items: [latest])
+        }
+        let newRequest = Task { await app.refreshActiveFeed() }
+        await newGate.waitUntilArrived()
+        app.handleSidebarDestinationActivated(.watchLater)
+        await feed.loadIfNeeded(using: service)
+        await newGate.release()
+        await newRequest.value
+        await oldGate.release()
+        await oldRequest.value
+        try #require(app.activeFeedSource == .watchLater && !feed.isLoading && feed.continuation == nil)
+        try #require(app.isVideoInWatchLater(latest.id) && !app.isVideoInWatchLater(old.id))
+        #expect(feed.items.map(\.id) == ["B"])
+        await feed.loadIfNeeded(using: service)
+        #expect(feed.items.map(\.id) == ["B"])
+    }
+
     @Test func completeSidebarReplacesOldContinuation() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let app = makeApp()
@@ -205,7 +241,158 @@ struct PlaylistSynchronizationTests {
         #expect(!app.isVideoInWatchLater(stale.id))
     }
 
-    @Test func notificationInsteadOfContinuationKeepsPreviousIDs() async throws {
+    @Test(arguments: [true, false])
+    func olderPageCannotOverrideExplicitUnsaved(detailsFinishFirst: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        app.selectedDestination = .watchLater
+        let feed = app.feedStore(for: .watchLater)
+        let (first, removed, newer) = (a, b, c)
+        await service.setPlaylistFeedHandler { _, _ in FeedPage(items: [first, removed], continuation: "old-2") }
+        await feed.loadIfNeeded(using: service)
+        try #require(feed.continuation == "old-2")
+        let gate = AsyncGate()
+        await service.setPlaylistFeedHandler { _, token in
+            if token == nil { return FeedPage(items: [first], continuation: "new-2") }
+            if token == "new-2" { return FeedPage(items: [newer]) }
+            await gate.arriveAndWaitForRelease()
+            return FeedPage(items: [newer])
+        }
+        // B is only on the old first page. No later response contains it.
+        let more = Task { await feed.loadMore(using: service) }
+        await gate.waitUntilArrived()
+        app.handleSidebarDestinationActivated(.subscriptions)
+        await app.refreshActiveFeed()
+        app.handleSidebarDestinationActivated(.watchLater)
+        app.openVideo(removed)
+        let watch = app.watchStore(for: try #require(app.activeVideoTab))
+        let detailsGate = AsyncGate()
+        await service.setWatchDetailsHandler { id in
+            await detailsGate.arriveAndWaitForRelease()
+            return WatchDetails(videoId: id, title: "Beta", channelName: "Two", channelId: "C2", isSavedToWatchLater: false)
+        }
+        let details = Task { await watch.loadDetails(using: service) }
+        await detailsGate.waitUntilArrived()
+        if detailsFinishFirst {
+            await detailsGate.release()
+            await details.value
+        }
+        await gate.release()
+        await more.value
+        if !detailsFinishFirst {
+            await detailsGate.release()
+            await details.value
+        }
+        try #require(watch.details?.isSavedToWatchLater == false)
+        #expect(!watch.isSavedToWatchLater)
+        #expect(!app.isVideoInWatchLater(removed.id))
+        #expect(feed.items == [first, newer])
+        await watch.toggleWatchLater(using: service)
+        let last = await service.watchLaterActions.last
+        try #require(last?.videoId == removed.id)
+        #expect(last?.add == true)
+    }
+
+    @Test func closedTabDetailsCannotUndoANewerSave() async {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        let tab = app.openVideoInBackgroundTab(a)
+        let watch = app.watchStore(for: tab)
+        let gate = AsyncGate()
+        await service.setWatchDetailsHandler { id in
+            await gate.arriveAndWaitForRelease()
+            return WatchDetails(videoId: id, title: "Alpha", channelName: "One", isSavedToWatchLater: false)
+        }
+        let load = Task { await watch.loadDetails(using: service) }
+        await gate.waitUntilArrived()
+        app.closeVideoTab(tab.id)
+        await app.saveToWatchLater(videoId: a.id)
+        await gate.release()
+        await load.value
+        #expect(app.isVideoInWatchLater(a.id))
+    }
+
+    @Test func failedWatchEditCannotUndoSuccessfulCardSave() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        app.openVideo(a)
+        let tab = try #require(app.activeVideoTab)
+        let watch = app.watchStore(for: tab)
+        let gate = AsyncGate()
+        await service.setEditWatchLaterHandler { _, _ in
+            await gate.arriveAndWaitForRelease()
+            throw URLError(.timedOut)
+        }
+        let click = Task { await watch.toggleWatchLater(using: service) }
+        await gate.waitUntilArrived()
+        app.selectBrowseTab()
+        await service.setEditWatchLaterHandler(nil)
+        await app.saveToWatchLater(videoId: a.id)
+        await gate.release()
+        await click.value
+        app.selectVideoTab(tab.id)
+        try #require(app.isVideoInWatchLater(a.id))
+        #expect(watch.isSavedToWatchLater)
+        #expect(watch.actionMessage == nil)
+        await watch.toggleWatchLater(using: service)
+        let actions = await service.watchLaterActions
+        #expect(actions.map(\.add) == [true, true, false])
+    }
+
+    @Test(arguments: [true, false])
+    func detailsCannotUndoNewerChannelConfirmation(initiallyKnown: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        let item = VideoItem(id: "A2", title: "Item", channelName: "One", channelId: initiallyKnown ? "C1" : nil)
+        let first = app.watchStore(for: app.openVideoInBackgroundTab(item))
+        let second = app.watchStore(for: app.openVideoInBackgroundTab(a))
+        let gate = AsyncGate()
+        await service.setWatchDetailsHandler { id in
+            await gate.arriveAndWaitForRelease()
+            return WatchDetails(videoId: id, title: "Item", channelName: "One", channelId: "C1", isSubscribed: false)
+        }
+        let load = Task { await first.loadDetails(using: service) }
+        await gate.waitUntilArrived()
+        await second.toggleSubscribe(using: service)
+        await gate.release()
+        await load.value
+        try #require(first.details?.channelId == "C1" && second.isSubscribed)
+        try #require(app.subscribedChannels.contains { $0.id == "C1" })
+        #expect(first.isSubscribed)
+        await first.toggleSubscribe(using: service)
+        let actions = await service.subscriptionActions
+        #expect(actions.map(\.subscribe) == [true, false])
+    }
+
+    @Test func reselectSubscriptionsDoesNotRefreshAnInvisibleFeed() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        let all = app.feedStore(for: .subscriptions)
+        await all.refresh(using: service)
+        let channel = ChannelSummary(id: "C1", title: "One")
+        app.openChannel(channel)
+        let visible = app.feedStore(for: .channel(channel))
+        let (old, fresh) = (a, c)
+        await service.setChannelVideosHandler { _, _ in FeedPage(items: [old]) }
+        await visible.loadIfNeeded(using: service)
+        let before = all.lastRefreshedAt
+        await service.setChannelVideosHandler { _, _ in FeedPage(items: [fresh]) }
+        app.handleSidebarDestinationActivated(.subscriptions)
+        for _ in 0..<1000 {
+            if before != all.lastRefreshedAt || visible.items == [fresh] { break }
+            await Task.yield()
+        }
+        try #require(before != all.lastRefreshedAt || visible.items == [fresh])
+        #expect(app.activeFeedSource == .channel(channel))
+        #expect(visible.items == [fresh])
+        #expect(all.lastRefreshedAt == before)
+    }
+
+    @Test(arguments: [
+        #"{"showNotificationAction":{}}"#,
+        #"{"appendContinuationItemsAction":{"continuationItems":[{"continuationItemRenderer":{}}]}}"#
+    ])
+    func invalidContinuationKeepsPreviousIDs(command: String) async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let app = makeApp()
         let feed = app.feedStore(for: .watchLater)
@@ -214,9 +401,7 @@ struct PlaylistSynchronizationTests {
         await feed.refresh(using: service)
         await service.setPlaylistFeedHandler { _, token in
             if token == nil { return FeedPage(items: [first], continuation: "p2") }
-            let data = Data(#"""
-            {"onResponseReceivedActions":[{"showNotificationAction":{}}]}
-            """#.utf8)
+            let data = Data(#"{"onResponseReceivedActions":[\#(command)]}"#.utf8)
             return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
         }
         await feed.refresh(using: service)
@@ -244,6 +429,7 @@ struct PlaylistSynchronizationTests {
         await service.setSubscriptionHandler(nil)
         await first.toggleSubscribe(using: service)
         await second.toggleSubscribe(using: service)
+        #expect(first.isSubscribed && second.isSubscribed)
         await gate.release()
         await pending.value
 

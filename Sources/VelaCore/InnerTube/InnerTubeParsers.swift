@@ -2,9 +2,7 @@ import Foundation
 
 public enum InnerTubeParsers {
 
-    // MARK: - Feeds (Home, Subscriptions, Channel, History, Playlists, Search)
-
-    public static func parseFeed(data: Data, allowShelfSections: Bool) throws -> FeedPage {
+    private static func responseRoot(_ data: Data) throws -> JSONNode {
         let root = try JSONNode.parse(data: data)
         let rootDict = root.dictionary
         guard !rootDict.isEmpty, rootDict["error"] == nil else {
@@ -20,20 +18,24 @@ public enum InnerTubeParsers {
             throw InnerTubeError.invalidResponse
         }
 
-        var items: [VideoItem] = []
-        var continuation: String?
+        return root
+    }
 
-        let continuationLists = feedContinuationLists(from: root)
-        let rootsToWalk = initialFeedRoots(from: root) + continuationLists
-        for node in rootsToWalk {
-            walkFeedNode(node, allowShelfSections: allowShelfSections, items: &items, continuation: &continuation)
+    // MARK: - Feeds
+
+    public static func parseFeed(data: Data, allowShelfSections: Bool) throws -> FeedPage {
+        let root = try responseRoot(data)
+        var items: [VideoItem] = []
+        var pagination = Pagination()
+        let lists = continuationLists(from: root)
+        for node in initialFeedRoots(from: root) + lists {
+            walkFeedNode(node, allowShelfSections: allowShelfSections, items: &items, pagination: &pagination)
         }
 
+        let continuation = try pagination.resolvedToken()
         let filtered = ContentFilter.filterVideos(items)
-        if filtered.isEmpty && continuation == nil && continuationLists.isEmpty {
-            guard Self.hasConfirmedFeedEnvelope(in: root, rootDict: rootDict) else {
-                throw InnerTubeError.invalidResponse
-            }
+        if filtered.isEmpty && continuation == nil && lists.isEmpty && !hasConfirmedFeedEnvelope(in: root) {
+            throw InnerTubeError.invalidResponse
         }
 
         return FeedPage(
@@ -42,7 +44,7 @@ public enum InnerTubeParsers {
         )
     }
 
-    private static func hasConfirmedFeedEnvelope(in root: JSONNode, rootDict: [String: JSONNode]) -> Bool {
+    private static func hasConfirmedFeedEnvelope(in root: JSONNode) -> Bool {
         if let browseTabs = root["contents"]?["twoColumnBrowseResultsRenderer"]?["tabs"]?.array,
            browseTabs.contains(where: { $0["tabRenderer"]?["content"] != nil }) {
             return true
@@ -54,7 +56,7 @@ public enum InnerTubeParsers {
         if root["contents"]?["twoColumnSearchResultsRenderer"]?["primaryContents"] != nil {
             return true
         }
-        if rootDict["items"]?.isArray == true {
+        if root["items"]?.isArray == true {
             return true
         }
         if let contentsDict = root["contents"]?.dictionary {
@@ -75,17 +77,22 @@ public enum InnerTubeParsers {
         return false
     }
 
-    private static func feedContinuationLists(from root: JSONNode) -> [JSONNode] {
-        // Notifications share these envelopes with pagination. Only an actual
-        // list (including an explicit []) can signal the end of a feed.
+    private static func continuationLists(from root: JSONNode) -> [JSONNode] {
+        // Notifications share these envelopes with pagination. Follow only list commands.
         var lists: [JSONNode] = []
-        for key in ["onResponseReceivedActions", "onResponseReceivedCommands", "onResponseReceivedEndpoints"] {
-            for command in root[key]?.array ?? [] {
-                let items = command["appendContinuationItemsAction"]?["continuationItems"]
-                    ?? command["reloadContinuationItemsCommand"]?["continuationItems"]
-                if let items, items.isArray {
+        func collect(_ command: JSONNode) {
+            for key in ["appendContinuationItemsAction", "reloadContinuationItemsCommand"] {
+                if let items = command[key]?["continuationItems"], items.isArray {
                     lists.append(items)
                 }
+            }
+            for nested in command["commandExecutorCommand"]?["commands"]?.array ?? [] {
+                collect(nested)
+            }
+        }
+        for key in ["onResponseReceivedActions", "onResponseReceivedCommands", "onResponseReceivedEndpoints"] {
+            for command in root[key]?.array ?? [] {
+                collect(command)
             }
         }
         return lists
@@ -132,7 +139,7 @@ public enum InnerTubeParsers {
         _ node: JSONNode,
         allowShelfSections: Bool,
         items: inout [VideoItem],
-        continuation: inout String?
+        pagination: inout Pagination
     ) {
         let dict = node.dictionary
         if !dict.isEmpty {
@@ -157,11 +164,9 @@ public enum InnerTubeParsers {
                         items.append(video)
                     }
                 case "continuationItemRenderer":
-                    if let token = extractContinuationToken(from: child) {
-                        continuation = token
-                    }
+                    pagination.record(child)
                 default:
-                    walkFeedNode(child, allowShelfSections: allowShelfSections, items: &items, continuation: &continuation)
+                    walkFeedNode(child, allowShelfSections: allowShelfSections, items: &items, pagination: &pagination)
                 }
             }
             return
@@ -170,19 +175,32 @@ public enum InnerTubeParsers {
         let list = node.array
         if !list.isEmpty {
             for element in list {
-                walkFeedNode(element, allowShelfSections: allowShelfSections, items: &items, continuation: &continuation)
+                walkFeedNode(element, allowShelfSections: allowShelfSections, items: &items, pagination: &pagination)
             }
         }
     }
 
-    private static func extractContinuationToken(from continuationRenderer: JSONNode) -> String? {
-        if let token = continuationRenderer["continuationEndpoint"]?["continuationCommand"]?["token"]?.string {
+    private struct Pagination {
+        private var sawRenderer = false
+        private var token: String?
+
+        mutating func record(_ renderer: JSONNode) {
+            sawRenderer = true
+            let endpoint = renderer["continuationEndpoint"]?["continuationCommand"]?["token"]?.string
+            let button = renderer["button"]?["buttonRenderer"]?["command"]?["continuationCommand"]?["token"]?.string
+            for case let candidate? in [endpoint, button] {
+                if !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    token = candidate
+                    return
+                }
+            }
+        }
+
+        func resolvedToken() throws -> String? {
+            // A broken pointer cannot confirm that the collection is complete.
+            if sawRenderer && token == nil { throw InnerTubeError.invalidResponse }
             return token
         }
-        if let token = continuationRenderer["button"]?["buttonRenderer"]?["command"]?["continuationCommand"]?["token"]?.string {
-            return token
-        }
-        return nil
     }
 
     public static func parseLockupViewModel(_ node: JSONNode) -> VideoItem? {
@@ -698,13 +716,13 @@ public enum InnerTubeParsers {
     // MARK: - Watch Details (Minimal: Title, Channel, Actions, Description, Chapters, Comments Continuation)
 
     public static func parseWatchDetails(videoId: String, data: Data) throws -> WatchDetails {
-        let root = try JSONNode.parse(data: data)
-        guard root["error"] == nil else {
+        let root = try responseRoot(data)
+        // Only primary watch results describe this video, never secondaryResults.
+        guard let primary = root["contents"]?["twoColumnWatchNextResults"]?["results"]?["results"]?["contents"],
+              primary.isArray else {
             throw InnerTubeError.invalidResponse
         }
-
-        // Intentionally inspect ONLY `results.results.contents` and NEVER `secondaryResults`.
-        let contents = root["contents"]?["twoColumnWatchNextResults"]?["results"]?["results"]?["contents"]?.array ?? []
+        let contents = primary.array
 
         var title = ""
         var viewsText: String?
@@ -927,8 +945,8 @@ public enum InnerTubeParsers {
             expectedTargetId: videoId
         )
 
-        let isLiked = resolvedLike ?? buttonIsLiked ?? false
-        let isSubscribed = resolvedSubscribed ?? buttonIsSubscribed ?? false
+        let isLiked = resolvedLike ?? buttonIsLiked
+        let isSubscribed = resolvedSubscribed ?? buttonIsSubscribed
         let isSavedToWatchLater = resolvedWatchLater ?? buttonIsSavedToWatchLater
 
         if commentsContinuation == nil, let panels = root["engagementPanels"]?.array {
@@ -1166,7 +1184,9 @@ public enum InnerTubeParsers {
     // MARK: - Comments (2025/2026 Entity Mutations + Legacy CommentRenderer)
 
     public static func parseComments(data: Data) throws -> CommentsPage {
-        let root = try JSONNode.parse(data: data)
+        let root = try responseRoot(data)
+        let lists = continuationLists(from: root)
+        guard !lists.isEmpty else { throw InnerTubeError.invalidResponse }
 
         // Step 1: Index comment entity mutations by entityKey
         var entityPayloads: [String: JSONNode] = [:]
@@ -1178,23 +1198,11 @@ public enum InnerTubeParsers {
             }
         }
 
-        // Step 2: Gather continuation items from endpoints/actions
-        var continuationItems: [JSONNode] = []
-        let endpoints = (root["onResponseReceivedEndpoints"]?.array ?? []) + (root["onResponseReceivedActions"]?.array ?? [])
-        for endpoint in endpoints {
-            if let reload = endpoint["reloadContinuationItemsCommand"]?["continuationItems"]?.array {
-                continuationItems.append(contentsOf: reload)
-            }
-            if let append = endpoint["appendContinuationItemsAction"]?["continuationItems"]?.array {
-                continuationItems.append(contentsOf: append)
-            }
-        }
-
-        // Step 3: Resolve comments and pagination continuation
+        // Step 2: Resolve comments and pagination continuation
         var comments: [CommentItem] = []
-        var nextContinuation: String?
+        var pagination = Pagination()
 
-        for item in continuationItems {
+        for item in lists.flatMap(\.array) {
             if let thread = item["commentThreadRenderer"] {
                 let replyRenderer = thread["replies"]?["commentRepliesRenderer"]
                 let repliesContinuation = replyRenderer?["contents"]?.array
@@ -1233,13 +1241,12 @@ public enum InnerTubeParsers {
                         fallbackReplyText: nil
                       ) {
                 comments.append(comment)
-            } else if let contRenderer = item["continuationItemRenderer"],
-                      let token = extractContinuationToken(from: contRenderer) {
-                nextContinuation = token
+            } else if let contRenderer = item["continuationItemRenderer"] {
+                pagination.record(contRenderer)
             }
         }
 
-        return CommentsPage(items: comments, continuation: nextContinuation)
+        return CommentsPage(items: comments, continuation: try pagination.resolvedToken())
     }
 
     private static func parseCommentViewModel(

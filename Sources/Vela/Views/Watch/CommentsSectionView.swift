@@ -29,18 +29,7 @@ struct CommentsSectionView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 12)
-            } else if let error = store.commentsError, store.comments.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(error)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Button("Повторить") {
-                        Task { await store.loadInitialCommentsIfNeeded(using: client) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            } else if store.comments.isEmpty {
+            } else if store.comments.isEmpty && store.commentsContinuation == nil {
                 Text("Комментариев пока нет или они отключены.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -52,6 +41,11 @@ struct CommentsSectionView: View {
                     }
                 }
 
+                if let error = store.commentsError {
+                    Text(error)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
                 if store.commentsContinuation != nil {
                     HStack {
                         Spacer()
@@ -62,6 +56,8 @@ struct CommentsSectionView: View {
                                 ProgressView()
                                     .controlSize(.small)
                                     .padding(.horizontal, 12)
+                            } else if store.commentsError != nil {
+                                Text("Повторить")
                             } else {
                                 Text("Загрузить ещё")
                             }

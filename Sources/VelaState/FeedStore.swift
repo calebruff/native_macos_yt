@@ -2,6 +2,21 @@ import Foundation
 import Observation
 import VelaCore
 
+// Keep the FeedPage keys so existing snapshots remain readable. Older builds
+// capped snapshots at 40 rows even when the cursor pointed past a longer page.
+private struct CachedFeedPage: Codable {
+    let items: [VideoItem]
+    let continuation: String?
+    let pageItemCount: Int?
+
+    var usableContinuation: String? {
+        if let pageItemCount {
+            return pageItemCount == items.count ? continuation : nil
+        }
+        return items.count == 40 ? nil : continuation
+    }
+}
+
 public struct FeedPageLoadOutcome: Sendable {
     public let items: [VideoItem]
     public let isFullRefresh: Bool
@@ -107,7 +122,7 @@ public final class FeedStore {
         let generation = requestGeneration
         let localStartVersion = itemMutationVersion
         let externalStartVersion = externalVersionProvider?() ?? 0
-        if let cached = await snapshotCache.load(FeedPage.self, key: snapshotKey, namespace: cacheNamespace),
+        if let cached = await snapshotCache.load(CachedFeedPage.self, key: snapshotKey, namespace: cacheNamespace),
            generation == requestGeneration,
            !Task.isCancelled,
            isSessionStillActive(),
@@ -120,7 +135,7 @@ public final class FeedStore {
             )
             resetPagination()
             items = resolved
-            continuation = cached.continuation
+            continuation = cached.usableContinuation
             onItemsLoaded?(resolved)
             onFeedPageLoaded?(
                 FeedPageLoadOutcome(
@@ -139,10 +154,11 @@ public final class FeedStore {
     func receiveCompleteWatchLaterPage(
         _ videos: [VideoItem],
         readVersion: UInt64,
-        externalVersionAtStart: UInt64
+        externalVersionAtStart: UInt64,
+        isVisible: Bool
     ) {
         guard source == .watchLater, isSessionStillActive() else { return }
-        let keepExistingGrid = isLoading && !items.isEmpty
+        let keepExistingGrid = isLoading && !items.isEmpty && !isVisible
         if isLoading, activeRefreshReadVersion < readVersion {
             requestGeneration &+= 1
             activeRefreshTask?.cancel()
@@ -298,7 +314,7 @@ public final class FeedStore {
 
             if let snapshotKey, let cacheNamespace, isSessionStillActive() {
                 await snapshotCache.save(
-                    FeedPage(items: Array(items.prefix(40)), continuation: continuation),
+                    CachedFeedPage(items: items, continuation: continuation, pageItemCount: items.count),
                     key: snapshotKey,
                     namespace: cacheNamespace
                 )

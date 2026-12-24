@@ -839,14 +839,16 @@ public final class AppState {
                     feedStores[.watchLater]?.receiveCompleteWatchLaterPage(
                         watchLaterPage.items,
                         readVersion: watchLaterReadTicket,
-                        externalVersionAtStart: watchLaterMutationVersionAtStart
+                        externalVersionAtStart: watchLaterMutationVersionAtStart,
+                        isVisible: activeVideoTabID == nil && navigationPath.isEmpty && activeFeedSource == .watchLater
                     )
                     for store in watchStoresByTabID.values {
                         let localVersion = watchLaterLocalMutations[store.activeVideoId]?.version ?? 0
                         if localVersion <= watchLaterMutationVersionAtStart {
                             store.syncExternalWatchLaterState(
                                 for: store.activeVideoId,
-                                saved: authoritativeWatchLaterIDs.contains(store.activeVideoId)
+                                saved: authoritativeWatchLaterIDs.contains(store.activeVideoId),
+                                readVersion: watchLaterReadTicket
                             )
                         }
                     }
@@ -856,7 +858,7 @@ public final class AppState {
                         guard loadedIDs.contains(videoId) else { continue }
                         let localVersion = watchLaterLocalMutations[videoId]?.version ?? 0
                         if localVersion <= watchLaterMutationVersionAtStart {
-                            store.syncExternalWatchLaterState(for: videoId, saved: true)
+                            store.syncExternalWatchLaterState(for: videoId, saved: true, readVersion: watchLaterReadTicket)
                         }
                     }
                 }
@@ -1307,7 +1309,8 @@ public final class AppState {
                         if localVersion <= outcome.externalVersionAtStart {
                             store.syncExternalWatchLaterState(
                                 for: store.activeVideoId,
-                                saved: syncedIDs.contains(store.activeVideoId)
+                                saved: syncedIDs.contains(store.activeVideoId),
+                                readVersion: outcome.readVersionAtStart
                             )
                         }
                     }
@@ -1317,7 +1320,7 @@ public final class AppState {
                         guard loadedIDs.contains(videoId) else { continue }
                         let localVersion = self.watchLaterLocalMutations[videoId]?.version ?? 0
                         if localVersion <= outcome.externalVersionAtStart {
-                            store.syncExternalWatchLaterState(for: videoId, saved: true)
+                            store.syncExternalWatchLaterState(for: videoId, saved: true, readVersion: outcome.readVersionAtStart)
                         }
                     }
                 }
@@ -1451,7 +1454,7 @@ public final class AppState {
                 guard !self.isSigningOut, self.sessionGeneration == generation, !Task.isCancelled else { return }
                 await self.refreshPlaylists(force: isReselectingCurrent)
             }
-        } else if let source = destination.feedSource,
+        } else if let source = activeFeedSource,
                   let existing = feedStores[source],
                   (isReselectingCurrent || existing.isStale(maxAge: 60) || (source == .watchLater && watchLaterFeedNeedsRefresh)) {
             let forceRefresh = isReselectingCurrent || (source == .watchLater && watchLaterFeedNeedsRefresh)
@@ -1820,6 +1823,18 @@ public final class AppState {
             return existing
         }
         let created = makeWatchStore(for: tab.video)
+        let tabID = tab.id
+        created.playlistReadVersion = { [weak self] in self?.watchLaterReadSequence ?? 0 }
+        created.onWatchLaterDetails = { [weak self, weak created] videoId, saved in
+            guard let self, let created, self.watchStoresByTabID[tabID] === created,
+                  self.auth.isAuthenticated else { return }
+            // Protect even an unchanged state from older in-flight playlist pages.
+            if self.isVideoInWatchLater(videoId) == saved {
+                self.recordWatchLaterConfirmation(videoId: videoId, saved: saved)
+            } else {
+                self.updateWatchLaterStatus(videoId: videoId, saved: saved)
+            }
+        }
         watchStoresByTabID[tab.id] = created
         return created
     }
@@ -2231,6 +2246,11 @@ public final class AppState {
         return watchLaterVideoIDs.contains(videoId)
     }
 
+    private func recordWatchLaterConfirmation(videoId: String, saved: Bool) {
+        watchLaterMutationVersion &+= 1
+        watchLaterLocalMutations[videoId] = (version: watchLaterMutationVersion, saved: saved)
+    }
+
     public func updateWatchLaterStatus(
         videoId: String,
         saved: Bool,
@@ -2255,8 +2275,7 @@ public final class AppState {
             watchLaterRemovedBeforeMergeIDs.removeAll()
             watchLaterLocalMutations.removeAll()
         }
-        watchLaterMutationVersion &+= 1
-        watchLaterLocalMutations[videoId] = (version: watchLaterMutationVersion, saved: saved)
+        recordWatchLaterConfirmation(videoId: videoId, saved: saved)
         if saved {
             watchLaterVideoIDs.insert(videoId)
             if ownerChanged || pendingWatchLaterDiskMergeNamespace == activeNamespace {
