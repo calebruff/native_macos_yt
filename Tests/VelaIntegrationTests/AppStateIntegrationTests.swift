@@ -18,7 +18,7 @@ actor MockInnerTubeService: InnerTubeService {
     var subscriptionsHandler: (@Sendable (String?) async throws -> FeedPage)?
     var channelVideosHandler: (@Sendable (String, String?) async throws -> FeedPage)?
     var historyHandler: (@Sendable (String?) async throws -> FeedPage)?
-    var channelsHandler: (@Sendable () async throws -> [ChannelSummary])?
+    private var subscriptionPageHandler: (@Sendable () async throws -> SubscriptionPage)?
     var playlistsHandler: (@Sendable () async throws -> [PlaylistSummary])?
     var accountHandler: (@Sendable () async throws -> AccountInfo)?
     var playlistFeedHandler: (@Sendable (String, String?) async throws -> FeedPage)?
@@ -58,7 +58,15 @@ actor MockInnerTubeService: InnerTubeService {
     }
 
     func setChannelsHandler(_ handler: (@Sendable () async throws -> [ChannelSummary])?) {
-        channelsHandler = handler
+        guard let handler else {
+            subscriptionPageHandler = nil
+            return
+        }
+        subscriptionPageHandler = { SubscriptionPage(channels: try await handler()) }
+    }
+
+    func setSubscriptionPageHandler(_ handler: @escaping @Sendable () async throws -> SubscriptionPage) {
+        subscriptionPageHandler = handler
     }
 
     func setPlaylistsHandler(_ handler: (@Sendable () async throws -> [PlaylistSummary])?) {
@@ -126,11 +134,12 @@ actor MockInnerTubeService: InnerTubeService {
         return FeedPage(items: [])
     }
 
+    func fetchSubscriptionPage() async throws -> SubscriptionPage {
+        try await subscriptionPageHandler?() ?? SubscriptionPage(channels: [])
+    }
+
     func fetchSubscribedChannels() async throws -> [ChannelSummary] {
-        if let channelsHandler {
-            return try await channelsHandler()
-        }
-        return []
+        try await fetchSubscriptionPage().channels
     }
 
     func fetchChannelVideos(channelId: String, continuation: String?) async throws -> FeedPage {

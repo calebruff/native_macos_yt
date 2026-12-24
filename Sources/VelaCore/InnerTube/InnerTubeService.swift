@@ -8,6 +8,7 @@ public protocol InnerTubeService: Sendable {
     func fetchHome(continuation: String?) async throws -> FeedPage
     func fetchSubscriptionsFeed(continuation: String?) async throws -> FeedPage
     func fetchSubscribedChannels() async throws -> [ChannelSummary]
+    func fetchSubscriptionPage() async throws -> SubscriptionPage
     func fetchChannelVideos(channelId: String, continuation: String?) async throws -> FeedPage
     func fetchHistory(continuation: String?) async throws -> FeedPage
     func fetchPlaylist(playlistId: String, continuation: String?) async throws -> FeedPage
@@ -26,6 +27,10 @@ public protocol InnerTubeService: Sendable {
 }
 
 public extension InnerTubeService {
+    func fetchSubscriptionPage() async throws -> SubscriptionPage {
+        SubscriptionPage(channels: try await fetchSubscribedChannels())
+    }
+
     func bootstrapClientContextIfStale(maxAge: TimeInterval = 1800) async {
         await bootstrapClientContext()
     }

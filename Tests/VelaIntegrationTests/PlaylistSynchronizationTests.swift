@@ -48,6 +48,64 @@ struct PlaylistSynchronizationTests {
         #expect(feed.errorMessage == nil && feed.refreshErrorMessage == nil)
     }
 
+    @Test func lateCompleteSidebarUpdatesMembershipAndDiskWithoutReplacingNewerCursor() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        let feed = app.feedStore(for: .watchLater)
+        let cache = SnapshotCache(directory: root.appendingPathComponent("cache"))
+        let namespace = try #require(app.auth.credentials.cacheNamespace)
+        let (prior, first, removed) = (a, b, c)
+        await service.setPlaylistFeedHandler { _, _ in FeedPage(items: [removed]) }
+        await feed.refresh(using: service)
+
+        let gate = AsyncGate()
+        await service.setPlaylistFeedHandler { _, _ in
+            await gate.arriveAndWaitForRelease()
+            return FeedPage(items: [prior])
+        }
+        let sidebar = Task { await app.loadSidebarMetadata(force: true) }
+        await gate.waitUntilArrived()
+        await service.setPlaylistFeedHandler { _, token in
+            if let token {
+                #expect(token == "new-next")
+                return FeedPage(items: [prior])
+            }
+            return FeedPage(items: [first], continuation: "new-next")
+        }
+        await feed.refresh(using: service)
+        await gate.release()
+        await sidebar.value
+
+        #expect(feed.items == [first] && feed.continuation == "new-next")
+        #expect(!feed.needsRefreshAfterInsertion)
+        #expect(app.watchLaterVideoIDs == ["A", "B"])
+        let saved = await cache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace)
+        #expect(saved == ["A", "B"])
+        await feed.loadMore(using: service)
+        #expect(feed.items == [first, prior] && feed.continuation == nil)
+        #expect(app.watchLaterVideoIDs == ["A", "B"])
+    }
+
+    @Test func staleExplicitUnsubscribeCannotRevokeNewerSubscription() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        let watch = app.watchStore(for: app.openVideoInBackgroundTab(a))
+        let gate = AsyncGate()
+        await service.setSubscriptionPageHandler {
+            await gate.arriveAndWaitForRelease()
+            return SubscriptionPage(channels: [], unsubscribedIDs: ["C1"])
+        }
+        let sidebar = Task { await app.loadSidebarMetadata(force: true) }
+        await gate.waitUntilArrived()
+        await watch.toggleSubscribe(using: service)
+        await gate.release()
+        await sidebar.value
+        #expect(watch.isSubscribed && app.subscribedChannels.map(\.id) == ["C1"])
+        await service.setChannelsHandler { [] }
+        await app.loadSidebarMetadata(force: true)
+        #expect(watch.isSubscribed && app.subscribedChannels.map(\.id) == ["C1"])
+    }
+
     @Test func earlierSidebarCannotCancelNewerRefresh() async {
         defer { try? FileManager.default.removeItem(at: root) }
         let app = makeApp()

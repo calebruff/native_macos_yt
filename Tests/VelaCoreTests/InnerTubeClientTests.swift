@@ -605,6 +605,77 @@ struct InnerTubeClientTests {
         #expect(infoB.avatarURL?.absoluteString == "https://yt3.ggpht.com/avatar_B.jpg")
     }
 
+    @Test func subscriptionPageKeepsExplicitNegativesOutOfGuideResults() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+        let client = InnerTubeClient(credentials: AuthCredentials(cookieHeader: "SAPISID=test", sapisid: "test"),
+                                     session: Self.makeStubSession())
+        StubInnerTubeURLProtocol.Registry.shared.configure { request in
+            if request.url?.path.hasSuffix("/guide") == true {
+                return (200, Data(#"""
+                {"guideSubscriptionsSectionRenderer":{"items":[
+                  {"guideEntryRenderer":{"formattedTitle":"Old","navigationEndpoint":{"browseEndpoint":{"browseId":"UC1"}}}},
+                  {"guideEntryRenderer":{"formattedTitle":"Keep","navigationEndpoint":{"browseEndpoint":{"browseId":"UC2"}}}}
+                ]}}
+                """#.utf8))
+            }
+            return (200, Data(#"""
+            {"contents":{"sectionListRenderer":{"contents":[
+              {"channelRenderer":{"channelId":"UC1","subscribeButton":{
+                "subscribeButtonViewModel":{"channelId":"UC1","subscribed":false}}}},
+              {"channelRenderer":{"channelId":"UC2","subscribeButton":{
+                "subscribeButtonRenderer":{"channelId":"UC3","subscribed":false}}}}
+            ]}}}
+            """#.utf8))
+        }
+        let page = try await client.fetchSubscriptionPage()
+        #expect(page.unsubscribedIDs == ["UC1"])
+        #expect(page.channels.map(\.id) == ["UC2"])
+    }
+
+    @Test(arguments: ["LL", "WL"])
+    func membershipUsesOnlyTheRequestedPlaylistAndItsCursor(id: String) async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+        let client = InnerTubeClient(credentials: AuthCredentials(cookieHeader: "SAPISID=test", sapisid: "test"),
+                                     session: Self.makeStubSession())
+        let page = Data(#"""
+        {"contents":{"sectionListRenderer":{"contents":[
+          {"playlistVideoListRenderer":{"playlistId":"\#(id)","contents":[
+            {"playlistVideoRenderer":{"videoId":"A","title":"Alpha"}},
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"p2"}}}}
+          ]}},
+          {"shelfRenderer":{"items":[
+            {"videoRenderer":{"videoId":"Z","title":"Suggested"}},
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"other"}}}}
+          ]}}
+        ]}}}
+        """#.utf8)
+        StubInnerTubeURLProtocol.Registry.shared.configure { _ in (200, page) }
+        let first = try await client.fetchPlaylist(playlistId: id)
+        #expect(first.items.map(\.id) == ["A"] && first.continuation == "p2")
+        await #expect(throws: InnerTubeError.self) {
+            try await client.fetchPlaylist(playlistId: id == "WL" ? "LL" : "WL")
+        }
+        for rows in ["null", #"{"playlistVideoRenderer":{"videoId":"B","title":"Beta"}},null"#] {
+            let data = Data(#"""
+            {"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[\#(rows)]}}]}
+            """#.utf8)
+            StubInnerTubeURLProtocol.Registry.shared.configure { _ in (200, data) }
+            await #expect(throws: InnerTubeError.self) {
+                try await client.fetchPlaylist(playlistId: id, continuation: "p2")
+            }
+        }
+        StubInnerTubeURLProtocol.Registry.shared.configure { _ in
+            (200, Data(#"""
+            {"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[
+              {"playlistVideoRenderer":{"videoId":"B","title":"Beta"}},
+              {"shelfRenderer":{"items":[{"videoRenderer":{"videoId":"Z","title":"Suggested"}}]}}
+            ]}}]}
+            """#.utf8))
+        }
+        let next = try await client.fetchPlaylist(playlistId: id, continuation: "p2")
+        #expect(next.items.map(\.id) == ["B"] && next.continuation == nil)
+    }
+
     @Test("editWatchLater calls browse/edit_playlist with WL actions and validates response status")
     func editWatchLaterUsesBrowseEditPlaylistEndpoint() async throws {
         defer { StubInnerTubeURLProtocol.Registry.shared.clear() }

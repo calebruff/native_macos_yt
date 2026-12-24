@@ -153,15 +153,25 @@ public final class FeedStore {
         }
     }
 
-    // AppState has already reconciled this complete sidebar read. Do not publish it
-    // back through onFeedPageLoaded or treat it as a new user-initiated refresh.
-    func receiveCompleteWatchLaterPage(
-        _ videos: [VideoItem],
-        readVersion: UInt64,
-        externalVersionAtStart: UInt64,
-        isVisible: Bool
-    ) {
-        guard source == .watchLater, isSessionStillActive() else { return }
+    // Membership has already been reconciled per ID. Only the presentation
+    // depends on the age of the grid's current traversal and its cursor.
+    func receiveWatchLaterPage(_ page: FeedPage, readVersion: UInt64, isVisible: Bool) {
+        guard source == .watchLater, isSessionStillActive(), readVersion >= paginationReadVersion else { return }
+        if page.continuation != nil {
+            // New rows can precede the old cursor. Invalidate the first page even
+            // with pagination left, without superseding a newer refresh in flight.
+            let visible = Set(items.map(\.id))
+            if let missing = page.items.first(where: {
+                !visible.contains($0.id) && libraryMembership?.ids.contains($0.id) == true
+            }) {
+                if isLoading && activeRefreshReadVersion > readVersion {
+                    needsRefreshAfterInsertion = true
+                } else {
+                    expectInsertion(id: missing.id)
+                }
+            }
+            return
+        }
         let keepExistingGrid = isLoading && !items.isEmpty && !isVisible
         if isLoading, activeRefreshReadVersion < readVersion {
             requestGeneration &+= 1
@@ -169,7 +179,7 @@ public final class FeedStore {
             activeRefreshTask = nil
             isLoading = false
         }
-        pendingWatchLaterPage = (videos, externalVersionAtStart)
+        pendingWatchLaterPage = (page.items, readVersion)
         // Keep an existing grid stable during an explicit refresh. A successful
         // newer refresh supersedes this page, otherwise use it on the next read.
         if !keepExistingGrid {
@@ -586,10 +596,8 @@ public final class FeedStore {
     private func commitMembership(_ page: FeedPageLoadOutcome) -> Bool {
         guard shouldCommitPage?(page) ?? true else { return false }
         guard let membership = libraryMembership else { return true }
-        guard page.readVersionAtStart >= membership.lastCompletePage else { return false }
-        membership.applyPage(Set(page.items.map(\.id)), at: page.readVersionAtStart,
-                             complete: page.reconcilesCompleteCollection)
-        return true
+        return membership.applyPage(Set(page.items.map(\.id)), at: page.readVersionAtStart,
+                                    complete: page.reconcilesCompleteCollection)
     }
 
     // An older complete page can omit rows independently confirmed since

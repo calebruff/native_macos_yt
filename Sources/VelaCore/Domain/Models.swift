@@ -73,6 +73,18 @@ public struct ChannelSummary: Sendable, Identifiable, Hashable, Codable {
     }
 }
 
+/// A partial list can explicitly revoke a subscription. An omitted channel
+/// has unknown status and must not be interpreted as an unsubscribe.
+public struct SubscriptionPage: Sendable, Equatable {
+    public let channels: [ChannelSummary]
+    public let unsubscribedIDs: Set<String>
+
+    public init(channels: [ChannelSummary], unsubscribedIDs: Set<String> = []) {
+        self.channels = channels.filter { !unsubscribedIDs.contains($0.id) }
+        self.unsubscribedIDs = unsubscribedIDs
+    }
+}
+
 public struct PlaylistSummary: Sendable, Identifiable, Hashable, Codable {
     public let id: String
     public let title: String

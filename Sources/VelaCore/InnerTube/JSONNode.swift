@@ -61,6 +61,7 @@ public struct JSONNode: @unchecked Sendable {
     }
 
     var isArray: Bool { raw is [Any] }
+    var hasNullElements: Bool { (raw as? [Any])?.contains { $0 is NSNull } == true }
 
     public var array: [JSONNode] {
         guard let list = raw as? [Any] else {

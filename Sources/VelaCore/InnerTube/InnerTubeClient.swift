@@ -220,6 +220,10 @@ public actor InnerTubeClient: InnerTubeService {
     }
 
     public func fetchSubscribedChannels() async throws -> [ChannelSummary] {
+        try await fetchSubscriptionPage().channels
+    }
+
+    public func fetchSubscriptionPage() async throws -> SubscriptionPage {
         try requireAuth()
 
         async let guideTask = try? post(path: "guide")
@@ -229,7 +233,7 @@ public actor InnerTubeClient: InnerTubeService {
         if guideData == nil && channelsData == nil {
             throw InnerTubeError.invalidResponse
         }
-        return InnerTubeParsers.parseSubscribedChannels(guideData: guideData, channelsBrowseData: channelsData)
+        return InnerTubeParsers.parseSubscriptionPage(guideData: guideData, channelsBrowseData: channelsData)
     }
 
     public func fetchChannelVideos(channelId: String, continuation: String? = nil) async throws -> FeedPage {
@@ -267,7 +271,8 @@ public actor InnerTubeClient: InnerTubeService {
             extra["browseId"] = playlistId.hasPrefix("VL") ? playlistId : "VL\(playlistId)"
         }
         let data = try await post(path: "browse", extraBody: extra)
-        return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
+        let libraryID = playlistId == "WL" || playlistId == "LL" ? playlistId : nil
+        return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true, libraryPlaylistID: libraryID)
     }
 
     public func fetchUserPlaylists() async throws -> [PlaylistSummary] {
@@ -462,7 +467,11 @@ public actor InnerTubeClient: InnerTubeService {
         if case .watchLater = key.target, valid, root?["status"]?.string == "STATUS_SUCCEEDED" { return }
         if Self.responseIndicatesLoggedOut(data: data) { throw InnerTubeError.notAuthenticated }
         if case .watchLater = key.target { throw InnerTubeError.invalidResponse }
-        guard valid else { throw InnerTubeError.invalidResponse }
+        // Likes and subscriptions can succeed without a status, but a
+        // declared failure must never confirm an optimistic edit.
+        guard valid, root?["status"]?.string != "STATUS_FAILED" else {
+            throw InnerTubeError.invalidResponse
+        }
     }
 
     // MARK: - Request Mechanics

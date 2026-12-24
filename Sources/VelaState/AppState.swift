@@ -219,7 +219,10 @@ public final class AppState {
     @ObservationIgnored private var searchHistoryRemovedBeforeMergeQueries: Set<String> = []
     @ObservationIgnored private var searchHistoryClearedBeforeMerge = false
     @ObservationIgnored private var searchHistoryMutationVersion: UInt64 = 0
-    @ObservationIgnored private var sidebarMetadataTask: Task<(channels: [ChannelSummary]?, playlists: [PlaylistSummary]?, account: AccountInfo?, watchLaterPage: FeedPage?), Never>?
+    private typealias SidebarMetadata = (
+        subscriptions: SubscriptionPage?, playlists: [PlaylistSummary]?, account: AccountInfo?, watchLaterPage: FeedPage?
+    )
+    @ObservationIgnored private var sidebarMetadataTask: Task<SidebarMetadata, Never>?
     @ObservationIgnored private var playlistRefreshTask: Task<[PlaylistSummary]?, Never>?
     @ObservationIgnored private var playlistThumbnailTasks: [String: (id: UUID, task: Task<URL?, Never>)] = [:]
     @ObservationIgnored private var attemptedPlaylistThumbnailIDs: Set<String> = []
@@ -710,8 +713,8 @@ public final class AppState {
         isLoadingSidebarMetadata = true
 
         let client = innerTube
-        let task = Task<(channels: [ChannelSummary]?, playlists: [PlaylistSummary]?, account: AccountInfo?, watchLaterPage: FeedPage?), Never> {
-            async let channelsTask = try? client.fetchSubscribedChannels()
+        let task = Task<SidebarMetadata, Never> {
+            async let channelsTask = try? client.fetchSubscriptionPage()
             async let playlistsTask = try? client.fetchUserPlaylists()
             async let accountTask = try? client.fetchAccountInfo()
             async let watchLaterTask = try? client.fetchPlaylist(playlistId: "WL", continuation: nil)
@@ -719,7 +722,7 @@ public final class AppState {
         }
         sidebarMetadataTask = task
 
-        let (channels, playlists, account, watchLaterPage) = await task.value
+        let (subscriptions, playlists, account, watchLaterPage) = await task.value
 
         if generation == sessionGeneration, sidebarMetadataRequestID == requestID {
             sidebarMetadataTask = nil
@@ -734,9 +737,13 @@ public final class AppState {
             return
         }
 
-        if let channels {
-            library.subscriptions.applyPage(Set(channels.map(\.id)), at: channelsRead, complete: false)
-            mergeChannelSummaries(channels + subscribedChannels)
+        if let subscriptions {
+            let membership = library.subscriptions
+            membership.applyPage(Set(subscriptions.channels.map(\.id)), at: channelsRead, complete: false)
+            for id in subscriptions.unsubscribedIDs {
+                membership.observe(id, value: false, at: channelsRead)
+            }
+            mergeChannelSummaries(subscriptions.channels + subscribedChannels)
             persistSubscribedChannels(subscribedChannels, namespace: namespace)
         }
         guard !isSigningOut,
@@ -767,7 +774,7 @@ public final class AppState {
               auth.isAuthenticated,
               currentCacheNamespace == namespace else { return }
 
-        if let page = watchLaterPage, sidebarRead >= library.watchLater.lastPage {
+        if let page = watchLaterPage {
             let complete = page.continuation == nil
             if !complete, pendingWatchLaterDiskMergeNamespace == namespace {
                 let cached = await snapshotCache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace)
@@ -775,21 +782,12 @@ public final class AppState {
                       !Task.isCancelled, auth.isAuthenticated, currentCacheNamespace == namespace else { return }
                 library.watchLater.seed(cached ?? [])
             }
-            if sidebarRead >= library.watchLater.lastPage {
-                let ids = Set(page.items.map(\.id))
-                let membership = library.watchLater
-                let replaced = membership.applyPage(ids, at: sidebarRead, complete: complete)
-                if let feed = feedStores[.watchLater] {
-                    if replaced {
-                        feed.receiveCompleteWatchLaterPage(
-                            page.items, readVersion: sidebarRead, externalVersionAtStart: sidebarRead,
-                            isVisible: activeVideoTabID == nil && navigationPath.isEmpty && activeFeedSource == .watchLater
-                        )
-                    } else if feed.continuation == nil,
-                              let missing = ids.intersection(membership.ids).subtracting(feed.items.map(\.id)).first {
-                        feed.expectInsertion(id: missing)
-                    }
-                }
+            let membership = library.watchLater
+            if membership.applyPage(Set(page.items.map(\.id)), at: sidebarRead, complete: complete) {
+                feedStores[.watchLater]?.receiveWatchLaterPage(
+                    page, readVersion: sidebarRead,
+                    isVisible: activeVideoTabID == nil && navigationPath.isEmpty && activeFeedSource == .watchLater
+                )
                 watchLaterSaveTask?.cancel()
                 watchLaterSaveTask = nil
                 pendingWatchLaterDiskMergeNamespace = nil
@@ -1342,6 +1340,11 @@ public final class AppState {
 
         activePlayerTabID = tabID
         feedStores[.history]?.markStale()
+        // An explicit chapter selection must also seek when load reuses the
+        // same video (including zero and jumps within the resume tolerance).
+        if startSeconds != nil, playerEngine.currentVideoId == tab.video.id {
+            playerEngine.seek(to: start)
+        }
         playerEngine.load(
             videoId: tab.video.id,
             title: tab.video.title,
@@ -1585,6 +1588,9 @@ public final class AppState {
             return existing
         }
         let created = makeWatchStore(for: tab.video)
+        created.isTabOpen = { [weak self, id = tab.id] in
+            self?.openVideoTabs.contains(where: { $0.id == id }) == true
+        }
         watchStoresByTabID[tab.id] = created
         return created
     }

@@ -53,6 +53,12 @@ public final class WatchStore {
     private var pendingSave: LibraryMembership.Edit?
     private let onSubscriptionChanged: (@MainActor (String, Bool) -> Void)?
     private let isSessionActive: (@MainActor () -> Bool)?
+    // Closing a tab revokes its reads. Already submitted edits can still
+    // confirm against the same account session after the tab disappears.
+    @ObservationIgnored var isTabOpen: (@MainActor () -> Bool)?
+    private var canRead: Bool {
+        !Task.isCancelled && (isSessionActive?() ?? true) && (isTabOpen?() ?? true)
+    }
     private let expectedSessionNamespace: String?
     private let beginSubscriptionMutation: (@MainActor (String) -> UInt64)?
     private let onSubscriptionMutationConfirmed: (@MainActor (String, Bool, UInt64) -> Bool)?
@@ -220,7 +226,7 @@ public final class WatchStore {
 
     @discardableResult
     private func performLoadDetails(using client: any InnerTubeService) async -> Bool {
-        guard !isLoadingDetails else { return false }
+        guard !isLoadingDetails, canRead else { return false }
         let targetVideoId = activeVideoId
         let targetVideoGeneration = videoGeneration
         let targetDetailsGeneration = detailsGeneration
@@ -241,8 +247,7 @@ public final class WatchStore {
             let loaded = try await client.fetchWatchDetails(videoId: targetVideoId)
             guard detailsGeneration == targetDetailsGeneration,
                   videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId,
-                  isSessionActive?() ?? true else { return false }
+                  activeVideoId == targetVideoId, canRead else { return false }
             guard loaded.videoId == targetVideoId,
                   !loaded.title.isEmpty || !loaded.channelName.isEmpty || !loaded.descriptionText.isEmpty
                   || loaded.channelId != nil || !loaded.chapters.isEmpty || loaded.commentsContinuation != nil else {
@@ -284,8 +289,7 @@ public final class WatchStore {
         } catch {
             guard detailsGeneration == targetDetailsGeneration,
                   videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId,
-                  isSessionActive?() ?? true else { return false }
+                  activeVideoId == targetVideoId, canRead else { return false }
             detailsError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return false
         }
@@ -356,7 +360,7 @@ public final class WatchStore {
         let cursor = CommentCursor(next: token, seen: loadedCommentTokens)
         guard let batch = await fetchCommentBatch(cursor, existing: replacing ? [] : comments,
                                                   generation: generation, using: client),
-              generation == commentsGeneration, isSessionActive?() ?? true else { return }
+              generation == commentsGeneration, canRead else { return }
         // Publish a new cursor only once. The view task is keyed by this token.
         loadedCommentTokens = batch.cursor.seen
         commentsContinuation = batch.cursor.next
@@ -382,16 +386,21 @@ public final class WatchStore {
         _ initial: CommentCursor,
         existing: [CommentItem],
         generation: UInt64,
+        replies: UInt64? = nil,
         using client: any InnerTubeService
     ) async -> (items: [CommentItem], cursor: CommentCursor)? {
+        func isCurrent() -> Bool {
+            canRead && generation == commentsGeneration && (replies == nil || replies == replyGeneration)
+        }
         var cursor = initial
         cursor.error = nil
         var ids = Set(existing.map(\.id))
         for _ in 0..<5 {
             guard let token = cursor.next else { break }
+            guard isCurrent() else { return nil }
             do {
                 let page = try await client.fetchComments(continuation: token)
-                guard generation == commentsGeneration, isSessionActive?() ?? true else { return nil }
+                guard isCurrent() else { return nil }
                 cursor.seen.insert(token)
                 cursor.next = page.continuation.flatMap {
                     $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || cursor.seen.contains($0) ? nil : $0
@@ -399,6 +408,7 @@ public final class WatchStore {
                 let items = page.items.filter { ids.insert($0.id).inserted }
                 if !items.isEmpty { return (items, cursor) }
             } catch {
+                guard isCurrent() else { return nil }
                 cursor.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 break
             }
@@ -434,9 +444,8 @@ public final class WatchStore {
             if commentsGeneration == generation, replyGeneration == replies { loadingRepliesFor.remove(id) }
         }
         guard let batch = await fetchCommentBatch(cursor, existing: expandedReplies[id] ?? [],
-                                                  generation: generation, using: client),
-              commentsGeneration == generation, replyGeneration == replies,
-              isSessionActive?() ?? true else { return }
+                                                  generation: generation, replies: replies, using: client),
+              commentsGeneration == generation, replyGeneration == replies, canRead else { return }
         replyCursors[id] = batch.cursor
         expandedReplies[id, default: []].append(contentsOf: batch.items)
     }

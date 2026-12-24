@@ -27,7 +27,6 @@ final class LibraryMembership {
     private var confirmedIntents: [String: UInt64] = [:]
     @ObservationIgnored private var sequence: UInt64 = 0
     @ObservationIgnored private var versions: [String: UInt64] = [:]
-    @ObservationIgnored private(set) var lastPage: UInt64 = 0
     @ObservationIgnored private(set) var lastCompletePage: UInt64 = 0
 
     // Side effects only (grid invalidation and persistence). Never used to
@@ -100,13 +99,14 @@ final class LibraryMembership {
         ids.formUnion(cached.filter { versions[$0] == nil })
     }
 
-    // Only a complete, current traversal can prove absence. An earlier
-    // traversal can still supply positive rows missing from a later partial page.
+    // Only a complete traversal establishes a lower bound for every ID.
+    // A partial response advances just the IDs it mentions. Replaying newer
+    // observations over a complete snapshot makes delivery order irrelevant.
+    // Returns false for pages superseded by a later complete traversal.
     @discardableResult
     func applyPage(_ incoming: Set<String>, at version: UInt64, complete: Bool) -> Bool {
         guard version >= lastCompletePage else { return false }
-        lastPage = max(lastPage, version)
-        if complete && version == lastPage {
+        if complete {
             var resolved = incoming
             versions = versions.filter { $0.value > version }
             for id in versions.keys {
@@ -119,6 +119,6 @@ final class LibraryMembership {
         let accepted = incoming.filter { accepts($0, at: version) }
         for id in accepted { versions[id] = version }
         ids.formUnion(accepted)
-        return false
+        return true
     }
 }
