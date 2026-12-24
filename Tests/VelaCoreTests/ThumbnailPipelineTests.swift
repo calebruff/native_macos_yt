@@ -329,9 +329,136 @@ struct ThumbnailPipelineTests {
         #expect(prefetched != nil)
         #expect(StubURLProtocol.Registry.shared.hitCount(for: url) == 1)
     }
+
+    @Test("Card and avatar dimensions retain one display pixel per rendered point")
+    func displaySizedPreviews() {
+        #expect(ThumbnailPipeline.defaultCardThumbnailPoints == 360)
+        #expect(ThumbnailPipeline.targetPixelSize(points: ThumbnailPipeline.defaultCardThumbnailPoints, displayScale: 1) == 360)
+        #expect(ThumbnailPipeline.targetPixelSize(points: ThumbnailPipeline.defaultCardThumbnailPoints, displayScale: 2) == 720)
+        #expect(ThumbnailPipeline.targetPixelSize(points: 360, displayScale: 1.25) == 450)
+        #expect(ThumbnailPipeline.avatarPixelSize(points: 32, displayScale: 2) == 64)
+        #expect(ThumbnailPipeline.avatarPixelSize(points: 46, displayScale: 2) == 92)
+        #expect(ThumbnailPipeline.avatarPixelSize(points: 46, displayScale: 3) == 138)
+        #expect(ThumbnailPipeline.normalMemoryBudget(physicalMemory: 8 * 1024 * 1024 * 1024) == 32 * 1024 * 1024)
+        #expect(ThumbnailPipeline.normalMemoryBudget(physicalMemory: 16 * 1024 * 1024 * 1024) == 48 * 1024 * 1024)
+    }
+
+    @Test("Retina grid decoding reduces decoded bytes on a large image without fetching it twice")
+    func gridDecodeByteReduction() async throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = URL(string: "https://thumbs.vela.test/\(UUID().uuidString)/wide.png")!
+        let data = try Self.makePNGData(width: 1280, height: 720, seed: 4)
+        StubURLProtocol.Registry.shared.register(url: url, data: data)
+        defer { StubURLProtocol.Registry.shared.clear(urls: [url]) }
+        let pipeline = ThumbnailPipeline(session: Self.makeStubSession(), diskDirectory: dir)
+        let old = try #require(await pipeline.image(for: url, maxPixelSize: 1280))
+        let new = try #require(await pipeline.image(for: url, maxPixelSize: 720))
+        let oldBytes = old.bytesPerRow * old.height
+        let newBytes = new.bytesPerRow * new.height
+        #expect(old.width == 1280)
+        #expect(new.width == 720 && new.height == 405)
+        #expect(newBytes < oldBytes / 2)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: url) == 1)
+        print("Synthetic 1280px → 720px decoded bytes: \(oldBytes) → \(newBytes)")
+    }
+
+    @Test("Decoded cache respects LRU byte limit independently of the disk cache")
+    func memoryBudgetLRU() async throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let base = UUID().uuidString
+        let urls = (0..<3).map { URL(string: "https://thumbs.vela.test/\(base)/\($0).png")! }
+        let data = try Self.makePNGData(width: 64, height: 64, seed: 8)
+        for url in urls { StubURLProtocol.Registry.shared.register(url: url, data: data) }
+        defer { StubURLProtocol.Registry.shared.clear(urls: urls) }
+        let budget = 2 * 64 * 64 * 4
+        let pipeline = ThumbnailPipeline(session: Self.makeStubSession(), diskDirectory: dir, memoryBudgetBytes: budget)
+        let first = try #require(await pipeline.image(for: urls[0], maxPixelSize: 64))
+        let second = try #require(await pipeline.image(for: urls[1], maxPixelSize: 64))
+        let touched = try #require(await pipeline.image(for: urls[0], maxPixelSize: 64))
+        #expect(touched === first)
+        _ = try #require(await pipeline.image(for: urls[2], maxPixelSize: 64))
+        let usage = await pipeline.memoryCacheUsage
+        #expect(usage.count == 2 && usage.bytes <= budget)
+        let stillCached = try #require(await pipeline.image(for: urls[0], maxPixelSize: 64))
+        #expect(stillCached === first)
+        let recovered = try #require(await pipeline.image(for: urls[1], maxPixelSize: 64))
+        #expect(recovered !== second)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: urls[1]) == 1)
+        #expect(await pipeline.memoryCacheUsage.bytes <= budget)
+    }
+
+    @Test("Pressure shrinks RAM, never erases disk, preserves demand loads, and ignores stale events")
+    func adaptivePressureAndRecovery() async throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let base = UUID().uuidString
+        let urls = (0..<4).map { URL(string: "https://thumbs.vela.test/\(base)/\($0).png")! }
+        let data = try Self.makePNGData(width: 64, height: 64, seed: 9)
+        for url in urls { StubURLProtocol.Registry.shared.register(url: url, data: data) }
+        defer { StubURLProtocol.Registry.shared.clear(urls: urls) }
+        let budget = 4 * 64 * 64 * 4
+        let pipeline = ThumbnailPipeline(session: Self.makeStubSession(), diskDirectory: dir, memoryBudgetBytes: budget)
+        for url in urls { _ = try #require(await pipeline.image(for: url, maxPixelSize: 64)) }
+        let diskBefore = await pipeline.diskCacheUsage()
+        #expect(await pipeline.memoryCacheUsage.count == 4)
+        await pipeline.receiveMemoryPressure(.warning, revision: 2)
+        let warning = await pipeline.memoryCacheUsage
+        #expect(warning.limit == budget / 4 && warning.count == 1)
+        await pipeline.receiveMemoryPressure(.normal, revision: 1)
+        #expect(await pipeline.memoryCacheUsage.limit == budget / 4)
+        await pipeline.receiveMemoryPressure(.critical, revision: 3)
+        #expect(await pipeline.memoryCacheUsage.count == 0)
+        #expect(await pipeline.memoryCacheUsage.bytes == 0)
+        await pipeline.prefetch(urls: urls, maxPixelSize: 64)
+        #expect(await pipeline.activePrefetchCount == 0)
+        _ = try #require(await pipeline.image(for: urls[0], maxPixelSize: 64))
+        #expect(await pipeline.memoryCacheUsage.count == 0)
+        #expect(await pipeline.diskCacheUsage() == diskBefore)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: urls[0]) == 1)
+        await pipeline.receiveMemoryPressure(.normal, revision: 4)
+        _ = try #require(await pipeline.image(for: urls[0], maxPixelSize: 64))
+        #expect(await pipeline.memoryCacheUsage.count == 1)
+        #expect(await pipeline.memoryCacheUsage.limit == budget)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: urls[0]) == 1)
+    }
+
+    @Test("Prefetch is globally bounded and duplicate queued keys do not consume slots")
+    func boundedPrefetchAndDeduplication() async throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let base = UUID().uuidString
+        let urls = (0..<12).map { URL(string: "https://thumbs.vela.test/\(base)/\($0).png")! }
+        let data = try Self.makePNGData(width: 64, height: 64, seed: 10)
+        for url in urls { StubURLProtocol.Registry.shared.register(url: url, data: data) }
+        defer { StubURLProtocol.Registry.shared.clear(urls: urls) }
+        let pipeline = ThumbnailPipeline(session: Self.makeStubSession(), diskDirectory: dir)
+        let (initial, duplicate, filled) = await pipeline.prefetchCountsForTest(urls: urls)
+        #expect(initial == 1 && duplicate == 1 && filled == 8)
+        // The ninth image was not prefetched, but the on-demand path must never
+        // be blocked by the prefetch budget.
+        _ = try #require(await pipeline.image(for: urls[8], maxPixelSize: 64))
+        for _ in 0..<100 where await pipeline.activePrefetchCount > 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await pipeline.activePrefetchCount == 0)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: urls[0]) == 1)
+        #expect(StubURLProtocol.Registry.shared.hitCount(for: urls[8]) == 1)
+    }
+
 }
 
 private extension ThumbnailPipeline {
+    func prefetchCountsForTest(urls: [URL]) -> (Int, Int, Int) {
+        prefetch(urls: [urls[0]], maxPixelSize: 64)
+        let initial = activePrefetchCount
+        prefetch(urls: [urls[0], urls[0], urls[0]], maxPixelSize: 64)
+        let duplicate = activePrefetchCount
+        prefetch(urls: urls, maxPixelSize: 64)
+        return (initial, duplicate, activePrefetchCount)
+    }
+
     func prefetchThenClearForTest(urls: [URL]) {
         prefetch(urls: urls)
         clearAll()

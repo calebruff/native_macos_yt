@@ -1,21 +1,73 @@
 import AppKit
 import CryptoKit
 import Foundation
+import Dispatch
 import ImageIO
 
-private final class CGImageBox: NSObject {
-    let image: CGImage
-    init(_ image: CGImage) {
-        self.image = image
+// Dispatch delivers pressure events on a private serial queue. The sequence
+// prevents an older event from arriving at the actor after a newer one.
+private final class ThumbnailMemoryPressureMonitor: @unchecked Sendable {
+    private let source: any DispatchSourceMemoryPressure
+    private var revision: UInt64 = 0
+
+    init(onEvent: @escaping @Sendable (ThumbnailPipeline.MemoryPressure, UInt64) -> Void) {
+        source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.normal, .warning, .critical],
+            queue: DispatchQueue(label: "Vela.thumbnail-memory-pressure", qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let event = self.source.data
+            let level: ThumbnailPipeline.MemoryPressure
+            if event.contains(.critical) {
+                level = .critical
+            } else if event.contains(.warning) {
+                level = .warning
+            } else if event.contains(.normal) {
+                level = .normal
+            } else {
+                return
+            }
+            self.revision &+= 1
+            onEvent(level, self.revision)
+        }
+        source.activate()
     }
+
+    deinit { source.cancel() }
 }
 
 public actor ThumbnailPipeline {
-    public static let shared = ThumbnailPipeline()
-    public static let defaultCardThumbnailPoints: Int = 640
+    public static let shared: ThumbnailPipeline = {
+        let pipeline = ThumbnailPipeline()
+        Task { await pipeline.startMemoryPressureMonitoring() }
+        return pipeline
+    }()
+
+    // Shared cap for the 275–360 pt video and playlist grids. Using the
+    // upper bound also keeps the prefetch and displayed-image keys identical.
+    public static let defaultCardThumbnailPoints: Int = 360
 
     public static func targetPixelSize(points: Int, displayScale: CGFloat) -> Int {
-        max(120, Int(Double(points) * Double(max(1.0, displayScale))))
+        max(120, Int(ceil(Double(points) * Double(max(1.0, displayScale)))))
+    }
+
+    public static func avatarPixelSize(points: CGFloat, displayScale: CGFloat) -> Int {
+        // The old path multiplied by the backing scale twice (2x on Retina).
+        // Keep a small minimum for legibility and reuse on lower-DPI screens.
+        max(64, Int(ceil(points * max(1.0, displayScale))))
+    }
+
+    internal enum MemoryPressure: Sendable { case normal, warning, critical }
+
+    internal static func normalMemoryBudget(physicalMemory: UInt64) -> Int {
+        physicalMemory <= 8 * 1024 * 1024 * 1024 ? 32 * 1024 * 1024 : 48 * 1024 * 1024
+    }
+
+    private struct MemoryEntry {
+        let image: CGImage
+        let cost: Int
+        var lastAccess: UInt64
     }
 
     @MainActor
@@ -23,7 +75,15 @@ public actor ThumbnailPipeline {
         max(1.0, NSScreen.main?.backingScaleFactor ?? NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0)
     }
 
-    private let memoryCache = NSCache<NSString, CGImageBox>()
+    private var memoryCache: [String: MemoryEntry] = [:]
+    private var memoryCacheBytes = 0
+    private var memoryAccessTick: UInt64 = 0
+    private let normalMemoryLimit: Int
+    private var currentMemoryLimit: Int
+    private let maxMemoryEntries = 240
+    private var pressure: MemoryPressure = .normal
+    private var lastPressureRevision: UInt64 = 0
+    private var pressureMonitor: ThumbnailMemoryPressureMonitor?
     private let session: URLSession
     private let diskDirectory: URL
     private let maxDiskBytes: Int
@@ -33,16 +93,19 @@ public actor ThumbnailPipeline {
     private var cacheGeneration: UInt64 = 0
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
     private var inFlightDownloads: [String: Task<Data?, Never>] = [:]
-    private var prefetchTasks: [UUID: Task<Void, Never>] = [:]
+    private var prefetchTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    private let maxPrefetchTasks = 8
 
     public init(
         session: URLSession? = nil,
         diskDirectory: URL? = nil,
         maxDiskBytes: Int = 80 * 1024 * 1024,
-        trimWriteInterval: Int = 16
+        trimWriteInterval: Int = 16,
+        memoryBudgetBytes: Int? = nil
     ) {
-        memoryCache.countLimit = 240
-        memoryCache.totalCostLimit = 48 * 1024 * 1024
+        let budget = max(0, memoryBudgetBytes ?? Self.normalMemoryBudget(physicalMemory: ProcessInfo.processInfo.physicalMemory))
+        normalMemoryLimit = budget
+        currentMemoryLimit = budget
 
         if let session {
             self.session = session
@@ -66,16 +129,69 @@ public actor ThumbnailPipeline {
         try? FileManager.default.createDirectory(at: self.diskDirectory, withIntermediateDirectories: true)
     }
 
+    private func startMemoryPressureMonitoring() {
+        guard pressureMonitor == nil else { return }
+        pressureMonitor = ThumbnailMemoryPressureMonitor { [weak self] level, revision in
+            Task { await self?.receiveMemoryPressure(level, revision: revision) }
+        }
+    }
+
+    internal func receiveMemoryPressure(_ level: MemoryPressure, revision: UInt64) {
+        guard revision > lastPressureRevision else { return }
+        lastPressureRevision = revision
+        pressure = level
+        switch level {
+        case .normal: currentMemoryLimit = normalMemoryLimit
+        case .warning: currentMemoryLimit = normalMemoryLimit / 4
+        case .critical: currentMemoryLimit = 0
+        }
+        trimMemoryCache()
+    }
+
+    internal var memoryCacheUsage: (bytes: Int, count: Int, limit: Int) {
+        (memoryCacheBytes, memoryCache.count, currentMemoryLimit)
+    }
+
+    internal var activePrefetchCount: Int { prefetchTasks.count }
+
+    private func cachedImage(for key: String) -> CGImage? {
+        guard var entry = memoryCache[key] else { return nil }
+        memoryAccessTick &+= 1
+        entry.lastAccess = memoryAccessTick
+        memoryCache[key] = entry
+        return entry.image
+    }
+
+    private func cacheImage(_ image: CGImage, for key: String) {
+        let (cost, overflow) = image.bytesPerRow.multipliedReportingOverflow(by: image.height)
+        guard !overflow, cost > 0, cost <= currentMemoryLimit else { return }
+        if let existing = memoryCache.removeValue(forKey: key) {
+            memoryCacheBytes -= existing.cost
+        }
+        memoryAccessTick &+= 1
+        memoryCache[key] = MemoryEntry(image: image, cost: cost, lastAccess: memoryAccessTick)
+        memoryCacheBytes += cost
+        trimMemoryCache()
+    }
+
+    private func trimMemoryCache() {
+        while memoryCacheBytes > currentMemoryLimit || memoryCache.count > maxMemoryEntries {
+            guard let victim = memoryCache.min(by: { $0.value.lastAccess < $1.value.lastAccess }) else { break }
+            memoryCacheBytes -= victim.value.cost
+            memoryCache.removeValue(forKey: victim.key)
+        }
+    }
+
     public func image(for url: URL, maxPixelSize: Int = 720) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
         let generation = cacheGeneration
         let memoryKey = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
-        if let cached = memoryCache.object(forKey: memoryKey as NSString) {
-            return cached.image
-        }
+        if let cached = cachedImage(for: memoryKey) { return cached }
 
         if let existingTask = inFlight[memoryKey] {
             let existingResult = await existingTask.value
             guard cacheGeneration == generation, !Task.isCancelled else { return nil }
+            if let existingResult { cacheImage(existingResult, for: memoryKey) }
             return existingResult
         }
 
@@ -107,35 +223,39 @@ public actor ThumbnailPipeline {
         guard cacheGeneration == generation else { return nil }
         inFlight[memoryKey] = nil
 
-        if let result, !Task.isCancelled {
-            let cost = result.bytesPerRow * result.height
-            memoryCache.setObject(CGImageBox(result), forKey: memoryKey as NSString, cost: cost)
-        }
+        guard !Task.isCancelled else { return nil }
+        if let result { cacheImage(result, for: memoryKey) }
         return result
     }
 
     public func prefetch(urls: [URL], maxPixelSize: Int = 720) {
+        guard pressure == .normal, currentMemoryLimit > 0 else { return }
         let generation = cacheGeneration
         for url in urls.prefix(16) {
+            guard prefetchTasks.count < maxPrefetchTasks else { break }
             let key = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
-            if memoryCache.object(forKey: key as NSString) != nil || inFlight[key] != nil {
-                continue
-            }
+            if memoryCache[key] != nil || inFlight[key] != nil || prefetchTasks[key] != nil { continue }
             let prefetchID = UUID()
             let task = Task(priority: .utility) {
-                defer { self.prefetchTasks.removeValue(forKey: prefetchID) }
-                guard !Task.isCancelled, self.cacheGeneration == generation else { return }
+                defer {
+                    if self.prefetchTasks[key]?.id == prefetchID {
+                        self.prefetchTasks.removeValue(forKey: key)
+                    }
+                }
+                guard !Task.isCancelled, self.cacheGeneration == generation, self.pressure == .normal else { return }
                 _ = await self.image(for: url, maxPixelSize: maxPixelSize)
             }
-            prefetchTasks[prefetchID] = task
+            prefetchTasks[key] = (id: prefetchID, task: task)
         }
     }
 
     public func clearAll() {
         cacheGeneration &+= 1
-        memoryCache.removeAllObjects()
-        for task in prefetchTasks.values {
-            task.cancel()
+        memoryCache.removeAll()
+        memoryCacheBytes = 0
+        memoryAccessTick = 0
+        for entry in prefetchTasks.values {
+            entry.task.cancel()
         }
         prefetchTasks.removeAll()
         for task in inFlight.values {

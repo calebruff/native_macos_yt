@@ -212,7 +212,7 @@ struct WatchView: View {
             appState.activatePlayback(for: tab.id)
         } label: {
             ZStack {
-                ThumbnailImageView(url: posterURL, maxPixelSize: 1280)
+                ThumbnailImageView(url: posterURL, maxPixelSize: 1120)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
 

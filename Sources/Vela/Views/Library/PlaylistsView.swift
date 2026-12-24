@@ -88,7 +88,7 @@ private struct PlaylistCardView: View {
                 ZStack(alignment: .bottomTrailing) {
                     Group {
                         if let thumbURL = playlist.thumbnailURL {
-                            ThumbnailImageView(url: thumbURL, maxPixelSize: 640)
+                            ThumbnailImageView(url: thumbURL)
                         } else {
                             ZStack {
                                 Rectangle()

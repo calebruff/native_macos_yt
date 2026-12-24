@@ -2,32 +2,68 @@ import CoreGraphics
 import SwiftUI
 import VelaCore
 
+// A task identity must include the decode size as well as the URL: moving a
+// window between displays otherwise keeps the old resolution. The loaded
+// image is tied to that identity and released when a lazy row disappears.
+private struct ThumbnailLoadRequest: Equatable {
+    let url: URL?
+    let pixels: Int
+}
+
+private struct LoadedThumbnail {
+    let request: ThumbnailLoadRequest
+    let image: CGImage
+}
+
+private struct CachedThumbnailContent<Content: View>: View {
+    let request: ThumbnailLoadRequest
+    @ViewBuilder let content: (CGImage?) -> Content
+
+    @State private var loaded: LoadedThumbnail?
+    @State private var loadToken: UUID?
+
+    var body: some View {
+        let request = request
+        content(loaded?.request == request ? loaded?.image : nil)
+            .task(id: request) {
+                guard !Task.isCancelled else { return }
+                let token = UUID()
+                loadToken = token
+                loaded = nil
+                guard let url = request.url else { return }
+                let image = await ThumbnailPipeline.shared.image(for: url, maxPixelSize: request.pixels)
+                guard !Task.isCancelled, loadToken == token, let image else { return }
+                loaded = LoadedThumbnail(request: request, image: image)
+            }
+            .onDisappear {
+                // Also invalidate an older in-flight task before SwiftUI's
+                // cancellation is delivered. The shared memory/disk caches
+                // still make scrolling back inexpensive.
+                loadToken = nil
+                loaded = nil
+            }
+    }
+}
+
 struct ThumbnailImageView: View {
     let url: URL?
     var maxPixelSize: Int = ThumbnailPipeline.defaultCardThumbnailPoints
 
     @Environment(\.displayScale) private var displayScale
-    @State private var cgImage: CGImage?
 
     var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(Color.secondary.opacity(0.14))
+        let pixels = ThumbnailPipeline.targetPixelSize(points: maxPixelSize, displayScale: displayScale)
+        CachedThumbnailContent(request: ThumbnailLoadRequest(url: url, pixels: pixels)) { cgImage in
+            ZStack {
+                Rectangle()
+                    .fill(Color.secondary.opacity(0.14))
 
-            if let cgImage {
-                Image(decorative: cgImage, scale: displayScale)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .transition(.opacity.animation(.easeOut(duration: 0.16)))
-            }
-        }
-        .task(id: url) {
-            cgImage = nil
-            guard let url else { return }
-            let targetPixels = ThumbnailPipeline.targetPixelSize(points: maxPixelSize, displayScale: displayScale)
-            let loaded = await ThumbnailPipeline.shared.image(for: url, maxPixelSize: targetPixels)
-            if !Task.isCancelled {
-                cgImage = loaded
+                if let cgImage {
+                    Image(decorative: cgImage, scale: displayScale)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .transition(.opacity.animation(.easeOut(duration: 0.16)))
+                }
             }
         }
     }
@@ -39,33 +75,26 @@ struct AvatarImageView: View {
     var size: CGFloat = 32
 
     @Environment(\.displayScale) private var displayScale
-    @State private var cgImage: CGImage?
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(Color.secondary.opacity(0.2))
+        let pixels = ThumbnailPipeline.avatarPixelSize(points: size, displayScale: displayScale)
+        CachedThumbnailContent(request: ThumbnailLoadRequest(url: url, pixels: pixels)) { cgImage in
+            ZStack {
+                Circle()
+                    .fill(Color.secondary.opacity(0.2))
 
-            if let cgImage {
-                Image(decorative: cgImage, scale: displayScale)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-            } else {
-                Text(String(fallbackText.prefix(1)).uppercased())
-                    .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.secondary)
+                if let cgImage {
+                    Image(decorative: cgImage, scale: displayScale)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Text(String(fallbackText.prefix(1)).uppercased())
+                        .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
             }
-        }
-        .frame(width: size, height: size)
-        .clipShape(Circle())
-        .task(id: url) {
-            cgImage = nil
-            guard let url else { return }
-            let targetPixels = max(64, Int(size * max(1.0, displayScale) * 2))
-            let loaded = await ThumbnailPipeline.shared.image(for: url, maxPixelSize: targetPixels)
-            if !Task.isCancelled {
-                cgImage = loaded
-            }
+            .frame(width: size, height: size)
+            .clipShape(Circle())
         }
     }
 }

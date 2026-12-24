@@ -74,7 +74,7 @@ struct VideoCardView: View {
     private var thumbnailSection: some View {
         GeometryReader { proxy in
             ZStack(alignment: .bottomTrailing) {
-                ThumbnailImageView(url: video.thumbnailURL, maxPixelSize: 640)
+                ThumbnailImageView(url: video.thumbnailURL)
                     .frame(width: proxy.size.width, height: proxy.size.height)
                     .clipped()
 
