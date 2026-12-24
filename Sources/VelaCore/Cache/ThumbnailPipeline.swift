@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import Dispatch
 import ImageIO
+import Synchronization
 
 // Dispatch delivers pressure events on a private serial queue. The sequence
 // prevents an older event from arriving at the actor after a newer one.
@@ -91,9 +92,27 @@ public actor ThumbnailPipeline {
     private var writesSinceLastTrim = 0
     private var estimatedDiskBytes: Int?
     private var cacheGeneration: UInt64 = 0
-    private struct ImageRequest {
+    private final class ImageRequest: Sendable {
         let task: Task<CGImage?, Never>
-        var hasDemand: Bool
+        // Cancellation can run off-actor while the shared task is suspended.
+        // Drop demand synchronously, before a racing response can start decoding.
+        private let consumers = Mutex<Set<UUID>>([])
+
+        init(task: Task<CGImage?, Never>) { self.task = task }
+
+        var hasDemand: Bool { consumers.withLock { !$0.isEmpty } }
+
+        func result(prefetch: Bool, isolation: isolated (any Actor)? = #isolation) async -> CGImage? {
+            if prefetch { return await task.value }
+            let id = UUID()
+            consumers.withLock { _ = $0.insert(id) }
+            defer { consumers.withLock { _ = $0.remove(id) } }
+            return await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                self.consumers.withLock { _ = $0.remove(id) }
+            }
+        }
     }
     private var inFlight: [String: ImageRequest] = [:]
     private var inFlightDownloads: [String: Task<Data?, Never>] = [:]
@@ -201,10 +220,8 @@ public actor ThumbnailPipeline {
         let memoryKey = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
         if let cached = cachedImage(for: memoryKey) { return cached }
 
-        if let existingTask = inFlight[memoryKey]?.task {
-            // A visible row can adopt a speculative download while it is suspended.
-            if !prefetch { inFlight[memoryKey]?.hasDemand = true }
-            let existingResult = await existingTask.value
+        if let request = inFlight[memoryKey] {
+            let existingResult = await request.result(prefetch: prefetch)
             guard cacheGeneration == generation, !Task.isCancelled else { return nil }
             if let existingResult, !prefetch || pressure == .normal {
                 cacheImage(existingResult, for: memoryKey)
@@ -230,12 +247,14 @@ public actor ThumbnailPipeline {
                 return nil
             }
 
+            guard self.shouldDecode(memoryKey, generation: generation) else { return nil }
             self.persistOriginalDataToDisk(data, at: diskURL, expectedGeneration: generation)
             return decoded
         }
 
-        inFlight[memoryKey] = ImageRequest(task: task, hasDemand: !prefetch)
-        let result = await task.value
+        let request = ImageRequest(task: task)
+        inFlight[memoryKey] = request
+        let result = await request.result(prefetch: prefetch)
         guard cacheGeneration == generation else { return nil }
         inFlight[memoryKey] = nil
 

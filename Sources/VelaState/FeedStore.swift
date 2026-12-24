@@ -56,6 +56,7 @@ public final class FeedStore {
     public private(set) var paginationErrorMessage: String?
     public private(set) var lastRefreshedAt: Date?
 
+    @ObservationIgnored var libraryMembership: LibraryMembership?
     @ObservationIgnored private var hasLoadedOnce = false
     @ObservationIgnored private(set) var needsRefreshAfterInsertion = false
     @ObservationIgnored private var requestGeneration: UInt64 = 0
@@ -64,6 +65,7 @@ public final class FeedStore {
     @ObservationIgnored private var removedVideoVersions: [String: UInt64] = [:]
     @ObservationIgnored private var activeRefreshTask: Task<FeedPage, Error>?
     @ObservationIgnored private var activeRefreshReadVersion: UInt64 = 0
+    @ObservationIgnored private var activeRefreshMutationVersion: UInt64 = 0
     @ObservationIgnored private var activeLoadMoreTask: Task<FeedPage, Error>?
     @ObservationIgnored private var fullTraversalStartExternalVersion: UInt64?
     @ObservationIgnored private var fullTraversalGeneration: UInt64?
@@ -186,7 +188,9 @@ public final class FeedStore {
             isLoadingMore = false
         }
         let filtered = ContentFilter.filterVideos(page.items)
-        items = externalItemFilter?(filtered, page.externalVersion) ?? filtered
+        let visible = filterLibraryRows(filtered, at: page.externalVersion)
+        needsRefreshAfterInsertion = false
+        items = preservingConfirmedRows(visible)
         resetPagination()
         hasLoadedOnce = true
         lastRefreshedAt = Date()
@@ -197,9 +201,9 @@ public final class FeedStore {
     }
 
     public func loadIfNeeded(using client: any InnerTubeService) async {
-        if applyPendingWatchLaterPage() { return }
+        if applyPendingWatchLaterPage(), !needsRefreshAfterInsertion { return }
         if needsRefreshAfterInsertion {
-            await refresh(using: client, force: true)
+            await refreshAfterInsertion(using: client)
             return
         }
         guard !hasLoadedOnce, isSessionStillActive() else { return }
@@ -207,6 +211,15 @@ public final class FeedStore {
         await loadCachedSnapshotIfNeeded()
         guard generation == requestGeneration, !Task.isCancelled, isSessionStillActive() else { return }
         await refresh(using: client)
+    }
+
+    // The destination change and the view task can both request the same
+    // refresh. Only supersede a request that predates the latest insertion.
+    func refreshAfterInsertion(using client: any InnerTubeService) async {
+        guard needsRefreshAfterInsertion,
+              !isLoading || activeRefreshTask?.isCancelled == true
+                || activeRefreshMutationVersion != itemMutationVersion else { return }
+        await refresh(using: client, force: true)
     }
 
     public func refresh(using client: any InnerTubeService, force: Bool = false) async {
@@ -224,8 +237,9 @@ public final class FeedStore {
         requestGeneration &+= 1
         let generation = requestGeneration
         let localStartVersion = itemMutationVersion
-        let externalStartVersion = externalVersionProvider?() ?? 0
-        let readVersionAtStart = onRefreshStarted?() ?? 0
+        activeRefreshMutationVersion = localStartVersion
+        let readVersionAtStart = libraryMembership?.beginRead() ?? onRefreshStarted?() ?? 0
+        let externalStartVersion = externalVersionProvider?() ?? readVersionAtStart
         activeRefreshReadVersion = readVersionAtStart
         activeLoadMoreTask?.cancel()
         activeLoadMoreTask = nil
@@ -294,7 +308,7 @@ public final class FeedStore {
                 reconcilesCompleteCollection: reconcilesAll,
                 readVersionAtStart: readVersionAtStart
             )
-            guard shouldCommitPage?(outcome) ?? true else {
+            guard commitMembership(outcome) else {
                 return false
             }
             pendingWatchLaterPage = nil
@@ -311,13 +325,13 @@ public final class FeedStore {
                 fullTraversalStartExternalVersion = nil
                 fullTraversalGeneration = nil
             }
-            items = filtered
             if itemMutationVersion == localStartVersion { needsRefreshAfterInsertion = false }
+            items = reconcilesAll ? preservingConfirmedRows(filtered) : filtered
             continuation = nextToken
             hasLoadedOnce = true
             lastRefreshedAt = Date()
             refreshErrorMessage = nil
-            onItemsLoaded?(filtered)
+            onItemsLoaded?(items)
             onFeedPageLoaded?(outcome)
 
             if let snapshotKey, let cacheNamespace, isSessionStillActive() {
@@ -470,7 +484,7 @@ public final class FeedStore {
                 readVersionAtStart: outcomeReadVersion
             )
             guard committedGeneration == committedSnapshotAtStart,
-                  shouldCommitPage?(outcome) ?? true else {
+                  commitMembership(outcome) else {
                 return
             }
             seenPaginationTokens = seenTokens
@@ -478,9 +492,9 @@ public final class FeedStore {
                 fullTraversalStartExternalVersion = nil
                 fullTraversalGeneration = nil
             }
-            items = merged
+            items = reconcilesAll ? preservingConfirmedRows(merged) : merged
             continuation = nextToken
-            onItemsLoaded?(merged)
+            onItemsLoaded?(items)
             onFeedPageLoaded?(outcome)
             prefetchThumbnails(for: newlyFetchedItems.prefix(10))
         } catch {
@@ -554,16 +568,39 @@ public final class FeedStore {
         localStartVersion: UInt64,
         externalStartVersion: UInt64
     ) -> [VideoItem] {
-        var result = videos.filter { item in
+        let result = videos.filter { item in
             if let removedVersion = removedVideoVersions[item.id], removedVersion > localStartVersion {
                 return false
             }
             return true
         }
-        if let externalItemFilter {
-            result = externalItemFilter(result, externalStartVersion)
-        }
-        return result
+        return filterLibraryRows(result, at: externalStartVersion)
+    }
+
+    private func filterLibraryRows(_ rows: [VideoItem], at version: UInt64) -> [VideoItem] {
+        let filtered = externalItemFilter?(rows, version) ?? rows
+        guard let libraryMembership else { return filtered }
+        return filtered.filter { libraryMembership.allowsRow($0.id, at: version) }
+    }
+
+    private func commitMembership(_ page: FeedPageLoadOutcome) -> Bool {
+        guard shouldCommitPage?(page) ?? true else { return false }
+        guard let membership = libraryMembership else { return true }
+        guard page.readVersionAtStart >= membership.lastCompletePage else { return false }
+        membership.applyPage(Set(page.items.map(\.id)), at: page.readVersionAtStart,
+                             complete: page.reconcilesCompleteCollection)
+        return true
+    }
+
+    // An older complete page can omit rows independently confirmed since
+    // the request began. Keep their existing presentation if available.
+    private func preservingConfirmedRows(_ rows: [VideoItem]) -> [VideoItem] {
+        guard let libraryMembership else { return rows }
+        let missing = libraryMembership.ids.subtracting(rows.map(\.id))
+        guard !missing.isEmpty else { return rows }
+        let retained = items.filter { missing.contains($0.id) }
+        if retained.count < missing.count { needsRefreshAfterInsertion = true }
+        return rows + retained
     }
 
     private func isSessionStillActive() -> Bool {

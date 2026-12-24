@@ -7,6 +7,8 @@ import Testing
 private final class HeldImageProtocol: URLProtocol {
     static let started = DispatchSemaphore(value: 0)
     static let release = DispatchSemaphore(value: 0)
+    static let joined = DispatchSemaphore(value: 0)
+    static func waitUntilJoined() -> Bool { joined.wait(timeout: .now() + 3) == .success }
     static func waitUntilStarted() -> Bool { started.wait(timeout: .now() + 3) == .success }
     static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
 
@@ -95,6 +97,30 @@ struct ThumbnailPressureTests {
         #expect(await pipeline.diskCacheUsage() == HeldImageProtocol.png.count)
     }
 
+    @Test(arguments: [0, 1, 2])
+    func pressureOnlyHonorsUncancelledConsumers(liveCount: Int) async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pipeline = makePipeline(4096)
+        let url = queued
+        await pipeline.prefetch(urls: [url], maxPixelSize: 64)
+        let started = await Task.detached { HeldImageProtocol.waitUntilStarted() }.value
+        try #require(started)
+        let rows = (0..<2).map { _ in Task { await pipeline.joinImage(url) } }
+        for _ in rows {
+            let ready = await Task.detached { HeldImageProtocol.waitUntilJoined() }.value
+            try #require(ready)
+        }
+        for row in rows.dropFirst(liveCount) { row.cancel() }
+        await pipeline.receiveMemoryPressure(.critical, revision: 1)
+        HeldImageProtocol.release.signal()
+        for (index, row) in rows.enumerated() {
+            let image = await row.value
+            #expect((image != nil) == (index < liveCount))
+        }
+        #expect(await pipeline.diskCacheUsage() == (liveCount == 0 ? 0 : HeldImageProtocol.png.count))
+        #expect(await pipeline.memoryCacheUsage.bytes == 0)
+    }
+
     @Test func criticalPreventsNewPrefetchButAllowsDemand() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let pipeline = makePipeline(4096)
@@ -110,6 +136,16 @@ struct ThumbnailPressureTests {
 }
 
 private extension ThumbnailPipeline {
+    func joinImage(_ url: URL) async -> CGImage? {
+        // Actor isolation keeps the signal behind the registration of this row.
+        Task { signalJoined() }
+        return await image(for: url, maxPixelSize: 64)
+    }
+
+    func signalJoined() {
+        HeldImageProtocol.joined.signal()
+    }
+
     func joinHeldDownload(_ url: URL) async -> CGImage? {
         // This task inherits the actor. It can only release the response once
         // the visible request below has joined the pending download and yielded.

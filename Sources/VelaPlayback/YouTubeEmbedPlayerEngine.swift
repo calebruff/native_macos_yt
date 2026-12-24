@@ -38,6 +38,11 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     public var onActiveVideoChanged: (@MainActor (_ videoId: String, _ title: String, _ channelName: String) -> Void)?
 
     private var pendingStartSeconds: TimeInterval = 0
+    // WebKit may report zero before a resume request has taken effect.
+    // Once playback advances or a seek is explicit, zero is a valid position.
+    private var resumePosition: TimeInterval {
+        currentTime <= 1 && pendingStartSeconds > 1 ? pendingStartSeconds : currentTime
+    }
     private var pendingPlaybackRate: Double = 1.0
     private var pendingMuted: Bool = false
     private var hasAppliedPendingSessionSettings = true
@@ -393,7 +398,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         pendingReloadTask = nil
         mode = .embed
         state = .loading
-        let start = currentTime > 1 ? currentTime : pendingStartSeconds
+        let start = resumePosition
         loadEmbedRequest(videoId: videoId, startSeconds: start)
     }
 
@@ -403,7 +408,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         pendingReloadTask = nil
         mode = .minimalFallback
         state = .loading
-        let start = currentTime > 1 ? currentTime : pendingStartSeconds
+        let start = resumePosition
         loadDirectWatchRequest(videoId: videoId, startSeconds: start)
     }
 
@@ -436,7 +441,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         pendingReloadTask?.cancel()
         pendingReloadTask = nil
 
-        let start = currentTime > 1 ? currentTime : pendingStartSeconds
+        let start = resumePosition
         let targetMode = mode
         pendingStartSeconds = start
         pendingPlaybackRate = playbackRate
@@ -492,6 +497,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     public func seek(to seconds: TimeInterval) {
         let clamped = seconds.isFinite ? min(max(0, seconds), Self.maxSeekSeconds) : 0
+        pendingStartSeconds = 0
         currentTime = clamped
         runJS("window.velaSeek && window.velaSeek(\(clamped));")
         updateNowPlayingInfo()
@@ -744,6 +750,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         }
         if let time, time.isFinite, time >= 0 {
             self.currentTime = time
+            if time > 1 { pendingStartSeconds = 0 }
         }
         if let muted {
             self.isMuted = muted

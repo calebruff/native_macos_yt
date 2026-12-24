@@ -145,10 +145,11 @@ public enum InnerTubeParsers {
         pagination: inout Pagination
     ) {
         let dict = node.dictionary
-        // JSONNode.dictionary omits null values. An explicit null list is
-        // still a malformed response, including inside a selected browse tab.
-        if dict["playlistVideoListRenderer"] == nil,
-           node.keys?.contains("playlistVideoListRenderer") == true {
+        // JSONNode.dictionary omits null values. Neither a null container
+        // nor a null row is proof of an empty playlist.
+        if let keys = node.keys,
+           (dict["playlistVideoListRenderer"] == nil && keys.contains("playlistVideoListRenderer"))
+            || (dict["playlistVideoRenderer"] == nil && keys.contains("playlistVideoRenderer")) {
             pagination.sawMalformedPlaylist = true
         }
         if !dict.isEmpty {
@@ -508,11 +509,40 @@ public enum InnerTubeParsers {
         }
 
         if let channelsBrowseData, let browseRoot = try? JSONNode.parse(data: channelsBrowseData) {
-            let renderers = browseRoot.collectAll(key: "channelRenderer") + browseRoot.collectAll(key: "gridChannelRenderer")
+            // Only FEchannels' primary list represents subscriptions. Cards
+            // in secondary contents, other tabs and recommendation shelves do not.
+            var renderers: [JSONNode] = []
+            func collectRows(_ node: JSONNode) {
+                if let row = node["channelRenderer"] ?? node["gridChannelRenderer"] {
+                    renderers.append(row)
+                    return
+                }
+                for key in ["sectionListRenderer", "itemSectionRenderer", "gridRenderer", "richGridRenderer"] {
+                    guard let section = node[key] else { continue }
+                    for item in (section["contents"] ?? section["items"])?.array ?? [] {
+                        collectRows(item)
+                    }
+                }
+                if let content = node["richItemRenderer"]?["content"] { collectRows(content) }
+            }
+            if let contents = browseRoot["contents"] {
+                if let browse = contents["twoColumnBrowseResultsRenderer"] ?? contents["singleColumnBrowseResultsRenderer"] {
+                    let tabs = browse["tabs"]?.array.compactMap { $0["tabRenderer"] } ?? []
+                    for tab in tabs where tab["selected"]?.bool == true || (tabs.count == 1 && tab["selected"] == nil) {
+                        if let content = tab["content"] { collectRows(content) }
+                    }
+                } else {
+                    collectRows(contents)
+                }
+            }
             for renderer in renderers {
-                guard let channelId = renderer["channelId"]?.string
+                let button = renderer["subscribeButton"]?["subscribeButtonRenderer"]
+                    ?? renderer["subscribeButton"]?["subscribeButtonViewModel"]
+                guard button?["subscribed"]?.bool != false, renderer["subscribed"]?.bool != false,
+                      let channelId = renderer["channelId"]?.string
                         ?? renderer["navigationEndpoint"]?["browseEndpoint"]?["browseId"]?.string,
                       channelId.hasPrefix("UC"),
+                      (button?["channelId"]?.string ?? channelId) == channelId,
                       let title = renderer["title"]?.textValue(),
                       !title.isEmpty else {
                     continue
@@ -777,6 +807,7 @@ public enum InnerTubeParsers {
 
         var likeEntityKeys: Set<String> = []
         var subscribeEntityKeys: Set<String> = []
+        var hasConflictingSubscribeButton = false
         var watchLaterEntityKeys: Set<String> = []
         var foreignWatchLaterKeys: Set<String> = []
 
@@ -859,13 +890,16 @@ public enum InnerTubeParsers {
                 let owner = secondary["owner"]?["videoOwnerRenderer"]
                 channelName = owner?["title"]?.textValue() ?? channelName
                 channelId = owner?["navigationEndpoint"]?["browseEndpoint"]?["browseId"]?.string ?? channelId
-                if channelId == nil {
-                    channelId = secondary["subscribeButton"]?["subscribeButtonRenderer"]?["channelId"]?.string
-                }
+                let buttonChannelId = secondary["subscribeButton"]?["subscribeButtonRenderer"]?["channelId"]?.string
+                    ?? secondary["subscribeButton"]?["subscribeButtonViewModel"]?["channelId"]?.string
+                if channelId == nil { channelId = buttonChannelId }
                 channelAvatarURL = owner?["thumbnail"]?.firstURL(preferringMaxWidth: 160) ?? channelAvatarURL
                 subscriberCountText = owner?["subscriberCountText"]?.textValue() ?? subscriberCountText
 
-                if let subscribeButton = secondary["subscribeButton"] {
+                if let buttonChannelId, let channelId, buttonChannelId != channelId {
+                    // Neither the flag nor its entity keys describe this owner.
+                    hasConflictingSubscribeButton = true
+                } else if let subscribeButton = secondary["subscribeButton"] {
                     for keyName in ["subscriptionStateEntityKey", "stateEntityStoreKey"] {
                         for keyNode in subscribeButton.collectAll(key: keyName) {
                             if let key = keyNode.string, !key.isEmpty {
@@ -961,7 +995,8 @@ public enum InnerTubeParsers {
                 ))
             }
             if let subEntity = mutation["payload"]?["subscriptionStateEntity"],
-               let subState = subEntity["subscribed"]?.bool {
+               let subState = subEntity["subscribed"]?.bool,
+               !hasConflictingSubscribeButton || subEntity["channelId"]?.string == channelId {
                 subscribeCandidates.append(EntityStatusCandidate(
                     entityKey: mutationKey ?? subEntity["key"]?.string,
                     targetId: subEntity["channelId"]?.string,
@@ -1268,9 +1303,13 @@ public enum InnerTubeParsers {
 
         // Step 2: Resolve comments and pagination continuation
         var comments: [CommentItem] = []
+        var sawComment = false
         var pagination = Pagination()
 
         for item in lists.flatMap(\.array) {
+            if item["commentThreadRenderer"] != nil || item["commentViewModel"] != nil || item["commentRenderer"] != nil {
+                sawComment = true
+            }
             if let thread = item["commentThreadRenderer"] {
                 let replyRenderer = thread["replies"]?["commentRepliesRenderer"]
                 let repliesContinuation = replyRenderer?["contents"]?.array
@@ -1314,6 +1353,8 @@ public enum InnerTubeParsers {
             }
         }
 
+        // An unresolved thread is not evidence that the user has no comments.
+        guard !sawComment || !comments.isEmpty else { throw InnerTubeError.invalidResponse }
         return CommentsPage(items: comments, continuation: try pagination.resolvedToken())
     }
 

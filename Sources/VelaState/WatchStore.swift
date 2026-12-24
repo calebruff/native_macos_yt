@@ -14,10 +14,15 @@ public final class WatchStore {
     public private(set) var isLoadingDetails = false
     public private(set) var detailsError: String?
 
-    public private(set) var isLiked = false
+    public var isLiked: Bool { library.likes.value(for: activeVideoId, pending: pendingLike) }
     public private(set) var likeCountText: String?
-    public private(set) var isSubscribed = false
-    public private(set) var isSavedToWatchLater = false
+    public var isSubscribed: Bool {
+        guard let activeChannelId else { return false }
+        return library.subscriptions.value(for: activeChannelId, pending: pendingSubscription)
+    }
+    public var isSavedToWatchLater: Bool {
+        library.watchLater.value(for: activeVideoId, pending: pendingSave)
+    }
     public private(set) var actionMessage: String?
 
     public private(set) var comments: [CommentItem] = []
@@ -42,11 +47,10 @@ public final class WatchStore {
 
     private let watchLaterLookup: (@MainActor (String) -> Bool)?
     private let onWatchLaterChanged: (@MainActor (String, Bool) -> Void)?
-    @ObservationIgnored var nextAccountEvent: (@MainActor () -> UInt64)?
-    @ObservationIgnored var onLikeConfirmed: (@MainActor (String, Bool, UInt64) -> Void)?
-    @ObservationIgnored var onWatchLaterDetails: (@MainActor (String, Bool, UInt64) -> Void)?
-    @ObservationIgnored var onSubscriptionDetails: (@MainActor (String, Bool?, UInt64) -> Bool?)?
-    @ObservationIgnored private var detailsReadVersion: UInt64 = 0
+    private var library = AccountLibrary()
+    private var pendingLike: LibraryMembership.Edit?
+    private var pendingSubscription: LibraryMembership.Edit?
+    private var pendingSave: LibraryMembership.Edit?
     private let onSubscriptionChanged: (@MainActor (String, Bool) -> Void)?
     private let isSessionActive: (@MainActor () -> Bool)?
     private let expectedSessionNamespace: String?
@@ -60,29 +64,21 @@ public final class WatchStore {
     private var hasTriggeredCommentsLoad = false
     private var lastDetailsConfirmedCommentsAvailability = false
     private var loadedCommentTokens: Set<String> = []
-    private var isUpdatingWatchLater = false
-    private var watchLaterConfirmationDuringEdit: Bool?
-    private var hasConfirmedWatchLaterEdit = false
-    private var confirmedLiked = false
-    private var confirmedSubscribed = false
-    private var latestLikeRequestFailed = false
-    private var latestConfirmedLikeOpVersion: UInt64 = 0
-    private var latestConfirmedSubscribeOpVersion: UInt64 = 0
-    private var pendingLikeCount = 0
-    // Local mutation ID -> account-wide operation ID (0 for standalone stores).
-    private var pendingSubscriptions: [UInt64: UInt64] = [:]
-    private var latestWatchLaterOpVersionByVideo: [String: UInt64] = [:]
-    private var latestConfirmedSubscribeOpVersionByChannel: [String: UInt64] = [:]
-    private var subscriptionConfirmations: [String: (version: UInt64, subscribed: Bool)] = [:]
+    private var replyGeneration: UInt64 = 0
     private var videoGeneration: UInt64 = 0
     private var detailsGeneration: UInt64 = 0
     private var commentsGeneration: UInt64 = 0
-    private var likeMutationVersion: UInt64 = 0
-    private var likeConfirmedVersion: UInt64 = 0
-    private var subscribeMutationVersion: UInt64 = 0
-    private var subscribeConfirmedVersion: UInt64 = 0
-    private var watchLaterMutationVersion: UInt64 = 0
-    private var watchLaterConfirmedVersion: UInt64 = 0
+
+    // App-managed stores always read the session's shared library. The public
+    // initializer below also supports standalone playback and legacy callbacks.
+    convenience init(
+        video: VideoItem,
+        library: AccountLibrary,
+        isSessionActive: @escaping @MainActor () -> Bool
+    ) {
+        self.init(video: video, isSessionActive: isSessionActive, expectedSessionNamespace: library.namespace)
+        self.library = library
+    }
 
     public init(
         video: VideoItem,
@@ -104,7 +100,6 @@ public final class WatchStore {
         self.activeVideoTitle = video.title
         self.activeChannelName = video.channelName
         self.activeChannelId = video.channelId
-        self.isSavedToWatchLater = initialSavedToWatchLater || (watchLaterLookup?(video.id) ?? false)
         self.watchLaterLookup = watchLaterLookup
         self.onWatchLaterChanged = onWatchLaterChanged
         self.onSubscriptionChanged = onSubscriptionChanged
@@ -116,9 +111,11 @@ public final class WatchStore {
         self.onWatchLaterMutationConfirmed = onWatchLaterMutationConfirmed
         self.isWatchLaterIntentObsolete = isWatchLaterIntentObsolete
         self.subscriptionLookup = subscriptionLookup
-        if let channelId = video.channelId, let subscribed = subscriptionLookup?(channelId) {
-            self.isSubscribed = subscribed
-            self.confirmedSubscribed = subscribed
+        if initialSavedToWatchLater || watchLaterLookup?(video.id) == true {
+            library.watchLater.seed([video.id])
+        }
+        if let channelId = video.channelId, subscriptionLookup?(channelId) == true {
+            library.subscriptions.seed([channelId])
         }
     }
 
@@ -149,27 +146,8 @@ public final class WatchStore {
 
     public func syncExternalWatchLaterState(for videoId: String, saved: Bool, readVersion: UInt64? = nil) {
         guard activeVideoId == videoId else { return }
-        if isUpdatingWatchLater {
-            watchLaterConfirmationDuringEdit = saved
-            return
-        }
-        // An older playlist can provide a fallback while details are loading,
-        // but must not invalidate a newer explicit answer for this video.
-        if isLoadingDetails, let readVersion, readVersion < detailsReadVersion {
-            isSavedToWatchLater = saved
-            return
-        }
-        watchLaterMutationVersion &+= 1
-        watchLaterConfirmedVersion &+= 1
-        latestWatchLaterOpVersionByVideo[videoId] = watchLaterMutationVersion
-        hasConfirmedWatchLaterEdit = true
-        isSavedToWatchLater = saved
-    }
-
-    func observeSubscription(for channelId: String, subscribed: Bool) {
-        guard activeChannelId == channelId else { return }
-        confirmedSubscribed = subscribed
-        if pendingSubscriptions.isEmpty { isSubscribed = subscribed }
+        let membership = library.watchLater
+        membership.observe(videoId, value: saved, at: readVersion ?? membership.beginRead())
     }
 
     public func syncExternalSubscriptionState(
@@ -177,29 +155,9 @@ public final class WatchStore {
         subscribed: Bool,
         operationVersion: UInt64 = 0
     ) {
-        if operationVersion > 0 {
-            guard operationVersion >= (subscriptionConfirmations[channelId]?.version ?? 0) else {
-                return
-            }
-            subscriptionConfirmations[channelId] = (operationVersion, subscribed)
-        }
-        guard (details?.channelId ?? activeChannelId) == channelId else {
-            return
-        }
-        if !pendingSubscriptions.isEmpty {
-            confirmedSubscribed = subscribed
-            subscribeConfirmedVersion &+= 1
-            if pendingSubscriptions.values.allSatisfy({ $0 > 0 && $0 <= operationVersion }) {
-                isSubscribed = subscribed
-            }
-            return
-        }
-        subscribeMutationVersion &+= 1
-        subscribeConfirmedVersion &+= 1
-        latestConfirmedSubscribeOpVersion = subscribeMutationVersion
-        latestConfirmedSubscribeOpVersionByChannel[channelId] = subscribeMutationVersion
-        confirmedSubscribed = subscribed
-        isSubscribed = subscribed
+        let membership = library.subscriptions
+        membership.confirm(membership.beginEdit(channelId, value: subscribed,
+                                               intent: operationVersion == 0 ? nil : operationVersion))
     }
 
     private func resetStateForVideo(
@@ -212,12 +170,9 @@ public final class WatchStore {
         videoGeneration &+= 1
         detailsGeneration &+= 1
         commentsGeneration &+= 1
-        likeMutationVersion &+= 1
-        likeConfirmedVersion &+= 1
-        subscribeMutationVersion &+= 1
-        subscribeConfirmedVersion &+= 1
-        watchLaterMutationVersion &+= 1
-        watchLaterConfirmedVersion &+= 1
+        pendingLike = nil
+        pendingSubscription = nil
+        pendingSave = nil
         activeVideoId = videoId
         activeVideoTitle = title
         activeChannelName = channelName
@@ -225,25 +180,15 @@ public final class WatchStore {
         details = nil
         detailsError = nil
         isLoadingDetails = false
-        isLiked = false
-        confirmedLiked = false
-        latestLikeRequestFailed = false
-        latestConfirmedLikeOpVersion = likeMutationVersion
         likeCountText = nil
-        let knownSubscription = channelId.flatMap { subscriptionLookup?($0) ?? subscriptionConfirmations[$0]?.subscribed }
-        isSubscribed = knownSubscription ?? false
-        confirmedSubscribed = knownSubscription ?? false
-        latestConfirmedSubscribeOpVersion = subscribeMutationVersion
-        isSavedToWatchLater = savedToWatchLater
+        if savedToWatchLater { library.watchLater.seed([videoId]) }
+        if let channelId, subscriptionLookup?(channelId) == true {
+            library.subscriptions.seed([channelId])
+        }
         actionMessage = nil
         hasTriggeredCommentsLoad = false
         lastDetailsConfirmedCommentsAvailability = false
         loadedCommentTokens.removeAll()
-        isUpdatingWatchLater = false
-        watchLaterConfirmationDuringEdit = nil
-        hasConfirmedWatchLaterEdit = false
-        pendingLikeCount = 0
-        pendingSubscriptions.removeAll()
         comments = []
         commentsContinuation = nil
         isLoadingComments = false
@@ -279,17 +224,9 @@ public final class WatchStore {
         let targetVideoId = activeVideoId
         let targetVideoGeneration = videoGeneration
         let targetDetailsGeneration = detailsGeneration
-        let hadPendingLikeAtStart = (pendingLikeCount > 0)
-        let startLikeVersion = likeMutationVersion
-        let startLikeConfirmedVersion = likeConfirmedVersion
-        let hadPendingSubscribeAtStart = !pendingSubscriptions.isEmpty
-        let confirmationsAtStart = subscriptionConfirmations
-        let startSubscribeVersion = subscribeMutationVersion
-        let startSubscribeConfirmedVersion = subscribeConfirmedVersion
-        let hadPendingWatchLaterAtStart = isUpdatingWatchLater
-        let startWatchLaterVersion = watchLaterMutationVersion
-        let startWatchLaterConfirmedVersion = watchLaterConfirmedVersion
-        detailsReadVersion = nextAccountEvent?() ?? 0
+        let likeRead = library.likes.beginRead()
+        let subscriptionRead = library.subscriptions.beginRead()
+        let watchLaterRead = library.watchLater.beginRead()
         isLoadingDetails = true
         detailsError = nil
         defer {
@@ -311,8 +248,6 @@ public final class WatchStore {
                   || loaded.channelId != nil || !loaded.chapters.isEmpty || loaded.commentsContinuation != nil else {
                 throw InnerTubeError.invalidResponse
             }
-            let previousChannel = activeChannelId
-            let hadDetails = details != nil
             details = loaded.preservingOmittedPresentation(from: details)
             lastDetailsConfirmedCommentsAvailability = loaded.hasKnownCommentsAvailability
             if !loaded.title.isEmpty {
@@ -324,55 +259,23 @@ public final class WatchStore {
             if let loadedChannelId = loaded.channelId, !loadedChannelId.isEmpty {
                 activeChannelId = loadedChannelId
             }
-            if !hadPendingLikeAtStart,
-               pendingLikeCount == 0,
-               likeMutationVersion == startLikeVersion,
-               likeConfirmedVersion == startLikeConfirmedVersion,
-               let liked = loaded.likeStatus {
-                confirmedLiked = liked
-                latestConfirmedLikeOpVersion = likeMutationVersion
-                latestLikeRequestFailed = false
-                isLiked = liked
+            if let liked = loaded.likeStatus,
+               library.likes.observe(targetVideoId, value: liked, at: likeRead) {
                 likeCountText = loaded.likeCountText
             } else if likeCountText == nil {
                 likeCountText = loaded.likeCountText
             }
-            if !hadPendingSubscribeAtStart,
-               pendingSubscriptions.isEmpty,
-               subscribeMutationVersion == startSubscribeVersion,
-               subscribeConfirmedVersion == startSubscribeConfirmedVersion {
-                // The channel may only become known when the details request returns.
-                var subscribed = loaded.subscriptionStatus
-                if let channelId = activeChannelId,
-                   let confirmation = subscriptionConfirmations[channelId],
-                   confirmation.version > (confirmationsAtStart[channelId]?.version ?? 0) {
-                    subscribed = confirmation.subscribed
-                } else if let channelId = activeChannelId {
-                    subscribed = onSubscriptionDetails?(channelId, subscribed, detailsReadVersion) ?? subscribed
-                    if subscribed == nil, !hadDetails || previousChannel != channelId {
-                        subscribed = subscriptionLookup?(channelId) ?? subscriptionConfirmations[channelId]?.subscribed
-                    }
-                }
-                if let subscribed {
-                    confirmedSubscribed = subscribed
-                    latestConfirmedSubscribeOpVersion = subscribeMutationVersion
-                    isSubscribed = subscribed
+            if let channelId = activeChannelId {
+                if let subscribed = loaded.subscriptionStatus {
+                    library.subscriptions.observe(channelId, value: subscribed, at: subscriptionRead)
+                } else if subscriptionLookup?(channelId) == true {
+                    library.subscriptions.seed([channelId])
                 }
             }
-            if !hadPendingWatchLaterAtStart,
-               !isUpdatingWatchLater,
-               watchLaterMutationVersion == startWatchLaterVersion,
-               watchLaterConfirmedVersion == startWatchLaterConfirmedVersion {
-                if let parsedSaved = loaded.isSavedToWatchLater {
-                    isSavedToWatchLater = parsedSaved
-                    hasConfirmedWatchLaterEdit = false
-                    if loaded.videoId == targetVideoId {
-                        onWatchLaterDetails?(targetVideoId, parsedSaved, detailsReadVersion)
-                    }
-                } else if let lookupSaved = watchLaterLookup?(targetVideoId) {
-                    isSavedToWatchLater = lookupSaved
-                    hasConfirmedWatchLaterEdit = false
-                }
+            if let saved = loaded.isSavedToWatchLater {
+                library.watchLater.observe(targetVideoId, value: saved, at: watchLaterRead)
+            } else if watchLaterLookup?(targetVideoId) == true {
+                library.watchLater.seed([targetVideoId])
             }
             if lastDetailsConfirmedCommentsAvailability {
                 commentsContinuation = loaded.commentsContinuation
@@ -460,6 +363,10 @@ public final class WatchStore {
         commentsError = batch.cursor.error
         guard commentsError == nil else { return }
         if replacing {
+            // Replies may have started on retained rows after a failed reload.
+            // IDs can be reused by the replacement page with different cursors.
+            replyGeneration &+= 1
+            loadingRepliesFor.removeAll()
             comments = batch.items
             expandedReplies = [:]
             replyCursors = [:]
@@ -522,219 +429,91 @@ public final class WatchStore {
         guard !isLoadingComments, let cursor = replyCursors[id], cursor.next != nil,
               loadingRepliesFor.insert(id).inserted else { return }
         let generation = commentsGeneration
+        let replies = replyGeneration
         defer {
-            if commentsGeneration == generation { loadingRepliesFor.remove(id) }
+            if commentsGeneration == generation, replyGeneration == replies { loadingRepliesFor.remove(id) }
         }
         guard let batch = await fetchCommentBatch(cursor, existing: expandedReplies[id] ?? [],
                                                   generation: generation, using: client),
-              commentsGeneration == generation, isSessionActive?() ?? true else { return }
+              commentsGeneration == generation, replyGeneration == replies,
+              isSessionActive?() ?? true else { return }
         replyCursors[id] = batch.cursor
         expandedReplies[id, default: []].append(contentsOf: batch.items)
     }
 
     public func toggleLike(using client: any InnerTubeService) async {
         guard isSessionActive?() ?? true else { return }
-        let targetVideoId = activeVideoId
-        let targetVideoGeneration = videoGeneration
-        likeMutationVersion &+= 1
-        let mutationVersion = likeMutationVersion
-        let target = !isLiked
-        let intent = nextAccountEvent?() ?? mutationVersion
-        latestLikeRequestFailed = false
-        pendingLikeCount += 1
-        isLiked = target
-        var didDecrement = false
-        func decrementPendingIfSameVideo() {
-            guard !didDecrement else { return }
-            didDecrement = true
-            if videoGeneration == targetVideoGeneration,
-               activeVideoId == targetVideoId,
-               pendingLikeCount > 0 {
-                pendingLikeCount -= 1
-            }
-        }
-        defer { decrementPendingIfSameVideo() }
+        let membership = library.likes
+        let edit = membership.beginEdit(activeVideoId, value: !isLiked)
+        pendingLike = edit
+        defer { if pendingLike == edit { pendingLike = nil } }
         do {
             try await client.setLikeStatus(
-                videoId: targetVideoId,
-                liked: target,
-                expectedSessionNamespace: expectedSessionNamespace
+                videoId: edit.id, liked: edit.value, expectedSessionNamespace: expectedSessionNamespace
             )
-            decrementPendingIfSameVideo()
             guard isSessionActive?() ?? true else { return }
-            // The tab may already be showing another video when the write succeeds.
-            onLikeConfirmed?(targetVideoId, target, intent)
-            guard videoGeneration == targetVideoGeneration, activeVideoId == targetVideoId else { return }
-            if mutationVersion >= latestConfirmedLikeOpVersion {
-                confirmedLiked = target
-                latestConfirmedLikeOpVersion = mutationVersion
-            }
-            likeConfirmedVersion &+= 1
-            if likeMutationVersion == mutationVersion {
-                latestLikeRequestFailed = false
-                isLiked = target
-            } else if latestLikeRequestFailed, pendingLikeCount == 0 {
-                isLiked = confirmedLiked
-            }
+            // A retargeted tab still confirms the operation for its original ID.
+            membership.confirm(edit)
         } catch {
-            decrementPendingIfSameVideo()
-            guard videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId,
-                  isSessionActive?() ?? true else { return }
-            if likeMutationVersion == mutationVersion {
-                latestLikeRequestFailed = true
-                isLiked = confirmedLiked
-                actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы оценить видео"
-            } else if latestLikeRequestFailed, pendingLikeCount == 0 {
-                isLiked = confirmedLiked
-            }
+            guard pendingLike == edit, !membership.supersedes(edit), isSessionActive?() ?? true else { return }
+            actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы оценить видео"
         }
     }
 
     public func toggleWatchLater(using client: any InnerTubeService) async {
-        guard !isUpdatingWatchLater, isSessionActive?() ?? true else { return }
-        let targetVideoId = activeVideoId
-        let targetVideoGeneration = videoGeneration
-        let previousSaved = isSavedToWatchLater
-        let hadDetailsBeforeToggle = (details != nil)
-        let target = !previousSaved
-        watchLaterMutationVersion &+= 1
-        let mutationVersion = watchLaterMutationVersion
-        let accountOpVersion = beginWatchLaterMutation?(targetVideoId)
-        if let accountOpVersion, accountOpVersion == 0 {
+        guard pendingSave == nil, isSessionActive?() ?? true else { return }
+        let membership = library.watchLater
+        let intent = beginWatchLaterMutation?(activeVideoId)
+        guard intent != 0 else {
             actionMessage = "Войдите в аккаунт для сохранения"
             return
         }
-        latestWatchLaterOpVersionByVideo[targetVideoId] = mutationVersion
-        isUpdatingWatchLater = true
-        watchLaterConfirmationDuringEdit = nil
-        isSavedToWatchLater = target
-        defer {
-            if videoGeneration == targetVideoGeneration,
-               activeVideoId == targetVideoId,
-               watchLaterMutationVersion == mutationVersion {
-                isUpdatingWatchLater = false
-                watchLaterConfirmationDuringEdit = nil
-            }
-        }
+        let edit = membership.beginEdit(activeVideoId, value: !isSavedToWatchLater, intent: intent)
+        pendingSave = edit
+        defer { if pendingSave == edit { pendingSave = nil } }
         do {
             try await client.editWatchLater(
-                videoId: targetVideoId,
-                add: target,
-                expectedSessionNamespace: expectedSessionNamespace
+                videoId: edit.id, add: edit.value, expectedSessionNamespace: expectedSessionNamespace
             )
-            guard isSessionActive?() ?? true else { return }
-            var accepted = true
-            if latestWatchLaterOpVersionByVideo[targetVideoId] == mutationVersion {
-                if let onWatchLaterMutationConfirmed, let accountOpVersion {
-                    accepted = onWatchLaterMutationConfirmed(targetVideoId, target, accountOpVersion)
-                } else {
-                    onWatchLaterChanged?(targetVideoId, target)
-                }
+            guard isSessionActive?() ?? true, !membership.supersedes(edit) else { return }
+            if let intent, let onWatchLaterMutationConfirmed {
+                guard onWatchLaterMutationConfirmed(edit.id, edit.value, intent) else { return }
             } else {
-                accepted = false
+                onWatchLaterChanged?(edit.id, edit.value)
             }
-            guard videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId,
-                  watchLaterMutationVersion == mutationVersion else { return }
-            watchLaterConfirmedVersion &+= 1
-            hasConfirmedWatchLaterEdit = true
-            if accepted {
-                isSavedToWatchLater = target
-                actionMessage = target ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
-            } else {
-                // A newer account-level confirmation already won. Do not replay this obsolete result.
-                isSavedToWatchLater = watchLaterLookup?(targetVideoId) ?? watchLaterConfirmationDuringEdit ?? previousSaved
-            }
+            guard membership.confirm(edit), pendingSave == edit else { return }
+            actionMessage = edit.value ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
         } catch {
-            guard videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId,
-                  watchLaterMutationVersion == mutationVersion,
-                  isSessionActive?() ?? true else { return }
-            if let accountOpVersion, isWatchLaterIntentObsolete?(targetVideoId, accountOpVersion) == true {
-                isSavedToWatchLater = watchLaterLookup?(targetVideoId) ?? watchLaterConfirmationDuringEdit ?? previousSaved
-                hasConfirmedWatchLaterEdit = true
-                return
-            }
-            if let confirmed = watchLaterConfirmationDuringEdit {
-                isSavedToWatchLater = confirmed
-                hasConfirmedWatchLaterEdit = true
-                if confirmed == target { return }
-            } else if !hasConfirmedWatchLaterEdit, !hadDetailsBeforeToggle, let serverSaved = details?.isSavedToWatchLater {
-                isSavedToWatchLater = serverSaved
-            } else {
-                isSavedToWatchLater = previousSaved
-            }
+            guard pendingSave == edit, isSessionActive?() ?? true, !membership.supersedes(edit),
+                  isWatchLaterIntentObsolete?(edit.id, edit.intent) != true,
+                  membership.value(for: edit.id) != edit.value else { return }
             actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт для сохранения"
         }
     }
 
     public func toggleSubscribe(using client: any InnerTubeService) async {
-        guard isSessionActive?() ?? true,
-              let channelId = details?.channelId ?? activeChannelId else { return }
-        let targetVideoId = activeVideoId
-        let targetVideoGeneration = videoGeneration
-        subscribeMutationVersion &+= 1
-        let mutationVersion = subscribeMutationVersion
-        let accountOpVersion = beginSubscriptionMutation?(channelId)
-        if let accountOpVersion, accountOpVersion == 0 {
-            return
-        }
-        let target = !isSubscribed
-        pendingSubscriptions[mutationVersion] = accountOpVersion ?? 0
-        isSubscribed = target
+        guard isSessionActive?() ?? true, let channelId = activeChannelId else { return }
+        let membership = library.subscriptions
+        let intent = beginSubscriptionMutation?(channelId)
+        guard intent != 0 else { return }
+        let edit = membership.beginEdit(channelId, value: !isSubscribed, intent: intent)
+        pendingSubscription = edit
+        defer { if pendingSubscription == edit { pendingSubscription = nil } }
         do {
             try await client.setSubscription(
-                channelId: channelId,
-                subscribe: target,
-                expectedSessionNamespace: expectedSessionNamespace
+                channelId: edit.id, subscribe: edit.value, expectedSessionNamespace: expectedSessionNamespace
             )
-            pendingSubscriptions.removeValue(forKey: mutationVersion)
-            guard isSessionActive?() ?? true else { return }
-            let latestAccountOp = subscriptionConfirmations[channelId]?.version ?? 0
-            var isNewestAccountOp = accountOpVersion.map { $0 >= latestAccountOp } ?? true
-            if isNewestAccountOp,
-               mutationVersion >= latestConfirmedSubscribeOpVersionByChannel[channelId, default: 0] {
-                if let onSubscriptionMutationConfirmed {
-                    let accepted = onSubscriptionMutationConfirmed(channelId, target, accountOpVersion ?? 0)
-                    if !accepted {
-                        isNewestAccountOp = false
-                    }
-                } else {
-                    onSubscriptionChanged?(channelId, target)
-                }
-                if isNewestAccountOp {
-                    if let accountOpVersion {
-                        subscriptionConfirmations[channelId] = (accountOpVersion, target)
-                    }
-                    latestConfirmedSubscribeOpVersionByChannel[channelId] = max(
-                        latestConfirmedSubscribeOpVersionByChannel[channelId, default: 0],
-                        mutationVersion
-                    )
-                }
+            guard isSessionActive?() ?? true, !membership.supersedes(edit) else { return }
+            if let onSubscriptionMutationConfirmed {
+                guard onSubscriptionMutationConfirmed(edit.id, edit.value, intent ?? 0) else { return }
+            } else {
+                onSubscriptionChanged?(edit.id, edit.value)
             }
-            guard videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId else { return }
-            if isNewestAccountOp, mutationVersion >= latestConfirmedSubscribeOpVersion {
-                confirmedSubscribed = target
-                latestConfirmedSubscribeOpVersion = mutationVersion
-            }
-            subscribeConfirmedVersion &+= 1
+            membership.confirm(edit)
         } catch {
-            pendingSubscriptions.removeValue(forKey: mutationVersion)
-            guard videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId,
-                  isSessionActive?() ?? true else { return }
-            let latestAccountOp = subscriptionConfirmations[channelId]?.version ?? 0
-            let isNewestAccountOp = accountOpVersion.map { $0 >= latestAccountOp } ?? true
-            if subscribeMutationVersion == mutationVersion, isNewestAccountOp {
-                actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы подписаться"
-            }
-        }
-        // Another tab may have confirmed a newer value while this tab still
-        // had an older request in flight. Always settle on that value at rest.
-        if subscribeMutationVersion == mutationVersion || pendingSubscriptions.isEmpty {
-            isSubscribed = confirmedSubscribed
+            guard pendingSubscription == edit, activeChannelId == edit.id,
+                  isSessionActive?() ?? true, !membership.supersedes(edit) else { return }
+            actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы подписаться"
         }
     }
 }
