@@ -4128,4 +4128,283 @@ struct ReviewRegressionTests {
         await first.value
         #expect(app.userPlaylists.first?.thumbnailURL == cover)
     }
+
+    @Test("Partial sidebar Watch Later read between feed pages still indexes page 2 items")
+    func partialSidebarWatchLaterReadBetweenPagesStillIndexesSecondPage() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let app = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let v1 = VideoItem(id: "WL-P1-VID", title: "Page 1 Video", channelName: "Ch1")
+        let v2 = VideoItem(id: "WL-P2-VID", title: "Page 2 Video", channelName: "Ch2")
+
+        await service.setPlaylistFeedHandler { playlistId, continuation in
+            #expect(playlistId == "WL")
+            if continuation == "WL-P2" {
+                return FeedPage(items: [v2], continuation: nil)
+            }
+            return FeedPage(items: [v1], continuation: "WL-P2")
+        }
+
+        let wlFeed = app.feedStore(for: .watchLater)
+        await wlFeed.refresh(using: service)
+        #expect(wlFeed.items == [v1])
+        #expect(wlFeed.continuation == "WL-P2")
+        #expect(app.isVideoInWatchLater(v1.id))
+
+        await service.setPlaylistFeedHandler { _, continuation in
+            if continuation == "WL-P2" {
+                return FeedPage(items: [v2], continuation: nil)
+            }
+            return FeedPage(items: [v1], continuation: "SIDEBAR-P2")
+        }
+        await app.loadSidebarMetadata(force: true)
+
+        await wlFeed.loadMore(using: service)
+        #expect(wlFeed.items == [v1, v2])
+        #expect(wlFeed.continuation == nil)
+        #expect(app.isVideoInWatchLater(v2.id))
+
+        let store2 = app.makeWatchStore(for: v2)
+        #expect(store2.isSavedToWatchLater)
+        await store2.toggleWatchLater(using: service)
+        #expect(!store2.isSavedToWatchLater)
+        #expect(!app.isVideoInWatchLater(v2.id))
+        let wlActions = await service.watchLaterActions
+        #expect(wlActions.last?.videoId == v2.id)
+        #expect(wlActions.last?.add == false)
+    }
+
+    @Test("Complete sidebar Watch Later read protects existing grid from slower older refresh")
+    func completeSidebarWatchLaterReadProtectsGridFromStaleSlowRefresh() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let app = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let existingVideo = VideoItem(id: "WL-EXISTING", title: "Existing", channelName: "Ch1")
+        let sidebarVideo = VideoItem(id: "WL-SIDEBAR", title: "Sidebar New", channelName: "Ch2")
+
+        let wlFeed = app.feedStore(for: .watchLater)
+        await service.setPlaylistFeedHandler { _, _ in
+            FeedPage(items: [existingVideo], continuation: "NEXT-PAGE")
+        }
+        await wlFeed.refresh(using: service)
+        let refreshedAtBefore = wlFeed.lastRefreshedAt
+        try #require(refreshedAtBefore != nil)
+
+        let slowGate = AsyncGate()
+        await service.setPlaylistFeedHandler { _, _ in
+            await slowGate.arriveAndWaitForRelease()
+            return FeedPage(items: [], continuation: nil)
+        }
+        let slowRefresh = Task { await wlFeed.refresh(using: service, force: true) }
+        await slowGate.waitUntilArrived()
+
+        await service.setPlaylistFeedHandler { _, _ in
+            FeedPage(items: [sidebarVideo], continuation: nil)
+        }
+        await app.loadSidebarMetadata(force: true)
+        #expect(app.isVideoInWatchLater(sidebarVideo.id))
+
+        await slowGate.release()
+        await slowRefresh.value
+
+        #expect(wlFeed.items == [existingVideo])
+        #expect(wlFeed.continuation == "NEXT-PAGE")
+        #expect(wlFeed.lastRefreshedAt == refreshedAtBefore)
+        #expect(app.isVideoInWatchLater(sidebarVideo.id))
+    }
+
+    @Test("Failed force refresh preserves removal filters and read sequence for retained continuation")
+    func failedForceRefreshPreservesRemovalFiltersForRetainedContinuation() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let app = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let v1 = VideoItem(id: "FR-V1", title: "V1", channelName: "Ch")
+        let v2 = VideoItem(id: "FR-V2", title: "V2", channelName: "Ch")
+        let locallyRemoved = VideoItem(id: "FR-LOCAL-DEL", title: "Local Del", channelName: "Ch")
+        let externallyRemoved = VideoItem(id: "FR-EXT-DEL", title: "Ext Del", channelName: "Ch")
+        let vKeep = VideoItem(id: "FR-KEEP", title: "Keep", channelName: "Ch")
+
+        let wlFeed = app.feedStore(for: .watchLater)
+        await service.setPlaylistFeedHandler { _, continuation in
+            if continuation == "P2" {
+                return FeedPage(items: [locallyRemoved, externallyRemoved, vKeep], continuation: nil)
+            }
+            return FeedPage(items: [v1, v2], continuation: "P2")
+        }
+        await wlFeed.refresh(using: service)
+        wlFeed.removeVideo(id: locallyRemoved.id)
+        app.updateWatchLaterStatus(videoId: externallyRemoved.id, saved: false)
+
+        await service.setPlaylistFeedHandler { _, continuation in
+            if continuation == "P2" {
+                return FeedPage(items: [locallyRemoved, externallyRemoved, vKeep], continuation: nil)
+            }
+            throw URLError(.timedOut)
+        }
+        await wlFeed.refresh(using: service, force: true)
+        #expect(wlFeed.items == [v1, v2])
+        #expect(wlFeed.continuation == "P2")
+
+        await wlFeed.loadMore(using: service)
+        #expect(wlFeed.items == [v1, v2, vKeep])
+        #expect(!wlFeed.items.contains(locallyRemoved))
+        #expect(!wlFeed.items.contains(externallyRemoved))
+        #expect(app.isVideoInWatchLater(vKeep.id))
+        #expect(!app.isVideoInWatchLater(externallyRemoved.id))
+    }
+
+    @Test("Retry of failed loadMore finishes full multi-page reconciliation")
+    func retryOfFailedLoadMoreCompletesMultiPageReconciliation() async throws {
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let app = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let v1 = VideoItem(id: "RM-V1", title: "V1", channelName: "Ch")
+        let v2 = VideoItem(id: "RM-V2", title: "V2", channelName: "Ch")
+        let stale = VideoItem(id: "RM-STALE", title: "Stale", channelName: "Ch")
+
+        await service.setPlaylistFeedHandler { _, _ in
+            FeedPage(items: [v1, stale], continuation: nil)
+        }
+        await app.loadSidebarMetadata(force: true)
+        try #require(app.isVideoInWatchLater(stale.id))
+
+        let wlFeed = app.feedStore(for: .watchLater)
+        await service.setPlaylistFeedHandler { _, continuation in
+            if continuation == "P2" {
+                throw URLError(.networkConnectionLost)
+            }
+            return FeedPage(items: [v1], continuation: "P2")
+        }
+        await wlFeed.refresh(using: service)
+        #expect(app.isVideoInWatchLater(stale.id))
+
+        await wlFeed.loadMore(using: service)
+        #expect(wlFeed.continuation == "P2")
+        #expect(app.isVideoInWatchLater(stale.id))
+
+        await service.setPlaylistFeedHandler { _, continuation in
+            if continuation == "P2" {
+                return FeedPage(items: [v2], continuation: nil)
+            }
+            return FeedPage(items: [v1], continuation: "P2")
+        }
+        await wlFeed.loadMore(using: service)
+        #expect(wlFeed.items == [v1, v2])
+        #expect(wlFeed.continuation == nil)
+        #expect(app.isVideoInWatchLater(v1.id))
+        #expect(app.isVideoInWatchLater(v2.id))
+        #expect(!app.isVideoInWatchLater(stale.id))
+    }
+
+    @Test("Delayed subscribe confirmation in Tab 1 cannot replay over newer subscribe+unsubscribe in Tab 2")
+    func delayedSubscribeConfirmationCannotReplayOverNewerTabUnsubscribe() async throws {
+        actor DelayedSuccessSubService: InnerTubeService {
+            let gate = AsyncGate()
+            func setSubscription(channelId: String, subscribe: Bool) async throws {
+                await gate.arriveAndWaitForRelease()
+            }
+            func setLikeStatus(videoId: String, liked: Bool) async throws {}
+            func editWatchLater(videoId: String, add: Bool) async throws {}
+            func fetchWatchDetails(videoId: String) async throws -> WatchDetails {
+                WatchDetails(videoId: videoId, title: videoId, channelName: "One")
+            }
+            func updateCredentials(_ newCredentials: AuthCredentials) async {}
+            func bootstrapClientContext() async {}
+            func fetchHome(continuation: String?) async throws -> FeedPage { FeedPage(items: []) }
+            func fetchSubscriptionsFeed(continuation: String?) async throws -> FeedPage { FeedPage(items: []) }
+            func fetchSubscribedChannels() async throws -> [ChannelSummary] { [] }
+            func fetchChannelVideos(channelId: String, continuation: String?) async throws -> FeedPage { FeedPage(items: []) }
+            func fetchHistory(continuation: String?) async throws -> FeedPage { FeedPage(items: []) }
+            func fetchPlaylist(playlistId: String, continuation: String?) async throws -> FeedPage { FeedPage(items: []) }
+            func fetchUserPlaylists() async throws -> [PlaylistSummary] { [] }
+            func fetchPlaylistLatestThumbnail(playlistId: String) async throws -> URL? { nil }
+            func fetchAccountInfo() async throws -> AccountInfo { AccountInfo() }
+            func searchVideos(query: String, continuation: String?) async throws -> FeedPage { FeedPage(items: []) }
+            func fetchComments(continuation: String) async throws -> CommentsPage { CommentsPage(items: []) }
+        }
+
+        let (root, snapshots, thumbs) = try Self.makeCaches()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = MockInnerTubeService()
+        let auth = MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs)
+        let app = AppState(
+            innerTube: service,
+            playerEngine: MockPlaybackEngine(),
+            auth: auth,
+            snapshotCache: snapshots,
+            thumbnailPipeline: thumbs
+        )
+
+        let channelId = "C_RACE_1"
+        let t1 = app.openVideoInBackgroundTab(VideoItem(id: "RS1", title: "RS1", channelName: "Channel One", channelId: channelId))
+        let t2 = app.openVideoInBackgroundTab(VideoItem(id: "RS2", title: "RS2", channelName: "Channel One", channelId: channelId))
+        let store1 = app.watchStore(for: t1)
+        let store2 = app.watchStore(for: t2)
+
+        await service.setWatchDetailsHandler { id in
+            WatchDetails(videoId: id, title: id, channelName: "Channel One", channelId: channelId, isSubscribed: false)
+        }
+        await store1.loadDetails(using: service)
+        await store2.loadDetails(using: service)
+
+        let delayedSuccess = DelayedSuccessSubService()
+        let pendingTab1 = Task { await store1.toggleSubscribe(using: delayedSuccess) }
+        await delayedSuccess.gate.waitUntilArrived()
+
+        await store2.toggleSubscribe(using: service)
+        #expect(store2.isSubscribed)
+        #expect(app.subscribedChannels.contains(where: { $0.id == channelId }))
+
+        await store2.toggleSubscribe(using: service)
+        #expect(!store2.isSubscribed)
+        #expect(!app.subscribedChannels.contains(where: { $0.id == channelId }))
+
+        await delayedSuccess.gate.release()
+        await pendingTab1.value
+
+        #expect(!app.subscribedChannels.contains(where: { $0.id == channelId }))
+        #expect(!store2.isSubscribed)
+        #expect(!store1.isSubscribed)
+    }
 }

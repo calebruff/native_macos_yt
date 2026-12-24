@@ -1287,4 +1287,70 @@ struct ContentFilterAndParserTests {
         #expect(!wrongKeyDetails.isLiked)
         #expect(!wrongKeyDetails.isSubscribed)
     }
+
+    @Test("parseFeed rejects metadata-only topbar response without feed content containers")
+    func parseFeedRejectsMetadataOnlyTopbarResponse() throws {
+        let metadataOnlyJSON = """
+        {
+          "responseContext": {},
+          "topbar": {
+            "desktopTopbarRenderer": {
+              "logo": {
+                "topbarLogoRenderer": {
+                  "iconImage": { "iconType": "YOUTUBE_LOGO" }
+                }
+              }
+            }
+          }
+        }
+        """
+
+        do {
+            _ = try InnerTubeParsers.parseFeed(data: Data(metadataOnlyJSON.utf8), allowShelfSections: false)
+            Issue.record("Expected metadata-only response to throw InnerTubeError.invalidResponse")
+        } catch InnerTubeError.invalidResponse {
+            // Expected
+        }
+    }
+
+    @Test("parseFeed still accepts explicit empty playlist container")
+    func parseFeedAcceptsExplicitEmptyPlaylistContainer() throws {
+        let explicitEmptyJSON = """
+        {
+          "responseContext": {},
+          "contents": {
+            "twoColumnBrowseResultsRenderer": {
+              "tabs": [
+                {
+                  "tabRenderer": {
+                    "selected": true,
+                    "content": {
+                      "sectionListRenderer": {
+                        "contents": [
+                          {
+                            "itemSectionRenderer": {
+                              "contents": [
+                                {
+                                  "playlistVideoListRenderer": {
+                                    "contents": []
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let page = try InnerTubeParsers.parseFeed(data: Data(explicitEmptyJSON.utf8), allowShelfSections: false)
+        #expect(page.items.isEmpty)
+        #expect(page.continuation == nil)
+    }
 }

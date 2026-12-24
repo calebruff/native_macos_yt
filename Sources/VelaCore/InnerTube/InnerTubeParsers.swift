@@ -56,8 +56,7 @@ public enum InnerTubeParsers {
         if rootDict["onResponseReceivedActions"] != nil
             || rootDict["onResponseReceivedCommands"] != nil
             || rootDict["onResponseReceivedEndpoints"] != nil
-            || rootDict["items"] != nil
-            || rootDict["topbar"] != nil {
+            || rootDict["items"] != nil {
             return true
         }
         if let contentsDict = root["contents"]?.dictionary {

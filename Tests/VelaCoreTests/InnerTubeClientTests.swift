@@ -455,6 +455,21 @@ struct InnerTubeClientTests {
 
         let accountATopbarJSON = """
         {
+          "contents": {
+            "twoColumnBrowseResultsRenderer": {
+              "tabs": [
+                {
+                  "tabRenderer": {
+                    "content": {
+                      "richGridRenderer": {
+                        "contents": []
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
           "topbar": {
             "desktopTopbarRenderer": {
               "logo": {

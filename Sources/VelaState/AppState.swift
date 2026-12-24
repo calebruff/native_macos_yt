@@ -215,7 +215,10 @@ public final class AppState {
     @ObservationIgnored private var watchLaterMutationVersion: UInt64 = 0
     @ObservationIgnored private var watchLaterLocalMutations: [String: (version: UInt64, saved: Bool)] = [:]
     @ObservationIgnored private var watchLaterReadSequence: UInt64 = 0
-    @ObservationIgnored private var lastAppliedWatchLaterReadSequence: UInt64 = 0
+    @ObservationIgnored private var lastAppliedWatchLaterAnyReadSequence: UInt64 = 0
+    @ObservationIgnored private var lastAppliedWatchLaterCompleteReadSequence: UInt64 = 0
+    @ObservationIgnored private var subscriptionIntentSequence: UInt64 = 0
+    @ObservationIgnored private var latestAppliedSubscriptionIntentByChannel: [String: UInt64] = [:]
     @ObservationIgnored private var subscriptionMutationVersion: UInt64 = 0
     @ObservationIgnored private var subscriptionLocalMutations: [String: (version: UInt64, subscribed: Bool, summary: ChannelSummary?)] = [:]
     @ObservationIgnored private var channelsSaveTask: Task<Void, Never>?
@@ -566,6 +569,7 @@ public final class AppState {
         channelsSaveTask?.cancel()
         channelsSaveTask = nil
         subscriptionLocalMutations.removeAll()
+        latestAppliedSubscriptionIntentByChannel.removeAll()
         subscribedChannels = cachedChannels ?? []
 
         let cachedPlaylists = await snapshotCache.load([PlaylistSummary].self, key: "user_playlists", namespace: namespace)
@@ -782,12 +786,13 @@ public final class AppState {
               auth.isAuthenticated,
               currentCacheNamespace == namespace else { return }
 
-        if let watchLaterPage, watchLaterReadTicket >= lastAppliedWatchLaterReadSequence {
+        if let watchLaterPage, watchLaterReadTicket >= lastAppliedWatchLaterAnyReadSequence {
+            let isCompleteWatchLaterPage = (watchLaterPage.continuation == nil)
             let loadedIDs = Set(watchLaterPage.items.map(\.id))
             var mergedOwner = watchLaterOwnerNamespace
             var mergedIDs: Set<String>
             var shouldClearDiskMerge = false
-            if watchLaterPage.continuation == nil {
+            if isCompleteWatchLaterPage {
                 mergedIDs = loadedIDs
                 mergedOwner = namespace
             } else if watchLaterOwnerNamespace == namespace {
@@ -811,8 +816,14 @@ public final class AppState {
                     mergedOwner = namespace
                 }
             }
-            if watchLaterReadTicket >= lastAppliedWatchLaterReadSequence {
-                lastAppliedWatchLaterReadSequence = watchLaterReadTicket
+            if watchLaterReadTicket >= lastAppliedWatchLaterAnyReadSequence {
+                lastAppliedWatchLaterAnyReadSequence = watchLaterReadTicket
+                if isCompleteWatchLaterPage {
+                    lastAppliedWatchLaterCompleteReadSequence = max(
+                        lastAppliedWatchLaterCompleteReadSequence,
+                        watchLaterReadTicket
+                    )
+                }
                 for (videoId, mutation) in watchLaterLocalMutations where mutation.version > watchLaterMutationVersionAtStart {
                     if mutation.saved {
                         mergedIDs.insert(videoId)
@@ -1244,14 +1255,26 @@ public final class AppState {
                     return
                 }
                 if outcome.readVersionAtStart > 0 {
-                    guard outcome.readVersionAtStart >= self.lastAppliedWatchLaterReadSequence else {
+                    guard outcome.readVersionAtStart >= self.lastAppliedWatchLaterCompleteReadSequence else {
                         return
                     }
-                    self.lastAppliedWatchLaterReadSequence = outcome.readVersionAtStart
+                    self.lastAppliedWatchLaterAnyReadSequence = max(
+                        self.lastAppliedWatchLaterAnyReadSequence,
+                        outcome.readVersionAtStart
+                    )
+                }
+                let canReplaceCompletely = outcome.reconcilesCompleteCollection
+                    && (outcome.readVersionAtStart == 0
+                        || outcome.readVersionAtStart >= self.lastAppliedWatchLaterAnyReadSequence)
+                if canReplaceCompletely && outcome.readVersionAtStart > 0 {
+                    self.lastAppliedWatchLaterCompleteReadSequence = max(
+                        self.lastAppliedWatchLaterCompleteReadSequence,
+                        outcome.readVersionAtStart
+                    )
                 }
                 let loadedIDs = Set(outcome.items.map(\.id))
                 let ownerChanged = self.watchLaterOwnerNamespace != expectedNamespace
-                if outcome.reconcilesCompleteCollection {
+                if canReplaceCompletely {
                     self.watchLaterVideoIDs = loadedIDs
                     self.watchLaterOwnerNamespace = expectedNamespace
                     self.watchLaterRemovedBeforeMergeIDs.removeAll()
@@ -1295,7 +1318,7 @@ public final class AppState {
                 }
                 self.persistWatchLaterIDs(
                     namespace: expectedNamespace,
-                    mergeDiskCache: ownerChanged && !outcome.reconcilesCompleteCollection
+                    mergeDiskCache: ownerChanged && !canReplaceCompletely
                 )
             }
         } else {
@@ -1303,6 +1326,26 @@ public final class AppState {
             externalVersionProvider = nil
             externalItemFilter = nil
             onFeedPageLoaded = nil
+        }
+
+        let shouldCommitFeedPage: (@MainActor (FeedPageLoadOutcome) -> Bool)?
+        if source == .watchLater {
+            shouldCommitFeedPage = { [weak self] outcome in
+                guard let self,
+                      let expectedNamespace,
+                      !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.auth.isAuthenticated,
+                      self.currentCacheNamespace == expectedNamespace else {
+                    return false
+                }
+                if outcome.readVersionAtStart > 0 {
+                    return outcome.readVersionAtStart >= self.lastAppliedWatchLaterCompleteReadSequence
+                }
+                return true
+            }
+        } else {
+            shouldCommitFeedPage = nil
         }
 
         let created = FeedStore(
@@ -1319,7 +1362,8 @@ public final class AppState {
                 return !self.isSigningOut
                     && self.sessionGeneration == generation
                     && self.currentCacheNamespace == expectedNamespace
-            }
+            },
+            shouldCommitPage: shouldCommitFeedPage
         )
         feedStores[source] = created
         touchFeedSource(source)
@@ -2149,7 +2193,27 @@ public final class AppState {
                 }
                 return true
             },
-            expectedSessionNamespace: expectedNamespace
+            expectedSessionNamespace: expectedNamespace,
+            beginSubscriptionMutation: { [weak self] _ in
+                guard let self,
+                      !self.isSigningOut,
+                      self.sessionGeneration == generation,
+                      self.currentCacheNamespace == expectedNamespace else {
+                    return 0
+                }
+                self.subscriptionIntentSequence &+= 1
+                return self.subscriptionIntentSequence
+            },
+            onSubscriptionMutationConfirmed: { [weak self] channelId, subscribed, operationVersion in
+                guard let self else { return false }
+                return self.updateSubscriptionStatus(
+                    channelId: channelId,
+                    subscribed: subscribed,
+                    operationVersion: operationVersion > 0 ? operationVersion : nil,
+                    expectedSessionGeneration: generation,
+                    expectedCacheNamespace: expectedNamespace
+                )
+            }
         )
     }
 
@@ -2212,23 +2276,37 @@ public final class AppState {
         }
     }
 
+    @discardableResult
     public func updateSubscriptionStatus(
         channelId: String,
         subscribed: Bool,
+        operationVersion: UInt64? = nil,
         expectedSessionGeneration: UInt64? = nil,
         expectedCacheNamespace: String? = nil
-    ) {
+    ) -> Bool {
         guard !isSigningOut,
               auth.isAuthenticated,
               let activeNamespace = currentCacheNamespace else {
-            return
+            return false
         }
         if let expectedSessionGeneration, expectedSessionGeneration != sessionGeneration {
-            return
+            return false
         }
         if let expectedCacheNamespace, expectedCacheNamespace != activeNamespace {
-            return
+            return false
         }
+
+        let appliedIntentVersion: UInt64
+        if let operationVersion {
+            guard operationVersion >= latestAppliedSubscriptionIntentByChannel[channelId, default: 0] else {
+                return false
+            }
+            appliedIntentVersion = operationVersion
+        } else {
+            subscriptionIntentSequence &+= 1
+            appliedIntentVersion = subscriptionIntentSequence
+        }
+        latestAppliedSubscriptionIntentByChannel[channelId] = appliedIntentVersion
 
         subscriptionMutationVersion &+= 1
         var summary: ChannelSummary?
@@ -2260,7 +2338,11 @@ public final class AppState {
         }
 
         for store in watchStoresByTabID.values {
-            store.syncExternalSubscriptionState(for: channelId, subscribed: subscribed)
+            store.syncExternalSubscriptionState(
+                for: channelId,
+                subscribed: subscribed,
+                operationVersion: appliedIntentVersion
+            )
         }
         let reconciledChannels = Self.reconcileChannels(
             subscribedChannels,
@@ -2272,6 +2354,7 @@ public final class AppState {
             persistSubscribedChannels(reconciledChannels, namespace: activeNamespace)
         }
         feedStores[.subscriptions]?.markStale()
+        return true
     }
 
     private static func reconcileChannels(
@@ -2544,6 +2627,7 @@ public final class AppState {
         watchLaterRemovedBeforeMergeIDs.removeAll()
         watchLaterLocalMutations.removeAll()
         subscriptionLocalMutations.removeAll()
+        latestAppliedSubscriptionIntentByChannel.removeAll()
         syncAdBlockStateFromAccountContext()
     }
 
@@ -2553,7 +2637,10 @@ public final class AppState {
         playlistRefreshRequestID &+= 1
         playlistsStateWriteVersion &+= 1
         watchLaterReadSequence &+= 1
-        lastAppliedWatchLaterReadSequence = watchLaterReadSequence
+        lastAppliedWatchLaterAnyReadSequence = watchLaterReadSequence
+        lastAppliedWatchLaterCompleteReadSequence = watchLaterReadSequence
+        subscriptionIntentSequence &+= 1
+        latestAppliedSubscriptionIntentByChannel.removeAll()
         channelsSaveTaskID &+= 1
         searchHistorySaveTaskID &+= 1
         watchLaterSaveTaskID &+= 1

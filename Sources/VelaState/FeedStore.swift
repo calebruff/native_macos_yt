@@ -42,6 +42,7 @@ public final class FeedStore {
 
     @ObservationIgnored private var hasLoadedOnce = false
     @ObservationIgnored private var requestGeneration: UInt64 = 0
+    @ObservationIgnored private var committedGeneration: UInt64 = 0
     @ObservationIgnored private var itemMutationVersion: UInt64 = 0
     @ObservationIgnored private var removedVideoVersions: [String: UInt64] = [:]
     @ObservationIgnored private var activeRefreshTask: Task<FeedPage, Error>?
@@ -63,6 +64,7 @@ public final class FeedStore {
     @ObservationIgnored private let externalItemFilter: (@MainActor ([VideoItem], UInt64) -> [VideoItem])?
     @ObservationIgnored private let onFeedPageLoaded: (@MainActor (FeedPageLoadOutcome) -> Void)?
     @ObservationIgnored private let isSessionActive: (@MainActor () -> Bool)?
+    @ObservationIgnored private let shouldCommitPage: (@MainActor (FeedPageLoadOutcome) -> Bool)?
 
     public init(
         source: FeedSource,
@@ -75,7 +77,8 @@ public final class FeedStore {
         externalVersionProvider: (@MainActor () -> UInt64)? = nil,
         externalItemFilter: (@MainActor ([VideoItem], UInt64) -> [VideoItem])? = nil,
         onFeedPageLoaded: (@MainActor (FeedPageLoadOutcome) -> Void)? = nil,
-        isSessionActive: (@MainActor () -> Bool)? = nil
+        isSessionActive: (@MainActor () -> Bool)? = nil,
+        shouldCommitPage: (@MainActor (FeedPageLoadOutcome) -> Bool)? = nil
     ) {
         self.source = source
         self.snapshotCache = snapshotCache
@@ -88,6 +91,7 @@ public final class FeedStore {
         self.externalItemFilter = externalItemFilter
         self.onFeedPageLoaded = onFeedPageLoaded
         self.isSessionActive = isSessionActive
+        self.shouldCommitPage = shouldCommitPage
     }
 
     public func loadCachedSnapshotIfNeeded() async {
@@ -112,6 +116,7 @@ public final class FeedStore {
                 localStartVersion: localStartVersion,
                 externalStartVersion: externalStartVersion
             )
+            committedGeneration = generation
             fullTraversalStartExternalVersion = nil
             fullTraversalGeneration = nil
             paginationSnapshotGeneration = nil
@@ -159,9 +164,6 @@ public final class FeedStore {
         let localStartVersion = itemMutationVersion
         let externalStartVersion = externalVersionProvider?() ?? 0
         let readVersionAtStart = onRefreshStarted?() ?? 0
-        fullTraversalStartExternalVersion = nil
-        fullTraversalGeneration = nil
-        seenPaginationTokens.removeAll()
         activeLoadMoreTask?.cancel()
         activeLoadMoreTask = nil
         isLoadingMore = false
@@ -220,6 +222,18 @@ public final class FeedStore {
             )
             let hasMore = !(nextToken?.isEmpty ?? true)
             let reconcilesAll = !hasMore && !hitCircularToken
+            let outcome = FeedPageLoadOutcome(
+                items: filtered,
+                isFullRefresh: true,
+                hasMorePages: hasMore,
+                externalVersionAtStart: externalStartVersion,
+                reconcilesCompleteCollection: reconcilesAll,
+                readVersionAtStart: readVersionAtStart
+            )
+            guard shouldCommitPage?(outcome) ?? true else {
+                return false
+            }
+            committedGeneration = generation
             seenPaginationTokens = seenTokens
             paginationSnapshotGeneration = generation
             paginationSnapshotLocalVersion = localStartVersion
@@ -238,16 +252,7 @@ public final class FeedStore {
             lastRefreshedAt = Date()
             refreshErrorMessage = nil
             onItemsLoaded?(filtered)
-            onFeedPageLoaded?(
-                FeedPageLoadOutcome(
-                    items: filtered,
-                    isFullRefresh: true,
-                    hasMorePages: hasMore,
-                    externalVersionAtStart: externalStartVersion,
-                    reconcilesCompleteCollection: reconcilesAll,
-                    readVersionAtStart: readVersionAtStart
-                )
-            )
+            onFeedPageLoaded?(outcome)
 
             if let snapshotKey, let cacheNamespace, isSessionStillActive() {
                 await snapshotCache.save(
@@ -309,14 +314,15 @@ public final class FeedStore {
         }
 
         let generation = requestGeneration
-        let filterLocalVersion = (paginationSnapshotGeneration == generation)
+        let committedSnapshotAtStart = committedGeneration
+        let filterLocalVersion = (paginationSnapshotGeneration == committedSnapshotAtStart)
             ? (paginationSnapshotLocalVersion ?? itemMutationVersion)
             : itemMutationVersion
-        let filterExternalVersion = (paginationSnapshotGeneration == generation)
+        let filterExternalVersion = (paginationSnapshotGeneration == committedSnapshotAtStart)
             ? (paginationSnapshotExternalVersion ?? (externalVersionProvider?() ?? 0))
             : (externalVersionProvider?() ?? 0)
-        let outcomeReadVersion = (paginationSnapshotGeneration == generation) ? paginationReadVersion : 0
-        let chainStartVersion = (fullTraversalGeneration == generation) ? fullTraversalStartExternalVersion : nil
+        let outcomeReadVersion = (paginationSnapshotGeneration == committedSnapshotAtStart) ? paginationReadVersion : 0
+        let chainStartVersion = (fullTraversalGeneration == committedSnapshotAtStart) ? fullTraversalStartExternalVersion : nil
         let existingIDsAtStart = Set(items.map(\.id))
         isLoadingMore = true
 
@@ -405,6 +411,18 @@ public final class FeedStore {
             let merged = ContentFilter.filterVideos(survivingExisting + resolvedFetched)
             let hasMore = !(nextToken?.isEmpty ?? true)
             let reconcilesAll = !hasMore && !hitCircularToken && (chainStartVersion != nil)
+            let outcome = FeedPageLoadOutcome(
+                items: merged,
+                isFullRefresh: false,
+                hasMorePages: hasMore,
+                externalVersionAtStart: reconcilesAll ? (chainStartVersion ?? filterExternalVersion) : filterExternalVersion,
+                reconcilesCompleteCollection: reconcilesAll,
+                readVersionAtStart: outcomeReadVersion
+            )
+            guard committedGeneration == committedSnapshotAtStart,
+                  shouldCommitPage?(outcome) ?? true else {
+                return
+            }
             seenPaginationTokens = seenTokens
             if !hasMore || hitCircularToken {
                 fullTraversalStartExternalVersion = nil
@@ -413,23 +431,10 @@ public final class FeedStore {
             items = merged
             continuation = nextToken
             onItemsLoaded?(merged)
-            onFeedPageLoaded?(
-                FeedPageLoadOutcome(
-                    items: merged,
-                    isFullRefresh: false,
-                    hasMorePages: hasMore,
-                    externalVersionAtStart: reconcilesAll ? (chainStartVersion ?? filterExternalVersion) : filterExternalVersion,
-                    reconcilesCompleteCollection: reconcilesAll,
-                    readVersionAtStart: outcomeReadVersion
-                )
-            )
+            onFeedPageLoaded?(outcome)
             prefetchThumbnails(for: newlyFetchedItems.prefix(10))
         } catch {
-            if requestGeneration == generation {
-                fullTraversalStartExternalVersion = nil
-                fullTraversalGeneration = nil
-            }
-            // Keep existing items; user can scroll or retry refresh.
+            // Preserve traversal and pagination snapshot state so retrying the retained continuation can still reconcile.
         }
     }
 
@@ -455,6 +460,7 @@ public final class FeedStore {
         activeRefreshTask = nil
         activeLoadMoreTask?.cancel()
         activeLoadMoreTask = nil
+        committedGeneration = requestGeneration
         fullTraversalStartExternalVersion = nil
         fullTraversalGeneration = nil
         paginationSnapshotGeneration = nil

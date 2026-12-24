@@ -38,6 +38,8 @@ public final class WatchStore {
     private let onSubscriptionChanged: (@MainActor (String, Bool) -> Void)?
     private let isSessionActive: (@MainActor () -> Bool)?
     private let expectedSessionNamespace: String?
+    private let beginSubscriptionMutation: (@MainActor (String) -> UInt64)?
+    private let onSubscriptionMutationConfirmed: (@MainActor (String, Bool, UInt64) -> Bool)?
     private var activeChannelId: String?
     private var hasTriggeredCommentsLoad = false
     private var isUpdatingWatchLater = false
@@ -52,6 +54,7 @@ public final class WatchStore {
     private var pendingSubscribeCount = 0
     private var latestWatchLaterOpVersionByVideo: [String: UInt64] = [:]
     private var latestConfirmedSubscribeOpVersionByChannel: [String: UInt64] = [:]
+    private var latestConfirmedAccountSubscribeOpVersionByChannel: [String: UInt64] = [:]
     private var videoGeneration: UInt64 = 0
     private var detailsGeneration: UInt64 = 0
     private var commentsGeneration: UInt64 = 0
@@ -69,7 +72,9 @@ public final class WatchStore {
         onWatchLaterChanged: (@MainActor (String, Bool) -> Void)? = nil,
         onSubscriptionChanged: (@MainActor (String, Bool) -> Void)? = nil,
         isSessionActive: (@MainActor () -> Bool)? = nil,
-        expectedSessionNamespace: String? = nil
+        expectedSessionNamespace: String? = nil,
+        beginSubscriptionMutation: (@MainActor (String) -> UInt64)? = nil,
+        onSubscriptionMutationConfirmed: (@MainActor (String, Bool, UInt64) -> Bool)? = nil
     ) {
         self.video = video
         self.activeVideoId = video.id
@@ -82,6 +87,8 @@ public final class WatchStore {
         self.onSubscriptionChanged = onSubscriptionChanged
         self.isSessionActive = isSessionActive
         self.expectedSessionNamespace = expectedSessionNamespace
+        self.beginSubscriptionMutation = beginSubscriptionMutation
+        self.onSubscriptionMutationConfirmed = onSubscriptionMutationConfirmed
     }
 
     public func retarget(to newVideo: VideoItem, savedToWatchLater: Bool? = nil) {
@@ -118,7 +125,17 @@ public final class WatchStore {
         isSavedToWatchLater = saved
     }
 
-    public func syncExternalSubscriptionState(for channelId: String, subscribed: Bool) {
+    public func syncExternalSubscriptionState(
+        for channelId: String,
+        subscribed: Bool,
+        operationVersion: UInt64 = 0
+    ) {
+        if operationVersion > 0 {
+            guard operationVersion >= latestConfirmedAccountSubscribeOpVersionByChannel[channelId, default: 0] else {
+                return
+            }
+            latestConfirmedAccountSubscribeOpVersionByChannel[channelId] = operationVersion
+        }
         guard (details?.channelId ?? activeChannelId) == channelId else {
             return
         }
@@ -541,6 +558,10 @@ public final class WatchStore {
         let targetVideoGeneration = videoGeneration
         subscribeMutationVersion &+= 1
         let mutationVersion = subscribeMutationVersion
+        let accountOpVersion = beginSubscriptionMutation?(channelId)
+        if let accountOpVersion, accountOpVersion == 0 {
+            return
+        }
         let target = !isSubscribed
         latestSubscribeRequestFailed = false
         pendingSubscribeCount += 1
@@ -564,20 +585,41 @@ public final class WatchStore {
             )
             decrementPendingIfSameVideo()
             guard isSessionActive?() ?? true else { return }
-            if mutationVersion >= latestConfirmedSubscribeOpVersionByChannel[channelId, default: 0] {
-                latestConfirmedSubscribeOpVersionByChannel[channelId] = mutationVersion
-                onSubscriptionChanged?(channelId, target)
+            let latestAccountOp = latestConfirmedAccountSubscribeOpVersionByChannel[channelId, default: 0]
+            var isNewestAccountOp = accountOpVersion.map { $0 >= latestAccountOp } ?? true
+            if isNewestAccountOp,
+               mutationVersion >= latestConfirmedSubscribeOpVersionByChannel[channelId, default: 0] {
+                if let onSubscriptionMutationConfirmed {
+                    let accepted = onSubscriptionMutationConfirmed(channelId, target, accountOpVersion ?? 0)
+                    if !accepted {
+                        isNewestAccountOp = false
+                    }
+                } else {
+                    onSubscriptionChanged?(channelId, target)
+                }
+                if isNewestAccountOp {
+                    if let accountOpVersion {
+                        latestConfirmedAccountSubscribeOpVersionByChannel[channelId] = max(
+                            latestConfirmedAccountSubscribeOpVersionByChannel[channelId, default: 0],
+                            accountOpVersion
+                        )
+                    }
+                    latestConfirmedSubscribeOpVersionByChannel[channelId] = max(
+                        latestConfirmedSubscribeOpVersionByChannel[channelId, default: 0],
+                        mutationVersion
+                    )
+                }
             }
             guard videoGeneration == targetVideoGeneration,
                   activeVideoId == targetVideoId else { return }
-            if mutationVersion >= latestConfirmedSubscribeOpVersion {
+            if isNewestAccountOp, mutationVersion >= latestConfirmedSubscribeOpVersion {
                 confirmedSubscribed = target
                 latestConfirmedSubscribeOpVersion = mutationVersion
             }
             subscribeConfirmedVersion &+= 1
             if subscribeMutationVersion == mutationVersion {
                 latestSubscribeRequestFailed = false
-                isSubscribed = target
+                isSubscribed = isNewestAccountOp ? target : confirmedSubscribed
             } else if latestSubscribeRequestFailed, pendingSubscribeCount == 0 {
                 isSubscribed = confirmedSubscribed
             }
@@ -586,10 +628,17 @@ public final class WatchStore {
             guard videoGeneration == targetVideoGeneration,
                   activeVideoId == targetVideoId,
                   isSessionActive?() ?? true else { return }
+            let latestAccountOp = latestConfirmedAccountSubscribeOpVersionByChannel[channelId, default: 0]
+            let isNewestAccountOp = accountOpVersion.map { $0 >= latestAccountOp } ?? true
             if subscribeMutationVersion == mutationVersion {
-                latestSubscribeRequestFailed = true
-                isSubscribed = confirmedSubscribed
-                actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы подписаться"
+                if isNewestAccountOp {
+                    latestSubscribeRequestFailed = true
+                    isSubscribed = confirmedSubscribed
+                    actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы подписаться"
+                } else {
+                    latestSubscribeRequestFailed = false
+                    isSubscribed = confirmedSubscribed
+                }
             } else if latestSubscribeRequestFailed, pendingSubscribeCount == 0 {
                 isSubscribed = confirmedSubscribed
             }
