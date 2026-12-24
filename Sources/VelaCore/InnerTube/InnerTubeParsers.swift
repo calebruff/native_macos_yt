@@ -23,13 +23,14 @@ public enum InnerTubeParsers {
         var items: [VideoItem] = []
         var continuation: String?
 
-        let rootsToWalk = initialFeedRoots(from: root)
+        let continuationLists = feedContinuationLists(from: root)
+        let rootsToWalk = initialFeedRoots(from: root) + continuationLists
         for node in rootsToWalk {
             walkFeedNode(node, allowShelfSections: allowShelfSections, items: &items, continuation: &continuation)
         }
 
         let filtered = ContentFilter.filterVideos(items)
-        if filtered.isEmpty && continuation == nil {
+        if filtered.isEmpty && continuation == nil && continuationLists.isEmpty {
             guard Self.hasConfirmedFeedEnvelope(in: root, rootDict: rootDict) else {
                 throw InnerTubeError.invalidResponse
             }
@@ -53,10 +54,7 @@ public enum InnerTubeParsers {
         if root["contents"]?["twoColumnSearchResultsRenderer"]?["primaryContents"] != nil {
             return true
         }
-        if rootDict["onResponseReceivedActions"] != nil
-            || rootDict["onResponseReceivedCommands"] != nil
-            || rootDict["onResponseReceivedEndpoints"] != nil
-            || rootDict["items"] != nil {
+        if rootDict["items"]?.isArray == true {
             return true
         }
         if let contentsDict = root["contents"]?.dictionary {
@@ -75,6 +73,22 @@ public enum InnerTubeParsers {
             }
         }
         return false
+    }
+
+    private static func feedContinuationLists(from root: JSONNode) -> [JSONNode] {
+        // Notifications share these envelopes with pagination. Only an actual
+        // list (including an explicit []) can signal the end of a feed.
+        var lists: [JSONNode] = []
+        for key in ["onResponseReceivedActions", "onResponseReceivedCommands", "onResponseReceivedEndpoints"] {
+            for command in root[key]?.array ?? [] {
+                let items = command["appendContinuationItemsAction"]?["continuationItems"]
+                    ?? command["reloadContinuationItemsCommand"]?["continuationItems"]
+                if let items, items.isArray {
+                    lists.append(items)
+                }
+            }
+        }
+        return lists
     }
 
     private static func initialFeedRoots(from root: JSONNode) -> [JSONNode] {
@@ -104,18 +118,11 @@ public enum InnerTubeParsers {
             nodes.append(searchPrimary)
         }
 
-        if let actions = root["onResponseReceivedActions"]?.array {
-            nodes.append(contentsOf: actions)
-        }
-        if let commands = root["onResponseReceivedCommands"]?.array {
-            nodes.append(contentsOf: commands)
-        }
-        if let endpoints = root["onResponseReceivedEndpoints"]?.array {
-            nodes.append(contentsOf: endpoints)
-        }
-
         if nodes.isEmpty, let contents = root["contents"] {
             nodes.append(contents)
+        }
+        if nodes.isEmpty, let items = root["items"], items.isArray {
+            nodes.append(items)
         }
 
         return nodes

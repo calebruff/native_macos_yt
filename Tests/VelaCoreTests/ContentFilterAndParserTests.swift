@@ -1288,6 +1288,46 @@ struct ContentFilterAndParserTests {
         #expect(!wrongKeyDetails.isSubscribed)
     }
 
+    @Test("A direct feed must have an items array and preserve its videos")
+    func parseDirectFeedItems() throws {
+        let data = Data(#"{"items":[{"videoRenderer":{"videoId":"A","title":{"simpleText":"Alpha"}}}]}"#.utf8)
+        let page = try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
+        #expect(page.items.map(\.id) == ["A"])
+        #expect(throws: InnerTubeError.self) {
+            try InnerTubeParsers.parseFeed(data: Data(#"{"items":{}}"#.utf8), allowShelfSections: true)
+        }
+    }
+
+    @Test("Only a continuation list can end pagination", arguments: [
+        "onResponseReceivedActions", "onResponseReceivedCommands", "onResponseReceivedEndpoints"
+    ])
+    func validateContinuationEnvelope(_ key: String) throws {
+        func parse(_ commands: String) throws -> FeedPage {
+            let data = Data("{\"\(key)\":\(commands)}".utf8)
+            return try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true)
+        }
+        for invalid in [
+            "[]",
+            #"[{"showNotificationAction":{}}]"#,
+            #"[{"appendContinuationItemsAction":{"continuationItems":{}}}]"#,
+            #"[{"reloadContinuationItemsCommand":{}}]"#
+        ] {
+            #expect(throws: InnerTubeError.self) { try parse(invalid) }
+        }
+        for command in ["appendContinuationItemsAction", "reloadContinuationItemsCommand"] {
+            let empty = try parse("""
+            [{"showNotificationAction":{}},{"\(command)":{"continuationItems":[]}}]
+            """)
+            #expect(empty.items.isEmpty && empty.continuation == nil)
+            let next = try parse("""
+            [{"\(command)":{"continuationItems":[
+                {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"more"}}}}
+            ]}}]
+            """)
+            #expect(next.continuation == "more")
+        }
+    }
+
     @Test("parseFeed rejects metadata-only topbar response without feed content containers")
     func parseFeedRejectsMetadataOnlyTopbarResponse() throws {
         let metadataOnlyJSON = """

@@ -835,7 +835,12 @@ public final class AppState {
                 watchLaterOwnerNamespace = mergedOwner
                 shouldClearDiskMerge = true
                 let authoritativeWatchLaterIDs = mergedIDs
-                if watchLaterPage.continuation == nil {
+                if isCompleteWatchLaterPage {
+                    feedStores[.watchLater]?.receiveCompleteWatchLaterPage(
+                        watchLaterPage.items,
+                        readVersion: watchLaterReadTicket,
+                        externalVersionAtStart: watchLaterMutationVersionAtStart
+                    )
                     for store in watchStoresByTabID.values {
                         let localVersion = watchLaterLocalMutations[store.activeVideoId]?.version ?? 0
                         if localVersion <= watchLaterMutationVersionAtStart {
@@ -1296,7 +1301,7 @@ public final class AppState {
                     }
                 }
                 let syncedIDs = self.watchLaterVideoIDs
-                if outcome.reconcilesCompleteCollection {
+                if canReplaceCompletely {
                     for store in self.watchStoresByTabID.values {
                         let localVersion = self.watchLaterLocalMutations[store.activeVideoId]?.version ?? 0
                         if localVersion <= outcome.externalVersionAtStart {

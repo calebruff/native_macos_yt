@@ -27,6 +27,7 @@ actor MockInnerTubeService: InnerTubeService {
     var watchDetailsHandler: (@Sendable (String) async throws -> WatchDetails)?
     var commentsHandler: (@Sendable (String) async throws -> CommentsPage)?
     var editWatchLaterHandler: (@Sendable (String, Bool) async throws -> Void)?
+    var subscriptionHandler: (@Sendable (String, Bool) async throws -> Void)?
     var bootstrapContextHandler: (@Sendable () async -> Void)?
 
     private(set) var lastUpdatedCredentials: AuthCredentials?
@@ -86,6 +87,10 @@ actor MockInnerTubeService: InnerTubeService {
 
     func setEditWatchLaterHandler(_ handler: (@Sendable (String, Bool) async throws -> Void)?) {
         editWatchLaterHandler = handler
+    }
+
+    func setSubscriptionHandler(_ handler: (@Sendable (String, Bool) async throws -> Void)?) {
+        subscriptionHandler = handler
     }
 
     func setBootstrapContextHandler(_ handler: (@Sendable () async -> Void)?) {
@@ -207,6 +212,7 @@ actor MockInnerTubeService: InnerTubeService {
 
     func setSubscription(channelId: String, subscribe: Bool) async throws {
         subscriptionActions.append((channelId, subscribe))
+        try await subscriptionHandler?(channelId, subscribe)
     }
 }
 

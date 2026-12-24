@@ -60,6 +60,8 @@ public struct JSONNode: @unchecked Sendable {
         return nil
     }
 
+    var isArray: Bool { raw is [Any] }
+
     public var array: [JSONNode] {
         guard let list = raw as? [Any] else {
             return []

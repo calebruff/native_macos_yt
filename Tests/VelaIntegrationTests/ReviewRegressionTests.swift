@@ -4231,6 +4231,13 @@ struct ReviewRegressionTests {
         #expect(wlFeed.continuation == "NEXT-PAGE")
         #expect(wlFeed.lastRefreshedAt == refreshedAtBefore)
         #expect(app.isVideoInWatchLater(sidebarVideo.id))
+
+        // The next read must consume the newer complete page, not retry the stale token.
+        let reads = await service.fetchedPlaylistFeedIDs.count
+        await wlFeed.loadMore(using: service)
+        #expect(wlFeed.items == [sidebarVideo])
+        #expect(wlFeed.continuation == nil)
+        #expect(await service.fetchedPlaylistFeedIDs.count == reads)
     }
 
     @Test("Failed force refresh preserves removal filters and read sequence for retained continuation")

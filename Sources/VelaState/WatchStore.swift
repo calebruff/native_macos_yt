@@ -47,7 +47,6 @@ public final class WatchStore {
     private var confirmedLiked = false
     private var confirmedSubscribed = false
     private var latestLikeRequestFailed = false
-    private var latestSubscribeRequestFailed = false
     private var latestConfirmedLikeOpVersion: UInt64 = 0
     private var latestConfirmedSubscribeOpVersion: UInt64 = 0
     private var pendingLikeCount = 0
@@ -148,7 +147,6 @@ public final class WatchStore {
         subscribeConfirmedVersion &+= 1
         latestConfirmedSubscribeOpVersion = subscribeMutationVersion
         latestConfirmedSubscribeOpVersionByChannel[channelId] = subscribeMutationVersion
-        latestSubscribeRequestFailed = false
         confirmedSubscribed = subscribed
         isSubscribed = subscribed
     }
@@ -183,7 +181,6 @@ public final class WatchStore {
         likeCountText = nil
         isSubscribed = false
         confirmedSubscribed = false
-        latestSubscribeRequestFailed = false
         latestConfirmedSubscribeOpVersion = subscribeMutationVersion
         isSavedToWatchLater = savedToWatchLater
         actionMessage = nil
@@ -279,7 +276,6 @@ public final class WatchStore {
                subscribeConfirmedVersion == startSubscribeConfirmedVersion {
                 confirmedSubscribed = loaded.isSubscribed
                 latestConfirmedSubscribeOpVersion = subscribeMutationVersion
-                latestSubscribeRequestFailed = false
                 isSubscribed = loaded.isSubscribed
             }
             if !hadPendingWatchLaterAtStart,
@@ -563,7 +559,6 @@ public final class WatchStore {
             return
         }
         let target = !isSubscribed
-        latestSubscribeRequestFailed = false
         pendingSubscribeCount += 1
         isSubscribed = target
         var didDecrement = false
@@ -617,12 +612,6 @@ public final class WatchStore {
                 latestConfirmedSubscribeOpVersion = mutationVersion
             }
             subscribeConfirmedVersion &+= 1
-            if subscribeMutationVersion == mutationVersion {
-                latestSubscribeRequestFailed = false
-                isSubscribed = isNewestAccountOp ? target : confirmedSubscribed
-            } else if latestSubscribeRequestFailed, pendingSubscribeCount == 0 {
-                isSubscribed = confirmedSubscribed
-            }
         } catch {
             decrementPendingIfSameVideo()
             guard videoGeneration == targetVideoGeneration,
@@ -630,18 +619,14 @@ public final class WatchStore {
                   isSessionActive?() ?? true else { return }
             let latestAccountOp = latestConfirmedAccountSubscribeOpVersionByChannel[channelId, default: 0]
             let isNewestAccountOp = accountOpVersion.map { $0 >= latestAccountOp } ?? true
-            if subscribeMutationVersion == mutationVersion {
-                if isNewestAccountOp {
-                    latestSubscribeRequestFailed = true
-                    isSubscribed = confirmedSubscribed
-                    actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы подписаться"
-                } else {
-                    latestSubscribeRequestFailed = false
-                    isSubscribed = confirmedSubscribed
-                }
-            } else if latestSubscribeRequestFailed, pendingSubscribeCount == 0 {
-                isSubscribed = confirmedSubscribed
+            if subscribeMutationVersion == mutationVersion, isNewestAccountOp {
+                actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы подписаться"
             }
+        }
+        // Another tab may have confirmed a newer value while this tab still
+        // had an older request in flight. Always settle on that value at rest.
+        if subscribeMutationVersion == mutationVersion || pendingSubscribeCount == 0 {
+            isSubscribed = confirmedSubscribed
         }
     }
 }
