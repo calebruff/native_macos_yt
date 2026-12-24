@@ -166,11 +166,18 @@ public struct WatchDetails: Sendable, Equatable, Codable {
     public let chapters: [VideoChapter]
     public let commentsCountText: String?
     public let commentsContinuation: String?
+    /// nil for older decoded values or callers that did not supply field provenance.
+    public let descriptionWasPresent: Bool?
+    public let commentsAvailabilityKnown: Bool?
+    public var hasKnownCommentsAvailability: Bool {
+        commentsAvailabilityKnown ?? (commentsContinuation != nil
+            || commentsCountText?.trimmingCharacters(in: .whitespacesAndNewlines) == "0")
+    }
 
     private enum CodingKeys: String, CodingKey {
         case videoId, title, viewsText, publishedText, descriptionText, channelName, channelId
         case channelAvatarURL, subscriberCountText, likeCountText, isSavedToWatchLater
-        case chapters, commentsCountText, commentsContinuation
+        case chapters, commentsCountText, commentsContinuation, descriptionWasPresent, commentsAvailabilityKnown
         case subscriptionStatus = "isSubscribed"
         case likeStatus = "isLiked"
     }
@@ -191,7 +198,9 @@ public struct WatchDetails: Sendable, Equatable, Codable {
         isSavedToWatchLater: Bool? = nil,
         chapters: [VideoChapter] = [],
         commentsCountText: String? = nil,
-        commentsContinuation: String? = nil
+        commentsContinuation: String? = nil,
+        descriptionWasPresent: Bool? = nil,
+        commentsAvailabilityKnown: Bool? = nil
     ) {
         self.videoId = videoId
         self.title = title
@@ -209,6 +218,35 @@ public struct WatchDetails: Sendable, Equatable, Codable {
         self.chapters = chapters
         self.commentsCountText = commentsCountText
         self.commentsContinuation = commentsContinuation
+        self.descriptionWasPresent = descriptionWasPresent
+        self.commentsAvailabilityKnown = commentsAvailabilityKnown
+    }
+
+    /// Merge presentation fields only; never turn historical action status into a fresh server confirmation.
+    public func preservingOmittedPresentation(from previous: WatchDetails?) -> WatchDetails {
+        guard let previous, previous.videoId == videoId else { return self }
+        let descriptionKnown = descriptionWasPresent ?? !descriptionText.isEmpty
+        let commentsKnown = hasKnownCommentsAvailability
+        return WatchDetails(
+            videoId: videoId,
+            title: title.isEmpty ? previous.title : title,
+            viewsText: viewsText ?? previous.viewsText,
+            publishedText: publishedText ?? previous.publishedText,
+            descriptionText: descriptionKnown ? descriptionText : previous.descriptionText,
+            channelName: channelName.isEmpty ? previous.channelName : channelName,
+            channelId: channelId ?? previous.channelId,
+            channelAvatarURL: channelAvatarURL ?? previous.channelAvatarURL,
+            subscriberCountText: subscriberCountText ?? previous.subscriberCountText,
+            isSubscribed: subscriptionStatus,
+            likeCountText: likeCountText ?? previous.likeCountText,
+            isLiked: likeStatus,
+            isSavedToWatchLater: isSavedToWatchLater,
+            chapters: descriptionKnown || !chapters.isEmpty ? chapters : previous.chapters,
+            commentsCountText: commentsKnown ? commentsCountText : previous.commentsCountText,
+            commentsContinuation: commentsKnown ? commentsContinuation : previous.commentsContinuation,
+            descriptionWasPresent: descriptionWasPresent,
+            commentsAvailabilityKnown: commentsAvailabilityKnown
+        )
     }
 }
 

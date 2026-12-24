@@ -53,6 +53,7 @@ public final class FeedStore {
     public private(set) var isLoadingMore = false
     public private(set) var errorMessage: String?
     public private(set) var refreshErrorMessage: String?
+    public private(set) var paginationErrorMessage: String?
     public private(set) var lastRefreshedAt: Date?
 
     @ObservationIgnored private var hasLoadedOnce = false
@@ -227,6 +228,7 @@ public final class FeedStore {
         isLoading = true
         errorMessage = nil
         refreshErrorMessage = nil
+        paginationErrorMessage = nil
 
         defer {
             if requestGeneration == generation {
@@ -353,7 +355,7 @@ public final class FeedStore {
 
     public func loadMoreIfNeeded(currentItem: VideoItem, using client: any InnerTubeService) async {
         guard let token = continuation, !token.isEmpty,
-              !isLoading, !isLoadingMore, isSessionStillActive() else {
+              paginationErrorMessage == nil, !isLoading, !isLoadingMore, isSessionStillActive() else {
             return
         }
         let thresholdIndex = max(0, items.count - 5)
@@ -384,6 +386,7 @@ public final class FeedStore {
         let chainStartVersion = (fullTraversalGeneration == committedSnapshotAtStart) ? fullTraversalStartExternalVersion : nil
         let existingIDsAtStart = Set(items.map(\.id))
         isLoadingMore = true
+        paginationErrorMessage = nil
 
         defer {
             if requestGeneration == generation {
@@ -475,7 +478,10 @@ public final class FeedStore {
             onFeedPageLoaded?(outcome)
             prefetchThumbnails(for: newlyFetchedItems.prefix(10))
         } catch {
-            // Preserve traversal and pagination snapshot state so retrying the retained continuation can still reconcile.
+            // Preserve traversal and token for an explicit retry of the same page.
+            guard requestGeneration == generation, committedGeneration == committedSnapshotAtStart,
+                  !Task.isCancelled, !(error is CancellationError), isSessionStillActive() else { return }
+            paginationErrorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
 
@@ -513,6 +519,7 @@ public final class FeedStore {
     }
 
     private func resetPagination() {
+        paginationErrorMessage = nil
         continuation = nil
         committedGeneration = requestGeneration
         fullTraversalStartExternalVersion = nil

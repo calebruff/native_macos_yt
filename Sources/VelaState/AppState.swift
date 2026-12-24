@@ -213,6 +213,8 @@ public final class AppState {
     @ObservationIgnored private var pendingWatchLaterDiskMergeNamespace: String?
     @ObservationIgnored private var watchLaterRemovedBeforeMergeIDs: Set<String> = []
     @ObservationIgnored private var watchLaterMutationVersion: UInt64 = 0
+    @ObservationIgnored private var watchLaterIntentSequence: UInt64 = 0
+    @ObservationIgnored private var latestAppliedWatchLaterIntentByVideo: [String: UInt64] = [:]
     @ObservationIgnored private var watchLaterLocalMutations: [String: (version: UInt64, saved: Bool)] = [:]
     @ObservationIgnored private var watchLaterReadSequence: UInt64 = 0
     @ObservationIgnored private var lastAppliedWatchLaterAnyReadSequence: UInt64 = 0
@@ -2233,6 +2235,30 @@ public final class AppState {
                     expectedSessionGeneration: generation,
                     expectedCacheNamespace: expectedNamespace
                 )
+            },
+            beginWatchLaterMutation: { [weak self] _ in
+                guard let self, !self.isSigningOut, self.sessionGeneration == generation,
+                      self.auth.isAuthenticated, self.currentCacheNamespace == expectedNamespace else { return 0 }
+                self.watchLaterIntentSequence &+= 1
+                return self.watchLaterIntentSequence
+            },
+            onWatchLaterMutationConfirmed: { [weak self] videoId, saved, operationVersion in
+                guard let self else { return false }
+                return self.confirmWatchLaterIntent(videoId: videoId, saved: saved, operationVersion: operationVersion,
+                    expectedSessionGeneration: generation, expectedCacheNamespace: expectedNamespace)
+            },
+            isWatchLaterIntentObsolete: { [weak self] videoId, operationVersion in
+                guard let self, self.sessionGeneration == generation,
+                      self.currentCacheNamespace == expectedNamespace else { return true }
+                return operationVersion < self.latestAppliedWatchLaterIntentByVideo[videoId, default: 0]
+            },
+            subscriptionLookup: { [weak self] channelId in
+                guard let self, !self.isSigningOut, self.sessionGeneration == generation,
+                      self.currentCacheNamespace == expectedNamespace else { return nil }
+                // The sidebar already merges newer local mutations. Positive membership is evidence
+                // newer than an older unsubscribe; absence in an incomplete list is not.
+                if self.subscribedChannels.contains(where: { $0.id == channelId }) { return true }
+                return self.subscriptionLocalMutations[channelId]?.subscribed
             }
         )
     }
@@ -2244,6 +2270,29 @@ public final class AppState {
             return false
         }
         return watchLaterVideoIDs.contains(videoId)
+    }
+
+    @discardableResult
+    private func confirmWatchLaterIntent(
+        videoId: String,
+        saved: Bool,
+        operationVersion: UInt64,
+        expectedSessionGeneration: UInt64,
+        expectedCacheNamespace: String?
+    ) -> Bool {
+        guard !isSigningOut, auth.isAuthenticated, sessionGeneration == expectedSessionGeneration,
+              currentCacheNamespace == expectedCacheNamespace else { return false }
+        guard operationVersion >= latestAppliedWatchLaterIntentByVideo[videoId, default: 0] else {
+            // An older success may have been applied out of order remotely; force a fresh read on next browse.
+            // Never resend a mutation whose server-side outcome is ambiguous.
+            watchLaterFeedNeedsRefresh = true
+            feedStores[.watchLater]?.markStale()
+            return false
+        }
+        latestAppliedWatchLaterIntentByVideo[videoId] = operationVersion
+        updateWatchLaterStatus(videoId: videoId, saved: saved,
+            expectedSessionGeneration: expectedSessionGeneration, expectedCacheNamespace: expectedCacheNamespace)
+        return true
     }
 
     private func recordWatchLaterConfirmation(videoId: String, saved: Bool) {
@@ -2489,6 +2538,8 @@ public final class AppState {
             return
         }
         let generation = sessionGeneration
+        watchLaterIntentSequence &+= 1
+        let operationVersion = watchLaterIntentSequence
         do {
             try await innerTube.editWatchLater(
                 videoId: videoId,
@@ -2502,9 +2553,10 @@ public final class AppState {
                   auth.isAuthenticated else {
                 return
             }
-            updateWatchLaterStatus(
+            confirmWatchLaterIntent(
                 videoId: videoId,
                 saved: true,
+                operationVersion: operationVersion,
                 expectedSessionGeneration: generation,
                 expectedCacheNamespace: expectedNamespace
             )
@@ -2650,6 +2702,7 @@ public final class AppState {
         pendingWatchLaterDiskMergeNamespace = nil
         watchLaterRemovedBeforeMergeIDs.removeAll()
         watchLaterLocalMutations.removeAll()
+        latestAppliedWatchLaterIntentByVideo.removeAll()
         subscriptionLocalMutations.removeAll()
         latestAppliedSubscriptionIntentByChannel.removeAll()
         syncAdBlockStateFromAccountContext()
@@ -2663,6 +2716,8 @@ public final class AppState {
         watchLaterReadSequence &+= 1
         lastAppliedWatchLaterAnyReadSequence = watchLaterReadSequence
         lastAppliedWatchLaterCompleteReadSequence = watchLaterReadSequence
+        watchLaterIntentSequence &+= 1
+        latestAppliedWatchLaterIntentByVideo.removeAll()
         subscriptionIntentSequence &+= 1
         latestAppliedSubscriptionIntentByChannel.removeAll()
         channelsSaveTaskID &+= 1

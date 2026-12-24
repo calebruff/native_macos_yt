@@ -9,16 +9,19 @@ public enum InnerTubeParsers {
             throw InnerTubeError.invalidResponse
         }
 
-        let hasErrorAlert = root["alerts"]?.array.contains { alert in
-            let type = alert["alertRenderer"]?["type"]?.string
-                ?? alert["alertWithButtonRenderer"]?["type"]?.string
-            return type?.uppercased() == "ERROR"
-        } == true
-        guard !hasErrorAlert else {
+        guard !containsErrorAlert(root) else {
             throw InnerTubeError.invalidResponse
         }
 
         return root
+    }
+
+    static func containsErrorAlert(_ root: JSONNode) -> Bool {
+        root["alerts"]?.array.contains { alert in
+            let type = alert["alertRenderer"]?["type"]?.string
+                ?? alert["alertWithButtonRenderer"]?["type"]?.string
+            return type?.uppercased() == "ERROR"
+        } == true
     }
 
     // MARK: - Feeds
@@ -160,6 +163,14 @@ public enum InnerTubeParsers {
                         items.append(video)
                     }
                 case "videoRenderer", "gridVideoRenderer", "playlistVideoRenderer", "compactVideoRenderer":
+                    if key == "playlistVideoRenderer",
+                       child["navigationEndpoint"]?["reelWatchEndpoint"] == nil,
+                       ContentFilter.isAllowedVideoURL(child["navigationEndpoint"]?["commandMetadata"]?["webCommandMetadata"]?["url"]?.string),
+                       (child["videoId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+                        || child["title"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
+                        // An incomplete playlist row cannot prove absence from a collection.
+                        pagination.sawMalformedPlaylistRow = true
+                    }
                     if let video = parseLegacyVideoRenderer(child) {
                         items.append(video)
                     }
@@ -183,6 +194,7 @@ public enum InnerTubeParsers {
     private struct Pagination {
         private var sawRenderer = false
         private var token: String?
+        var sawMalformedPlaylistRow = false
 
         mutating func record(_ renderer: JSONNode) {
             sawRenderer = true
@@ -198,7 +210,9 @@ public enum InnerTubeParsers {
 
         func resolvedToken() throws -> String? {
             // A broken pointer cannot confirm that the collection is complete.
-            if sawRenderer && token == nil { throw InnerTubeError.invalidResponse }
+            if sawMalformedPlaylistRow || (sawRenderer && token == nil) {
+                throw InnerTubeError.invalidResponse
+            }
             return token
         }
     }
@@ -723,6 +737,11 @@ public enum InnerTubeParsers {
             throw InnerTubeError.invalidResponse
         }
         let contents = primary.array
+        let hasEntityUpdates = !(root["frameworkUpdates"]?["entityBatchUpdate"]?["mutations"]?.array.isEmpty ?? true)
+        let hasEngagementPanels = !(root["engagementPanels"]?.array.isEmpty ?? true)
+        guard !contents.isEmpty || hasEntityUpdates || hasEngagementPanels else {
+            throw InnerTubeError.invalidResponse
+        }
 
         var title = ""
         var viewsText: String?
@@ -737,6 +756,7 @@ public enum InnerTubeParsers {
         var subscriberCountText: String?
         var buttonIsSubscribed: Bool?
         var descriptionText = ""
+        var descriptionWasPresent = false
 
         var likeEntityKeys: Set<String> = []
         var subscribeEntityKeys: Set<String> = []
@@ -801,7 +821,7 @@ public enum InnerTubeParsers {
                                 }
                             }
                         }
-                        if let parsedWL = parseWatchLaterState(from: node) {
+                        if let parsedWL = parseWatchLaterState(from: node, videoId: videoId) {
                             buttonIsSavedToWatchLater = parsedWL
                         }
                     }
@@ -833,8 +853,10 @@ public enum InnerTubeParsers {
 
                 if let attrDesc = secondary["attributedDescription"]?["content"]?.string {
                     descriptionText = attrDesc
+                    descriptionWasPresent = true
                 } else if let descRuns = secondary["description"]?.textValue() {
                     descriptionText = descRuns
+                    descriptionWasPresent = true
                 }
             }
 
@@ -985,7 +1007,9 @@ public enum InnerTubeParsers {
             isSavedToWatchLater: isSavedToWatchLater,
             chapters: chapters,
             commentsCountText: commentsCountText,
-            commentsContinuation: commentsContinuation
+            commentsContinuation: commentsContinuation,
+            descriptionWasPresent: descriptionWasPresent,
+            commentsAvailabilityKnown: commentsContinuation != nil || commentsCountText?.trimmingCharacters(in: .whitespacesAndNewlines) == "0"
         )
     }
 
@@ -998,7 +1022,24 @@ public enum InnerTubeParsers {
         return Int(value.rounded(.down))
     }
 
-    private static func parseWatchLaterState(from node: JSONNode) -> Bool? {
+    private static func parseWatchLaterState(from node: JSONNode, videoId: String) -> Bool? {
+        func hasOtherTarget(_ action: JSONNode) -> Bool {
+            for key in ["addedVideoId", "removedVideoId", "videoId"] {
+                if let id = action[key]?.string, !id.isEmpty, id != videoId { return true }
+            }
+            return false
+        }
+        func state(for action: JSONNode, requireTarget: Bool = false) -> Bool? {
+            guard !hasOtherTarget(action) else { return nil }
+            if requireTarget {
+                guard ["addedVideoId", "removedVideoId", "videoId"].contains(where: { action[$0]?.string == videoId }) else { return nil }
+            }
+            switch action["action"]?.string {
+            case "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "ACTION_REMOVE_VIDEO": return true
+            case "ACTION_ADD_VIDEO": return false
+            default: return nil
+            }
+        }
         if let toggle = node["toggleButtonRenderer"]
             ?? node["menuFlexibleItemRenderer"]?["topLevelButton"]?["toggleButtonRenderer"] {
             let iconType = toggle["defaultIcon"]?["iconType"]?.string
@@ -1009,18 +1050,18 @@ public enum InnerTubeParsers {
                 || defaultPlaylistID == "WL"
                 || toggledPlaylistID == "WL"
             if isWatchLaterToggle {
+                let relevantActions = toggle.collectAll(key: "playlistEditEndpoint")
+                    .filter { $0["playlistId"]?.string == "WL" }
+                    .flatMap { $0["actions"]?.array ?? [] }
+                // A toggle anchored to another video is not evidence for this video.
+                guard !relevantActions.contains(where: hasOtherTarget) else { return nil }
                 if let isToggled = toggle["isToggled"]?.bool {
                     return isToggled
                 }
-                if let actions = toggle["defaultServiceEndpoint"]?["playlistEditEndpoint"]?["actions"]?.array {
-                    for action in actions {
-                        let type = action["action"]?.string
-                        if type == "ACTION_REMOVE_VIDEO_BY_VIDEO_ID" || type == "ACTION_REMOVE_VIDEO" {
-                            return true
-                        }
-                        if type == "ACTION_ADD_VIDEO" {
-                            return false
-                        }
+                if let endpoint = toggle["defaultServiceEndpoint"]?["playlistEditEndpoint"],
+                   endpoint["playlistId"]?.string == "WL" {
+                    for action in endpoint["actions"]?.array ?? [] {
+                        if let saved = state(for: action) { return saved }
                     }
                 }
             }
@@ -1029,13 +1070,7 @@ public enum InnerTubeParsers {
         for endpoint in node.collectAll(key: "playlistEditEndpoint") {
             guard endpoint["playlistId"]?.string == "WL" else { continue }
             for action in endpoint["actions"]?.array ?? [] {
-                let type = action["action"]?.string
-                if type == "ACTION_REMOVE_VIDEO_BY_VIDEO_ID" || type == "ACTION_REMOVE_VIDEO" {
-                    return true
-                }
-                if type == "ACTION_ADD_VIDEO" {
-                    return false
-                }
+                if let saved = state(for: action, requireTarget: true) { return saved }
             }
         }
 

@@ -43,8 +43,13 @@ public final class WatchStore {
     private let expectedSessionNamespace: String?
     private let beginSubscriptionMutation: (@MainActor (String) -> UInt64)?
     private let onSubscriptionMutationConfirmed: (@MainActor (String, Bool, UInt64) -> Bool)?
+    private let beginWatchLaterMutation: (@MainActor (String) -> UInt64)?
+    private let onWatchLaterMutationConfirmed: (@MainActor (String, Bool, UInt64) -> Bool)?
+    private let isWatchLaterIntentObsolete: (@MainActor (String, UInt64) -> Bool)?
+    private let subscriptionLookup: (@MainActor (String) -> Bool?)?
     private var activeChannelId: String?
     private var hasTriggeredCommentsLoad = false
+    private var lastDetailsConfirmedCommentsAvailability = false
     private var loadedCommentTokens: Set<String> = []
     private var isUpdatingWatchLater = false
     private var watchLaterConfirmationDuringEdit: Bool?
@@ -79,7 +84,11 @@ public final class WatchStore {
         isSessionActive: (@MainActor () -> Bool)? = nil,
         expectedSessionNamespace: String? = nil,
         beginSubscriptionMutation: (@MainActor (String) -> UInt64)? = nil,
-        onSubscriptionMutationConfirmed: (@MainActor (String, Bool, UInt64) -> Bool)? = nil
+        onSubscriptionMutationConfirmed: (@MainActor (String, Bool, UInt64) -> Bool)? = nil,
+        beginWatchLaterMutation: (@MainActor (String) -> UInt64)? = nil,
+        onWatchLaterMutationConfirmed: (@MainActor (String, Bool, UInt64) -> Bool)? = nil,
+        isWatchLaterIntentObsolete: (@MainActor (String, UInt64) -> Bool)? = nil,
+        subscriptionLookup: (@MainActor (String) -> Bool?)? = nil
     ) {
         self.video = video
         self.activeVideoId = video.id
@@ -94,6 +103,14 @@ public final class WatchStore {
         self.expectedSessionNamespace = expectedSessionNamespace
         self.beginSubscriptionMutation = beginSubscriptionMutation
         self.onSubscriptionMutationConfirmed = onSubscriptionMutationConfirmed
+        self.beginWatchLaterMutation = beginWatchLaterMutation
+        self.onWatchLaterMutationConfirmed = onWatchLaterMutationConfirmed
+        self.isWatchLaterIntentObsolete = isWatchLaterIntentObsolete
+        self.subscriptionLookup = subscriptionLookup
+        if let channelId = video.channelId, let subscribed = subscriptionLookup?(channelId) {
+            self.isSubscribed = subscribed
+            self.confirmedSubscribed = subscribed
+        }
     }
 
     public func retarget(to newVideo: VideoItem, savedToWatchLater: Bool? = nil) {
@@ -198,12 +215,14 @@ public final class WatchStore {
         latestLikeRequestFailed = false
         latestConfirmedLikeOpVersion = likeMutationVersion
         likeCountText = nil
-        isSubscribed = false
-        confirmedSubscribed = false
+        let knownSubscription = channelId.flatMap { subscriptionLookup?($0) ?? subscriptionConfirmations[$0]?.subscribed }
+        isSubscribed = knownSubscription ?? false
+        confirmedSubscribed = knownSubscription ?? false
         latestConfirmedSubscribeOpVersion = subscribeMutationVersion
         isSavedToWatchLater = savedToWatchLater
         actionMessage = nil
         hasTriggeredCommentsLoad = false
+        lastDetailsConfirmedCommentsAvailability = false
         loadedCommentTokens.removeAll()
         isUpdatingWatchLater = false
         watchLaterConfirmationDuringEdit = nil
@@ -271,7 +290,13 @@ public final class WatchStore {
                   videoGeneration == targetVideoGeneration,
                   activeVideoId == targetVideoId,
                   isSessionActive?() ?? true else { return false }
-            details = loaded
+            guard loaded.videoId == targetVideoId,
+                  !loaded.title.isEmpty || !loaded.channelName.isEmpty || !loaded.descriptionText.isEmpty
+                  || loaded.channelId != nil || !loaded.chapters.isEmpty || loaded.commentsContinuation != nil else {
+                throw InnerTubeError.invalidResponse
+            }
+            details = loaded.preservingOmittedPresentation(from: details)
+            lastDetailsConfirmedCommentsAvailability = loaded.hasKnownCommentsAvailability
             if !loaded.title.isEmpty {
                 activeVideoTitle = loaded.title
             }
@@ -304,6 +329,8 @@ public final class WatchStore {
                    let confirmation = subscriptionConfirmations[channelId],
                    confirmation.version > (confirmationsAtStart[channelId]?.version ?? 0) {
                     subscribed = confirmation.subscribed
+                } else if subscribed == nil, let channelId = activeChannelId {
+                    subscribed = subscriptionLookup?(channelId) ?? subscriptionConfirmations[channelId]?.subscribed
                 }
                 if let subscribed {
                     confirmedSubscribed = subscribed
@@ -326,7 +353,9 @@ public final class WatchStore {
                     hasConfirmedWatchLaterEdit = false
                 }
             }
-            commentsContinuation = loaded.commentsContinuation
+            if lastDetailsConfirmedCommentsAvailability {
+                commentsContinuation = loaded.commentsContinuation
+            }
             return true
         } catch {
             guard detailsGeneration == targetDetailsGeneration,
@@ -354,6 +383,8 @@ public final class WatchStore {
               detailsGeneration == targetDetailsGeneration,
               videoGeneration == targetVideoGeneration else { return }
 
+        // A missing comment section in a partial response does not establish that comments disappeared.
+        guard lastDetailsConfirmedCommentsAvailability else { return }
         let shouldReloadComments = hadCommentsActivityBeforeReload
             || hasTriggeredCommentsLoad
             || isLoadingComments
@@ -530,6 +561,11 @@ public final class WatchStore {
         let target = !previousSaved
         watchLaterMutationVersion &+= 1
         let mutationVersion = watchLaterMutationVersion
+        let accountOpVersion = beginWatchLaterMutation?(targetVideoId)
+        if let accountOpVersion, accountOpVersion == 0 {
+            actionMessage = "Войдите в аккаунт для сохранения"
+            return
+        }
         latestWatchLaterOpVersionByVideo[targetVideoId] = mutationVersion
         isUpdatingWatchLater = true
         watchLaterConfirmationDuringEdit = nil
@@ -549,21 +585,38 @@ public final class WatchStore {
                 expectedSessionNamespace: expectedSessionNamespace
             )
             guard isSessionActive?() ?? true else { return }
+            var accepted = true
             if latestWatchLaterOpVersionByVideo[targetVideoId] == mutationVersion {
-                onWatchLaterChanged?(targetVideoId, target)
+                if let onWatchLaterMutationConfirmed, let accountOpVersion {
+                    accepted = onWatchLaterMutationConfirmed(targetVideoId, target, accountOpVersion)
+                } else {
+                    onWatchLaterChanged?(targetVideoId, target)
+                }
+            } else {
+                accepted = false
             }
             guard videoGeneration == targetVideoGeneration,
                   activeVideoId == targetVideoId,
                   watchLaterMutationVersion == mutationVersion else { return }
             watchLaterConfirmedVersion &+= 1
             hasConfirmedWatchLaterEdit = true
-            isSavedToWatchLater = target
-            actionMessage = target ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
+            if accepted {
+                isSavedToWatchLater = target
+                actionMessage = target ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
+            } else {
+                // A newer account-level confirmation already won. Do not replay this obsolete result.
+                isSavedToWatchLater = watchLaterLookup?(targetVideoId) ?? watchLaterConfirmationDuringEdit ?? previousSaved
+            }
         } catch {
             guard videoGeneration == targetVideoGeneration,
                   activeVideoId == targetVideoId,
                   watchLaterMutationVersion == mutationVersion,
                   isSessionActive?() ?? true else { return }
+            if let accountOpVersion, isWatchLaterIntentObsolete?(targetVideoId, accountOpVersion) == true {
+                isSavedToWatchLater = watchLaterLookup?(targetVideoId) ?? watchLaterConfirmationDuringEdit ?? previousSaved
+                hasConfirmedWatchLaterEdit = true
+                return
+            }
             if let confirmed = watchLaterConfirmationDuringEdit {
                 isSavedToWatchLater = confirmed
                 hasConfirmedWatchLaterEdit = true

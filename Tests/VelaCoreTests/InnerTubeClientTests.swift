@@ -1342,3 +1342,94 @@ struct InnerTubeClientTests {
         #expect(StubInnerTubeURLProtocol.Registry.shared.requests().isEmpty)
     }
 }
+
+extension InnerTubeClientTests {
+    @Test("Like and subscription reject an explicit API error alert in an HTTP 200 response")
+    func mutationErrorAlertMustNotConfirmSuccess() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+        let body = Data(#"{"alerts":[{"alertRenderer":{"type":"ERROR","text":{"simpleText":"Request rejected"}}}]}"#.utf8)
+        StubInnerTubeURLProtocol.Registry.shared.configure { _ in (200, body) }
+        let client = InnerTubeClient(credentials: Self.authCredentials, session: Self.makeStubSession())
+        await #expect(throws: InnerTubeError.self) {
+            try await client.setLikeStatus(videoId: "test-A", liked: true)
+        }
+        await #expect(throws: InnerTubeError.self) {
+            try await client.setSubscription(channelId: "test-C", subscribe: true)
+        }
+        #expect(StubInnerTubeURLProtocol.Registry.shared.requests().count == 2)
+    }
+}
+
+extension InnerTubeClientTests {
+    @Test("Two Watch Later writes for the same video are serialized at the actual client")
+    func sameVideoWatchLaterWritesAreSerialized() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+        let response = Data(#"{"status":"STATUS_SUCCEEDED"}"#.utf8)
+        let first = SendableBox<StubInnerTubeURLProtocol.DeliveryBox?>(nil)
+        let received = SendableBox(0)
+        StubInnerTubeURLProtocol.Registry.shared.configureAsyncBox { request, delivery in
+            if request.url?.path.hasSuffix("/browse/edit_playlist") != true {
+                delivery.deliver(statusCode: 200, data: Data("{}".utf8))
+                return
+            }
+            let number = received.withLock { value in value += 1; return value }
+            if number == 1 {
+                first.withLock { $0 = delivery }
+            } else {
+                delivery.deliver(statusCode: 200, data: response)
+            }
+        }
+        let client = InnerTubeClient(credentials: Self.authCredentials, session: Self.makeStubSession())
+        let earlier = Task { try await client.editWatchLater(videoId: "A", add: false) }
+        for _ in 0..<100 {
+            if first.withLock({ $0 != nil }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let delivery = try #require(first.withLock { $0 })
+        let later = Task { try await client.editWatchLater(videoId: "A", add: true) }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(received.withLock { $0 } == 1)
+        delivery.deliver(statusCode: 200, data: response)
+        try await earlier.value
+        try await later.value
+        #expect(received.withLock { $0 } == 2)
+    }
+}
+
+extension InnerTubeClientTests {
+    @Test("Queued Watch Later writes from an old account do not run after an account switch")
+    func queuedWatchLaterWriteCannotCrossAccountSwitch() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+        let response = Data(#"{"status":"STATUS_SUCCEEDED"}"#.utf8)
+        let first = SendableBox<StubInnerTubeURLProtocol.DeliveryBox?>(nil)
+        let requests = SendableBox(0)
+        StubInnerTubeURLProtocol.Registry.shared.configureAsyncBox { request, delivery in
+            if request.url?.path.hasSuffix("/browse/edit_playlist") != true {
+                delivery.deliver(statusCode: 200, data: Data("{}".utf8))
+                return
+            }
+            let number = requests.withLock { n in n += 1; return n }
+            if number == 1 { first.withLock { $0 = delivery } }
+            else { delivery.deliver(statusCode: 200, data: response) }
+        }
+        let old = AuthCredentials(cookieHeader: "SAPISID=test-A", sapisid: "test-A")
+        let new = AuthCredentials(cookieHeader: "SAPISID=test-B", sapisid: "test-B")
+        let client = InnerTubeClient(credentials: old, session: Self.makeStubSession())
+        let started = Task { try await client.editWatchLater(videoId: "A", add: false) }
+        for _ in 0..<100 {
+            if first.withLock({ $0 != nil }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let delivery = try #require(first.withLock { $0 })
+        let queued = Task { try await client.editWatchLater(videoId: "A", add: true) }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(requests.withLock { $0 } == 1)
+        await client.updateCredentials(new)
+        // Account B has a separate lane, even with the same video ID.
+        try await client.editWatchLater(videoId: "A", add: true)
+        delivery.deliver(statusCode: 200, data: response)
+        _ = try? await started.value
+        await #expect(throws: InnerTubeError.self) { try await queued.value }
+        #expect(requests.withLock { $0 } == 2)
+    }
+}

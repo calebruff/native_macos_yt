@@ -52,8 +52,11 @@ struct VideoGridView: View {
                         systemImage: emptySystemImage,
                         description: Text(emptyDescription)
                     )
+                    if let error = store.paginationErrorMessage {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                    }
                     if store.continuation != nil {
-                        Button("Загрузить ещё") {
+                        Button(store.paginationErrorMessage == nil ? "Загрузить ещё" : "Повторить") {
                             Task { await store.loadMore(using: client) }
                         }
                         .buttonStyle(.bordered)
@@ -126,7 +129,10 @@ struct VideoGridView: View {
                         .controlSize(.small)
                         .padding(.bottom, 24)
                 } else if store.continuation != nil {
-                    Button("Загрузить ещё") {
+                    if let error = store.paginationErrorMessage {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button(store.paginationErrorMessage == nil ? "Загрузить ещё" : "Повторить") {
                         Task { await store.loadMore(using: client) }
                     }
                     .buttonStyle(.bordered)
