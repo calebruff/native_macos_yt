@@ -215,8 +215,11 @@ public final class AppState {
     @ObservationIgnored private var watchLaterMutationVersion: UInt64 = 0
     @ObservationIgnored private var watchLaterIntentSequence: UInt64 = 0
     @ObservationIgnored private var latestAppliedWatchLaterIntentByVideo: [String: UInt64] = [:]
-    @ObservationIgnored private var watchLaterLocalMutations: [String: (version: UInt64, saved: Bool)] = [:]
-    @ObservationIgnored private var watchLaterReadSequence: UInt64 = 0
+    @ObservationIgnored private var watchLaterConfirmations: [String: (version: UInt64, saved: Bool)] = [:]
+    // Reads are ordered when they start. A confirmed user action supersedes
+    // every read already in flight, even one which finishes after the write.
+    @ObservationIgnored private var accountEventSequence: UInt64 = 0
+    @ObservationIgnored private var subscriptionObservations: [String: (version: UInt64, subscribed: Bool)] = [:]
     @ObservationIgnored private var lastAppliedWatchLaterAnyReadSequence: UInt64 = 0
     @ObservationIgnored private var lastAppliedWatchLaterCompleteReadSequence: UInt64 = 0
     @ObservationIgnored private var subscriptionIntentSequence: UInt64 = 0
@@ -240,6 +243,7 @@ public final class AppState {
     @ObservationIgnored private var activeSessionTransitionNamespace: String?
     @ObservationIgnored private var appliedSessionNamespace: String?
     @ObservationIgnored private var watchLaterFeedNeedsRefresh = false
+    @ObservationIgnored private var latestConfirmedLikeByVideo: [String: UInt64] = [:]
     @ObservationIgnored private var videoTabAccessTick: UInt64 = 0
     @ObservationIgnored private var videoTabLastAccessedTick: [UUID: UInt64] = [:]
     @ObservationIgnored private var searchHistorySaveTask: Task<Void, Never>?
@@ -571,6 +575,7 @@ public final class AppState {
         channelsSaveTask?.cancel()
         channelsSaveTask = nil
         subscriptionLocalMutations.removeAll()
+        subscriptionObservations.removeAll()
         latestAppliedSubscriptionIntentByChannel.removeAll()
         subscribedChannels = cachedChannels ?? []
 
@@ -626,7 +631,7 @@ public final class AppState {
         watchLaterSaveTask = nil
         pendingWatchLaterDiskMergeNamespace = nil
         watchLaterRemovedBeforeMergeIDs.removeAll()
-        watchLaterLocalMutations.removeAll()
+        watchLaterConfirmations.removeAll()
         watchLaterVideoIDs = cachedWatchLater ?? []
         watchLaterOwnerNamespace = namespace
     }
@@ -719,10 +724,8 @@ public final class AppState {
         let requestID = sidebarMetadataRequestID
         playlistsStateWriteVersion &+= 1
         let playlistsWriteVersion = playlistsStateWriteVersion
-        watchLaterReadSequence &+= 1
-        let watchLaterReadTicket = watchLaterReadSequence
+        let sidebarRead = nextAccountEvent()
         guard let namespace = currentCacheNamespace else { return }
-        let watchLaterMutationVersionAtStart = watchLaterMutationVersion
         let subscriptionMutationVersionAtStart = subscriptionMutationVersion
         isLoadingSidebarMetadata = true
 
@@ -758,6 +761,10 @@ public final class AppState {
                 newerThan: subscriptionMutationVersionAtStart
             )
             subscribedChannels = reconciledChannels
+            // An incomplete list only establishes positive membership.
+            for channel in channels {
+                recordSubscriptionObservation(channel.id, subscribed: true, version: sidebarRead)
+            }
             persistSubscribedChannels(reconciledChannels, namespace: namespace)
         }
         guard !isSigningOut,
@@ -788,7 +795,7 @@ public final class AppState {
               auth.isAuthenticated,
               currentCacheNamespace == namespace else { return }
 
-        if let watchLaterPage, watchLaterReadTicket >= lastAppliedWatchLaterAnyReadSequence {
+        if let watchLaterPage, sidebarRead >= lastAppliedWatchLaterAnyReadSequence {
             let isCompleteWatchLaterPage = (watchLaterPage.continuation == nil)
             let loadedIDs = Set(watchLaterPage.items.map(\.id))
             var mergedOwner = watchLaterOwnerNamespace
@@ -818,15 +825,15 @@ public final class AppState {
                     mergedOwner = namespace
                 }
             }
-            if watchLaterReadTicket >= lastAppliedWatchLaterAnyReadSequence {
-                lastAppliedWatchLaterAnyReadSequence = watchLaterReadTicket
+            if sidebarRead >= lastAppliedWatchLaterAnyReadSequence {
+                lastAppliedWatchLaterAnyReadSequence = sidebarRead
                 if isCompleteWatchLaterPage {
                     lastAppliedWatchLaterCompleteReadSequence = max(
                         lastAppliedWatchLaterCompleteReadSequence,
-                        watchLaterReadTicket
+                        sidebarRead
                     )
                 }
-                for (videoId, mutation) in watchLaterLocalMutations where mutation.version > watchLaterMutationVersionAtStart {
+                for (videoId, mutation) in watchLaterConfirmations where mutation.version > sidebarRead {
                     if mutation.saved {
                         mergedIDs.insert(videoId)
                     } else {
@@ -837,20 +844,23 @@ public final class AppState {
                 watchLaterOwnerNamespace = mergedOwner
                 shouldClearDiskMerge = true
                 let authoritativeWatchLaterIDs = mergedIDs
+                if !isCompleteWatchLaterPage {
+                    discardSupersededRemovals(in: loadedIDs, readVersion: sidebarRead)
+                }
                 if isCompleteWatchLaterPage {
                     feedStores[.watchLater]?.receiveCompleteWatchLaterPage(
                         watchLaterPage.items,
-                        readVersion: watchLaterReadTicket,
-                        externalVersionAtStart: watchLaterMutationVersionAtStart,
+                        readVersion: sidebarRead,
+                        externalVersionAtStart: sidebarRead,
                         isVisible: activeVideoTabID == nil && navigationPath.isEmpty && activeFeedSource == .watchLater
                     )
                     for store in watchStoresByTabID.values {
-                        let localVersion = watchLaterLocalMutations[store.activeVideoId]?.version ?? 0
-                        if localVersion <= watchLaterMutationVersionAtStart {
+                        let localVersion = watchLaterConfirmations[store.activeVideoId]?.version ?? 0
+                        if localVersion <= sidebarRead {
                             store.syncExternalWatchLaterState(
                                 for: store.activeVideoId,
                                 saved: authoritativeWatchLaterIDs.contains(store.activeVideoId),
-                                readVersion: watchLaterReadTicket
+                                readVersion: sidebarRead
                             )
                         }
                     }
@@ -858,9 +868,9 @@ public final class AppState {
                     for store in watchStoresByTabID.values {
                         let videoId = store.activeVideoId
                         guard loadedIDs.contains(videoId) else { continue }
-                        let localVersion = watchLaterLocalMutations[videoId]?.version ?? 0
-                        if localVersion <= watchLaterMutationVersionAtStart {
-                            store.syncExternalWatchLaterState(for: videoId, saved: true, readVersion: watchLaterReadTicket)
+                        let localVersion = watchLaterConfirmations[videoId]?.version ?? 0
+                        if localVersion <= sidebarRead {
+                            store.syncExternalWatchLaterState(for: videoId, saved: true, readVersion: sidebarRead)
                         }
                     }
                 }
@@ -873,10 +883,8 @@ public final class AppState {
                 await snapshotCache.save(watchLaterVideoIDs, key: "watch_later_ids", namespace: namespace)
                 if generation == sessionGeneration,
                    currentCacheNamespace == namespace,
-                   watchLaterLocalMutations.count > 256,
-                   watchLaterMutationVersion > 128 {
-                    let cutoff = watchLaterMutationVersion - 128
-                    watchLaterLocalMutations = watchLaterLocalMutations.filter { $0.value.version >= cutoff }
+                   isCompleteWatchLaterPage {
+                    watchLaterConfirmations = watchLaterConfirmations.filter { $0.value.version > sidebarRead }
                 }
             }
         }
@@ -1222,8 +1230,7 @@ public final class AppState {
                       self.currentCacheNamespace == expectedNamespace else {
                     return 0
                 }
-                self.watchLaterReadSequence &+= 1
-                return self.watchLaterReadSequence
+                return self.nextAccountEvent()
             }
             externalVersionProvider = { [weak self] in
                 guard let self,
@@ -1234,7 +1241,7 @@ public final class AppState {
                       self.currentCacheNamespace == expectedNamespace else {
                     return 0
                 }
-                return self.watchLaterMutationVersion
+                return self.accountEventSequence
             }
             externalItemFilter = { [weak self] candidateItems, startVersion in
                 guard let self,
@@ -1246,7 +1253,7 @@ public final class AppState {
                     return candidateItems
                 }
                 return candidateItems.filter { item in
-                    if let mutation = self.watchLaterLocalMutations[item.id],
+                    if let mutation = self.watchLaterConfirmations[item.id],
                        mutation.version > startVersion,
                        !mutation.saved {
                         return false
@@ -1297,7 +1304,7 @@ public final class AppState {
                         self.watchLaterRemovedBeforeMergeIDs.subtract(loadedIDs)
                     }
                 }
-                for (videoId, mutation) in self.watchLaterLocalMutations where mutation.version > outcome.externalVersionAtStart {
+                for (videoId, mutation) in self.watchLaterConfirmations where mutation.version > outcome.externalVersionAtStart {
                     if mutation.saved {
                         self.watchLaterVideoIDs.insert(videoId)
                     } else {
@@ -1307,7 +1314,7 @@ public final class AppState {
                 let syncedIDs = self.watchLaterVideoIDs
                 if canReplaceCompletely {
                     for store in self.watchStoresByTabID.values {
-                        let localVersion = self.watchLaterLocalMutations[store.activeVideoId]?.version ?? 0
+                        let localVersion = self.watchLaterConfirmations[store.activeVideoId]?.version ?? 0
                         if localVersion <= outcome.externalVersionAtStart {
                             store.syncExternalWatchLaterState(
                                 for: store.activeVideoId,
@@ -1320,11 +1327,18 @@ public final class AppState {
                     for store in self.watchStoresByTabID.values {
                         let videoId = store.activeVideoId
                         guard loadedIDs.contains(videoId) else { continue }
-                        let localVersion = self.watchLaterLocalMutations[videoId]?.version ?? 0
+                        let localVersion = self.watchLaterConfirmations[videoId]?.version ?? 0
                         if localVersion <= outcome.externalVersionAtStart {
                             store.syncExternalWatchLaterState(for: videoId, saved: true, readVersion: outcome.readVersionAtStart)
                         }
                     }
+                }
+                if canReplaceCompletely {
+                    self.watchLaterConfirmations = self.watchLaterConfirmations.filter {
+                        $0.value.version > outcome.readVersionAtStart
+                    }
+                } else {
+                    self.discardSupersededRemovals(in: loadedIDs, readVersion: outcome.readVersionAtStart)
                 }
                 self.persistWatchLaterIDs(
                     namespace: expectedNamespace,
@@ -1458,8 +1472,10 @@ public final class AppState {
             }
         } else if let source = activeFeedSource,
                   let existing = feedStores[source],
-                  (isReselectingCurrent || existing.isStale(maxAge: 60) || (source == .watchLater && watchLaterFeedNeedsRefresh)) {
-            let forceRefresh = isReselectingCurrent || (source == .watchLater && watchLaterFeedNeedsRefresh)
+                  (isReselectingCurrent || existing.isStale(maxAge: 60) || existing.needsRefreshAfterInsertion
+                    || (source == .watchLater && watchLaterFeedNeedsRefresh)) {
+            let forceRefresh = isReselectingCurrent || existing.needsRefreshAfterInsertion
+                || (source == .watchLater && watchLaterFeedNeedsRefresh)
             let watchLaterMutationVersionAtStart = watchLaterMutationVersion
             let expectedNamespace = currentCacheNamespace
             destinationRefreshTask = Task { [weak self] in
@@ -1516,17 +1532,16 @@ public final class AppState {
     public func selectBrowseTab() {
         captureActivePlayerSession()
         activeVideoTabID = nil
-        refreshWatchLaterFeedIfNeededOnBrowseView()
+        refreshLibraryFeedIfNeededOnBrowseView()
     }
 
-    private func refreshWatchLaterFeedIfNeededOnBrowseView() {
+    private func refreshLibraryFeedIfNeededOnBrowseView() {
         guard !isSigningOut,
               auth.isAuthenticated,
               activeVideoTabID == nil,
               navigationPath.isEmpty,
-              activeFeedSource == .watchLater,
-              watchLaterFeedNeedsRefresh,
-              let watchLaterStore = feedStores[.watchLater] else {
+              let source = activeFeedSource, let feed = feedStores[source],
+              (source == .watchLater && watchLaterFeedNeedsRefresh) || feed.needsRefreshAfterInsertion else {
             return
         }
         let generation = sessionGeneration
@@ -1537,8 +1552,8 @@ public final class AppState {
             guard let self, self.sessionGeneration == generation else { return }
             await self.syncSessionCookiesIfNeeded()
             guard !self.isSigningOut, self.sessionGeneration == generation, !Task.isCancelled else { return }
-            let succeeded = await watchLaterStore.performRefresh(using: self.innerTube, force: true)
-            guard succeeded,
+            let succeeded = await feed.performRefresh(using: self.innerTube, force: true)
+            guard source == .watchLater, succeeded,
                   !self.isSigningOut,
                   self.sessionGeneration == generation,
                   self.currentCacheNamespace == expectedNamespace,
@@ -1638,7 +1653,7 @@ public final class AppState {
         if wasActiveTab {
             if openVideoTabs.isEmpty {
                 activeVideoTabID = nil
-                refreshWatchLaterFeedIfNeededOnBrowseView()
+                refreshLibraryFeedIfNeededOnBrowseView()
             } else {
                 let nextIndex = min(index, openVideoTabs.count - 1)
                 selectVideoTab(openVideoTabs[nextIndex].id, autoStartIfIdle: false)
@@ -1661,7 +1676,7 @@ public final class AppState {
         pictureInPictureTabID = nil
         pictureInPictureRoute = nil
         playerEngine.stop()
-        refreshWatchLaterFeedIfNeededOnBrowseView()
+        refreshLibraryFeedIfNeededOnBrowseView()
     }
 
     public func selectNextTab() {
@@ -1718,7 +1733,7 @@ public final class AppState {
         captureActivePlayerSession()
         activeVideoTabID = nil
         navigationPath.removeAll()
-        refreshWatchLaterFeedIfNeededOnBrowseView()
+        refreshLibraryFeedIfNeededOnBrowseView()
     }
 
     public func togglePictureInPicture() {
@@ -1826,16 +1841,26 @@ public final class AppState {
         }
         let created = makeWatchStore(for: tab.video)
         let tabID = tab.id
-        created.playlistReadVersion = { [weak self] in self?.watchLaterReadSequence ?? 0 }
-        created.onWatchLaterDetails = { [weak self, weak created] videoId, saved in
+        created.onWatchLaterDetails = { [weak self, weak created] videoId, saved, readVersion in
             guard let self, let created, self.watchStoresByTabID[tabID] === created,
-                  self.auth.isAuthenticated else { return }
-            // Protect even an unchanged state from older in-flight playlist pages.
+                  self.auth.isAuthenticated,
+                  readVersion >= self.lastAppliedWatchLaterCompleteReadSequence,
+                  readVersion >= (self.watchLaterConfirmations[videoId]?.version ?? 0) else { return }
+            // Protect unchanged answers from older pages without promoting a
+            // read to a new user action at completion time.
             if self.isVideoInWatchLater(videoId) == saved {
-                self.recordWatchLaterConfirmation(videoId: videoId, saved: saved)
+                self.watchLaterConfirmations[videoId] = (readVersion, saved)
             } else {
-                self.updateWatchLaterStatus(videoId: videoId, saved: saved)
+                self.applyWatchLaterStatus(videoId: videoId, saved: saved, readVersion: readVersion)
             }
+        }
+        created.onSubscriptionDetails = { [weak self, weak created] channelId, subscribed, version in
+            guard let self, let created, self.watchStoresByTabID[tabID] === created,
+                  self.auth.isAuthenticated else { return subscribed }
+            if let subscribed {
+                self.recordSubscriptionObservation(channelId, subscribed: subscribed, version: version)
+            }
+            return self.subscriptionObservations[channelId]?.subscribed
         }
         watchStoresByTabID[tab.id] = created
         return created
@@ -2178,7 +2203,7 @@ public final class AppState {
     public func makeWatchStore(for video: VideoItem) -> WatchStore {
         let generation = sessionGeneration
         let expectedNamespace = currentCacheNamespace
-        return WatchStore(
+        let store = WatchStore(
             video: video,
             initialSavedToWatchLater: isVideoInWatchLater(video.id),
             watchLaterLookup: { [weak self] videoId in
@@ -2255,12 +2280,48 @@ public final class AppState {
             subscriptionLookup: { [weak self] channelId in
                 guard let self, !self.isSigningOut, self.sessionGeneration == generation,
                       self.currentCacheNamespace == expectedNamespace else { return nil }
-                // The sidebar already merges newer local mutations. Positive membership is evidence
-                // newer than an older unsubscribe; absence in an incomplete list is not.
+                if let observed = self.subscriptionObservations[channelId] { return observed.subscribed }
                 if self.subscribedChannels.contains(where: { $0.id == channelId }) { return true }
                 return self.subscriptionLocalMutations[channelId]?.subscribed
             }
         )
+        store.nextAccountEvent = { [weak self] in self?.nextAccountEvent() ?? 0 }
+        store.onLikeConfirmed = { [weak self] videoId, liked, intent in
+            guard let self, self.sessionGeneration == generation, self.currentCacheNamespace == expectedNamespace,
+                  intent > self.latestConfirmedLikeByVideo[videoId, default: 0] else { return }
+            self.latestConfirmedLikeByVideo[videoId] = intent
+            guard let feed = self.feedStores[.liked] else { return }
+            if liked {
+                feed.expectInsertion(id: videoId)
+                if self.activeFeedSource == .liked { self.refreshLibraryFeedIfNeededOnBrowseView() }
+            } else {
+                feed.removeVideo(id: videoId)
+            }
+        }
+        return store
+    }
+
+    private func nextAccountEvent() -> UInt64 {
+        accountEventSequence &+= 1
+        return accountEventSequence
+    }
+
+    private func recordSubscriptionObservation(_ channelId: String, subscribed: Bool, version: UInt64) {
+        guard version > (subscriptionObservations[channelId]?.version ?? 0) else { return }
+        subscriptionObservations[channelId] = (version, subscribed)
+        for store in watchStoresByTabID.values {
+            store.observeSubscription(for: channelId, subscribed: subscribed)
+        }
+    }
+
+    // A newer partial list confirms the IDs it contains. An older traversal
+    // must not replay a removal that this positive observation superseded.
+    private func discardSupersededRemovals(in ids: Set<String>, readVersion: UInt64) {
+        for id in ids {
+            if let prior = watchLaterConfirmations[id], !prior.saved, prior.version < readVersion {
+                watchLaterConfirmations.removeValue(forKey: id)
+            }
+        }
     }
 
     public func isVideoInWatchLater(_ videoId: String) -> Bool {
@@ -2295,36 +2356,28 @@ public final class AppState {
         return true
     }
 
-    private func recordWatchLaterConfirmation(videoId: String, saved: Bool) {
-        watchLaterMutationVersion &+= 1
-        watchLaterLocalMutations[videoId] = (version: watchLaterMutationVersion, saved: saved)
-    }
-
     public func updateWatchLaterStatus(
         videoId: String,
         saved: Bool,
         expectedSessionGeneration: UInt64? = nil,
         expectedCacheNamespace: String? = nil
     ) {
-        guard !isSigningOut,
-              auth.isAuthenticated,
-              let activeNamespace = currentCacheNamespace else {
-            return
-        }
-        if let expectedSessionGeneration, expectedSessionGeneration != sessionGeneration {
-            return
-        }
-        if let expectedCacheNamespace, expectedCacheNamespace != activeNamespace {
-            return
-        }
+        if let expectedSessionGeneration, expectedSessionGeneration != sessionGeneration { return }
+        if let expectedCacheNamespace, expectedCacheNamespace != currentCacheNamespace { return }
+        applyWatchLaterStatus(videoId: videoId, saved: saved, readVersion: nil)
+    }
+
+    private func applyWatchLaterStatus(videoId: String, saved: Bool, readVersion: UInt64?) {
+        guard !isSigningOut, auth.isAuthenticated, let activeNamespace = currentCacheNamespace else { return }
         let ownerChanged = watchLaterOwnerNamespace != activeNamespace
         if ownerChanged {
             watchLaterVideoIDs.removeAll()
             watchLaterOwnerNamespace = activeNamespace
             watchLaterRemovedBeforeMergeIDs.removeAll()
-            watchLaterLocalMutations.removeAll()
+            watchLaterConfirmations.removeAll()
         }
-        recordWatchLaterConfirmation(videoId: videoId, saved: saved)
+        watchLaterMutationVersion &+= 1
+        watchLaterConfirmations[videoId] = (readVersion ?? nextAccountEvent(), saved)
         if saved {
             watchLaterVideoIDs.insert(videoId)
             if ownerChanged || pendingWatchLaterDiskMergeNamespace == activeNamespace {
@@ -2338,14 +2391,16 @@ public final class AppState {
         }
         persistWatchLaterIDs(namespace: activeNamespace, mergeDiskCache: ownerChanged)
         for store in watchStoresByTabID.values {
-            store.syncExternalWatchLaterState(for: videoId, saved: saved)
+            store.syncExternalWatchLaterState(for: videoId, saved: saved, readVersion: readVersion)
         }
         if saved {
             feedStores[.watchLater]?.clearRemovedVideo(id: videoId)
             watchLaterFeedNeedsRefresh = true
-            refreshWatchLaterFeedIfNeededOnBrowseView()
+            refreshLibraryFeedIfNeededOnBrowseView()
         } else {
-            feedStores[.watchLater]?.removeVideo(id: videoId)
+            // The external filter already compares this removal with the
+            // original playlist read, including later continuation pages.
+            feedStores[.watchLater]?.discardVideo(id: videoId)
         }
     }
 
@@ -2380,6 +2435,7 @@ public final class AppState {
             appliedIntentVersion = subscriptionIntentSequence
         }
         latestAppliedSubscriptionIntentByChannel[channelId] = appliedIntentVersion
+        subscriptionObservations[channelId] = (nextAccountEvent(), subscribed)
 
         subscriptionMutationVersion &+= 1
         var summary: ChannelSummary?
@@ -2679,6 +2735,7 @@ public final class AppState {
         videoTabAccessTick = 0
         videoTabLastAccessedTick.removeAll()
         watchLaterFeedNeedsRefresh = false
+        latestConfirmedLikeByVideo.removeAll()
         activeVideoTabID = nil
         activePlayerTabID = nil
         pictureInPictureTabID = nil
@@ -2701,9 +2758,10 @@ public final class AppState {
         watchLaterOwnerNamespace = nil
         pendingWatchLaterDiskMergeNamespace = nil
         watchLaterRemovedBeforeMergeIDs.removeAll()
-        watchLaterLocalMutations.removeAll()
+        watchLaterConfirmations.removeAll()
         latestAppliedWatchLaterIntentByVideo.removeAll()
         subscriptionLocalMutations.removeAll()
+        subscriptionObservations.removeAll()
         latestAppliedSubscriptionIntentByChannel.removeAll()
         syncAdBlockStateFromAccountContext()
     }
@@ -2713,9 +2771,9 @@ public final class AppState {
         sidebarMetadataRequestID &+= 1
         playlistRefreshRequestID &+= 1
         playlistsStateWriteVersion &+= 1
-        watchLaterReadSequence &+= 1
-        lastAppliedWatchLaterAnyReadSequence = watchLaterReadSequence
-        lastAppliedWatchLaterCompleteReadSequence = watchLaterReadSequence
+        accountEventSequence &+= 1
+        lastAppliedWatchLaterAnyReadSequence = accountEventSequence
+        lastAppliedWatchLaterCompleteReadSequence = accountEventSequence
         watchLaterIntentSequence &+= 1
         latestAppliedWatchLaterIntentByVideo.removeAll()
         subscriptionIntentSequence &+= 1

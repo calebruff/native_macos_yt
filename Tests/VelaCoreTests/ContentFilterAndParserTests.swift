@@ -1441,3 +1441,46 @@ struct ContentFilterAndParserTests {
         #expect(page.continuation == nil)
     }
 }
+
+extension ContentFilterAndParserTests {
+    @Test(arguments: ["null", #"{"contents":null}"#, #"{"contents":{}}"#, "{}"])
+    func malformedPlaylistContainerInsideSelectedTabIsRejected(list: String) {
+        let data = Data(#"""
+        {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"selected":true,
+          "content":{"sectionListRenderer":{"contents":[{"playlistVideoListRenderer":\#(list)}]}}
+        }}]}}}
+        """#.utf8)
+        #expect(throws: InnerTubeError.self) { try InnerTubeParsers.parseFeed(data: data, allowShelfSections: true) }
+    }
+
+    @Test func blankCommentPointerAllowsValidFallbackWithoutChangingToken() throws {
+        let data = Data(#"""
+        {"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[
+          {"itemSectionRenderer":{"sectionIdentifier":"comment-item-section","contents":[
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":" "}}}}
+          ]}}
+        ]}}}},"engagementPanels":[{"engagementPanelSectionListRenderer":{
+          "panelIdentifier":"engagement-panel-comments-section","contents":[
+            {"continuationCommand":{"token":"\n"}},{"continuationCommand":{"token":" next "}}
+          ]}}]}
+        """#.utf8)
+        let details = try InnerTubeParsers.parseWatchDetails(videoId: "A", data: data)
+        #expect(details.commentsContinuation == " next " && details.hasKnownCommentsAvailability)
+    }
+
+    @Test func foreignWatchLaterKeyDoesNotHideMatchingVideoID() throws {
+        let data = Data(#"""
+        {"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[
+          {"videoPrimaryInfoRenderer":{"title":{"simpleText":"A"},"videoActions":{"menuRenderer":{"topLevelButtons":[
+            {"toggleButtonRenderer":{"watchLaterStatusEntityKey":"other",
+             "defaultServiceEndpoint":{"playlistEditEndpoint":{"playlistId":"WL","actions":[{"addedVideoId":"B"}]}}}}
+          ]}}}}
+        ]}}}},"frameworkUpdates":{"entityBatchUpdate":{"mutations":[
+          {"entityKey":"current","payload":{"watchLaterStatusEntity":{"videoId":"A","isSaved":true}}},
+          {"entityKey":"other","payload":{"watchLaterStatusEntity":{"isSaved":false}}}
+        ]}}}
+        """#.utf8)
+        let details = try InnerTubeParsers.parseWatchDetails(videoId: "A", data: data)
+        #expect(details.isSavedToWatchLater == true)
+    }
+}

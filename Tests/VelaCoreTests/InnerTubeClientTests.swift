@@ -1433,3 +1433,94 @@ extension InnerTubeClientTests {
         #expect(requests.withLock { $0 } == 2)
     }
 }
+
+extension InnerTubeClientTests {
+    @Test func subscriptionWritesFollowIntentOrder() async throws {
+        try await checkWriteOrder(subscription: true)
+    }
+
+    @Test func likeWritesFollowIntentOrder() async throws {
+        try await checkWriteOrder(subscription: false)
+    }
+
+    private func checkWriteOrder(subscription: Bool) async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+        let held = SendableBox<StubInnerTubeURLProtocol.DeliveryBox?>(nil)
+        let applied = SendableBox<[Bool]>([])
+        let response = Data(#"{"status":"STATUS_SUCCEEDED"}"#.utf8)
+        let enablePath = subscription ? "/subscription/subscribe" : "/like/like"
+        let disablePath = subscription ? "/subscription/unsubscribe" : "/like/removelike"
+        StubInnerTubeURLProtocol.Registry.shared.configureAsyncBox { request, delivery in
+            if request.url?.path.hasSuffix(enablePath) == true {
+                held.withLock { $0 = delivery }
+                return
+            }
+            if request.url?.path.hasSuffix(disablePath) == true {
+                // The simulated service applies this write as soon as it arrives.
+                applied.withLock { $0.append(false) }
+            }
+            delivery.deliver(statusCode: 200, data: response)
+        }
+        let client = InnerTubeClient(credentials: Self.authCredentials, session: Self.makeStubSession())
+        @Sendable func send(_ value: Bool) async throws {
+            if subscription {
+                try await client.setSubscription(channelId: "C", subscribe: value)
+            } else {
+                try await client.setLikeStatus(videoId: "A", liked: value)
+            }
+        }
+        let first = Task { try await send(true) }
+        for _ in 0..<200 {
+            if held.withLock({ $0 != nil }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let pending = try #require(held.withLock { $0 })
+        let second = Task { try await send(false) }
+        // Bound the wait also in a corrected client that serializes both calls.
+        for _ in 0..<60 {
+            if applied.withLock({ !$0.isEmpty }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        applied.withLock { $0.append(true) }
+        pending.deliver(statusCode: 200, data: response)
+        try await first.value
+        try await second.value
+        let serverWrites = applied.withLock { $0 }
+        #expect(serverWrites == [true, false])
+    }
+
+    @Test func failedLikeDoesNotBlockNextWriteOrUnrelatedSubscription() async throws {
+        defer { StubInnerTubeURLProtocol.Registry.shared.clear() }
+        let held = SendableBox<StubInnerTubeURLProtocol.DeliveryBox?>(nil)
+        let sent = SendableBox<[String]>([])
+        StubInnerTubeURLProtocol.Registry.shared.configureAsyncBox { request, delivery in
+            let name = request.url?.lastPathComponent ?? ""
+            sent.withLock { $0.append(name) }
+            if name == "like" {
+                held.withLock { $0 = delivery }
+            } else {
+                delivery.deliver(statusCode: 200, data: Data("{}".utf8))
+            }
+        }
+        let client = InnerTubeClient(credentials: Self.authCredentials, session: Self.makeStubSession())
+        let first = Task { try await client.setLikeStatus(videoId: "A", liked: true) }
+        for _ in 0..<200 {
+            if held.withLock({ $0 != nil }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let pending = try #require(held.withLock { $0 })
+        let second = Task { try await client.setLikeStatus(videoId: "A", liked: false) }
+        let independent = Task { try await client.setSubscription(channelId: "A", subscribe: true) }
+        for _ in 0..<200 {
+            if sent.withLock({ $0.contains("subscribe") }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let before = sent.withLock { $0 }
+        pending.deliver(statusCode: 500, data: Data("{}".utf8))
+        await #expect(throws: InnerTubeError.self) { try await first.value }
+        try await second.value
+        try await independent.value
+        #expect(before == ["like", "subscribe"])
+        #expect(sent.withLock { $0 } == ["like", "subscribe", "removelike"])
+    }
+}

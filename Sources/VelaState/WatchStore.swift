@@ -26,6 +26,13 @@ public final class WatchStore {
     public private(set) var isLoadingMoreComments = false
     public private(set) var commentsError: String?
 
+    private struct CommentCursor {
+        var next: String?
+        var seen: Set<String> = []
+        var error: String?
+    }
+
+    private var replyCursors: [String: CommentCursor] = [:]
     public private(set) var expandedReplies: [String: [CommentItem]] = [:]
     public private(set) var loadingRepliesFor: Set<String> = []
 
@@ -35,9 +42,11 @@ public final class WatchStore {
 
     private let watchLaterLookup: (@MainActor (String) -> Bool)?
     private let onWatchLaterChanged: (@MainActor (String, Bool) -> Void)?
-    @ObservationIgnored var playlistReadVersion: (@MainActor () -> UInt64)?
-    @ObservationIgnored var onWatchLaterDetails: (@MainActor (String, Bool) -> Void)?
-    @ObservationIgnored private var playlistReadAtDetailsStart: UInt64 = 0
+    @ObservationIgnored var nextAccountEvent: (@MainActor () -> UInt64)?
+    @ObservationIgnored var onLikeConfirmed: (@MainActor (String, Bool, UInt64) -> Void)?
+    @ObservationIgnored var onWatchLaterDetails: (@MainActor (String, Bool, UInt64) -> Void)?
+    @ObservationIgnored var onSubscriptionDetails: (@MainActor (String, Bool?, UInt64) -> Bool?)?
+    @ObservationIgnored private var detailsReadVersion: UInt64 = 0
     private let onSubscriptionChanged: (@MainActor (String, Bool) -> Void)?
     private let isSessionActive: (@MainActor () -> Bool)?
     private let expectedSessionNamespace: String?
@@ -146,7 +155,7 @@ public final class WatchStore {
         }
         // An older playlist can provide a fallback while details are loading,
         // but must not invalidate a newer explicit answer for this video.
-        if isLoadingDetails, let readVersion, readVersion <= playlistReadAtDetailsStart {
+        if isLoadingDetails, let readVersion, readVersion < detailsReadVersion {
             isSavedToWatchLater = saved
             return
         }
@@ -155,6 +164,12 @@ public final class WatchStore {
         latestWatchLaterOpVersionByVideo[videoId] = watchLaterMutationVersion
         hasConfirmedWatchLaterEdit = true
         isSavedToWatchLater = saved
+    }
+
+    func observeSubscription(for channelId: String, subscribed: Bool) {
+        guard activeChannelId == channelId else { return }
+        confirmedSubscribed = subscribed
+        if pendingSubscriptions.isEmpty { isSubscribed = subscribed }
     }
 
     public func syncExternalSubscriptionState(
@@ -235,6 +250,7 @@ public final class WatchStore {
         isLoadingMoreComments = false
         commentsError = nil
         expandedReplies = [:]
+        replyCursors = [:]
         loadingRepliesFor = []
     }
 
@@ -273,7 +289,7 @@ public final class WatchStore {
         let hadPendingWatchLaterAtStart = isUpdatingWatchLater
         let startWatchLaterVersion = watchLaterMutationVersion
         let startWatchLaterConfirmedVersion = watchLaterConfirmedVersion
-        playlistReadAtDetailsStart = playlistReadVersion?() ?? 0
+        detailsReadVersion = nextAccountEvent?() ?? 0
         isLoadingDetails = true
         detailsError = nil
         defer {
@@ -295,6 +311,8 @@ public final class WatchStore {
                   || loaded.channelId != nil || !loaded.chapters.isEmpty || loaded.commentsContinuation != nil else {
                 throw InnerTubeError.invalidResponse
             }
+            let previousChannel = activeChannelId
+            let hadDetails = details != nil
             details = loaded.preservingOmittedPresentation(from: details)
             lastDetailsConfirmedCommentsAvailability = loaded.hasKnownCommentsAvailability
             if !loaded.title.isEmpty {
@@ -329,8 +347,11 @@ public final class WatchStore {
                    let confirmation = subscriptionConfirmations[channelId],
                    confirmation.version > (confirmationsAtStart[channelId]?.version ?? 0) {
                     subscribed = confirmation.subscribed
-                } else if subscribed == nil, let channelId = activeChannelId {
-                    subscribed = subscriptionLookup?(channelId) ?? subscriptionConfirmations[channelId]?.subscribed
+                } else if let channelId = activeChannelId {
+                    subscribed = onSubscriptionDetails?(channelId, subscribed, detailsReadVersion) ?? subscribed
+                    if subscribed == nil, !hadDetails || previousChannel != channelId {
+                        subscribed = subscriptionLookup?(channelId) ?? subscriptionConfirmations[channelId]?.subscribed
+                    }
                 }
                 if let subscribed {
                     confirmedSubscribed = subscribed
@@ -346,7 +367,7 @@ public final class WatchStore {
                     isSavedToWatchLater = parsedSaved
                     hasConfirmedWatchLaterEdit = false
                     if loaded.videoId == targetVideoId {
-                        onWatchLaterDetails?(targetVideoId, parsedSaved)
+                        onWatchLaterDetails?(targetVideoId, parsedSaved, detailsReadVersion)
                     }
                 } else if let lookupSaved = watchLaterLookup?(targetVideoId) {
                     isSavedToWatchLater = lookupSaved
@@ -396,12 +417,16 @@ public final class WatchStore {
         isLoadingMoreComments = false
         hasTriggeredCommentsLoad = false
         loadedCommentTokens.removeAll()
-        comments = []
         commentsError = nil
-        expandedReplies = [:]
         loadingRepliesFor = []
 
-        if shouldReloadComments, commentsContinuation != nil {
+        if commentsContinuation == nil {
+            // Explicitly empty or disabled. Otherwise keep showing the previous
+            // threads until the replacement page has arrived successfully.
+            comments = []
+            expandedReplies = [:]
+            replyCursors = [:]
+        } else if shouldReloadComments {
             await loadInitialCommentsIfNeeded(using: client)
         }
     }
@@ -412,87 +437,99 @@ public final class WatchStore {
     }
 
     public func loadMoreComments(using client: any InnerTubeService) async {
-        guard var token = commentsContinuation, !isLoadingMoreComments, !isLoadingComments else { return }
-        let targetVideoGeneration = videoGeneration
-        let targetCommentsGeneration = commentsGeneration
-        isLoadingComments = !hasTriggeredCommentsLoad
-        isLoadingMoreComments = hasTriggeredCommentsLoad
+        guard let token = commentsContinuation, !isLoadingMoreComments, !isLoadingComments else { return }
+        let generation = commentsGeneration
+        let replacing = !hasTriggeredCommentsLoad
+        isLoadingComments = replacing
+        isLoadingMoreComments = !replacing
         commentsError = nil
         defer {
-            if commentsGeneration == targetCommentsGeneration, videoGeneration == targetVideoGeneration {
+            if commentsGeneration == generation {
                 isLoadingComments = false
                 isLoadingMoreComments = false
             }
         }
 
-        // Empty pages can contain only a header and a continuation. Bound the
-        // automatic walk and keep a manual next-page action after the limit.
-        let pageLimit = 5
-        for pageNumber in 1...pageLimit {
+        let cursor = CommentCursor(next: token, seen: loadedCommentTokens)
+        guard let batch = await fetchCommentBatch(cursor, existing: replacing ? [] : comments,
+                                                  generation: generation, using: client),
+              generation == commentsGeneration, isSessionActive?() ?? true else { return }
+        // Publish a new cursor only once. The view task is keyed by this token.
+        loadedCommentTokens = batch.cursor.seen
+        commentsContinuation = batch.cursor.next
+        commentsError = batch.cursor.error
+        guard commentsError == nil else { return }
+        if replacing {
+            comments = batch.items
+            expandedReplies = [:]
+            replyCursors = [:]
+        } else {
+            comments.append(contentsOf: batch.items)
+        }
+        hasTriggeredCommentsLoad = true
+    }
+
+    // Both top-level comments and replies may have header-only pages.
+    // Stop on cycles, keep the failed token, and bound automatic traversal.
+    private func fetchCommentBatch(
+        _ initial: CommentCursor,
+        existing: [CommentItem],
+        generation: UInt64,
+        using client: any InnerTubeService
+    ) async -> (items: [CommentItem], cursor: CommentCursor)? {
+        var cursor = initial
+        cursor.error = nil
+        var ids = Set(existing.map(\.id))
+        for _ in 0..<5 {
+            guard let token = cursor.next else { break }
             do {
                 let page = try await client.fetchComments(continuation: token)
-                guard commentsGeneration == targetCommentsGeneration,
-                      videoGeneration == targetVideoGeneration,
-                      isSessionActive?() ?? true else { return }
-                hasTriggeredCommentsLoad = true
-                loadedCommentTokens.insert(token)
-                let next = page.continuation.flatMap { $0.isEmpty || loadedCommentTokens.contains($0) ? nil : $0 }
-                var ids = Set(comments.map(\.id))
-                let newItems = page.items.filter { ids.insert($0.id).inserted }
-                // The view task is keyed by commentsContinuation. Publish the next
-                // token only when the automatic walk has finished.
-                if newItems.isEmpty, let next, pageNumber < pageLimit {
-                    token = next
-                } else {
-                    comments.append(contentsOf: newItems)
-                    commentsContinuation = next
-                    return
+                guard generation == commentsGeneration, isSessionActive?() ?? true else { return nil }
+                cursor.seen.insert(token)
+                cursor.next = page.continuation.flatMap {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || cursor.seen.contains($0) ? nil : $0
                 }
+                let items = page.items.filter { ids.insert($0.id).inserted }
+                if !items.isEmpty { return (items, cursor) }
             } catch {
-                guard commentsGeneration == targetCommentsGeneration,
-                      videoGeneration == targetVideoGeneration,
-                      isSessionActive?() ?? true else { return }
-                commentsContinuation = token
-                commentsError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                return
+                cursor.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                break
             }
         }
+        return ([], cursor)
+    }
+
+    public func hasMoreReplies(for id: String) -> Bool {
+        replyCursors[id]?.next != nil
+    }
+
+    public func repliesError(for id: String) -> String? {
+        replyCursors[id]?.error
     }
 
     public func toggleReplies(for comment: CommentItem, using client: any InnerTubeService) async {
-        if expandedReplies[comment.id] != nil {
-            expandedReplies.removeValue(forKey: comment.id)
+        guard !loadingRepliesFor.contains(comment.id), !isLoadingComments else { return }
+        if expandedReplies.removeValue(forKey: comment.id) != nil {
+            replyCursors.removeValue(forKey: comment.id)
             return
         }
-        guard let token = comment.repliesContinuation, !loadingRepliesFor.contains(comment.id) else {
-            return
-        }
-        let targetVideoId = activeVideoId
-        let targetVideoGeneration = videoGeneration
-        let targetCommentsGeneration = commentsGeneration
-        loadingRepliesFor.insert(comment.id)
-        defer {
-            if commentsGeneration == targetCommentsGeneration,
-               videoGeneration == targetVideoGeneration,
-               activeVideoId == targetVideoId {
-                loadingRepliesFor.remove(comment.id)
-            }
-        }
+        guard let token = comment.repliesContinuation else { return }
+        replyCursors[comment.id] = CommentCursor(next: token)
+        await loadMoreReplies(for: comment.id, using: client)
+    }
 
-        do {
-            let page = try await client.fetchComments(continuation: token)
-            guard commentsGeneration == targetCommentsGeneration,
-                  videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId,
-                  isSessionActive?() ?? true else { return }
-            expandedReplies[comment.id] = page.items
-        } catch {
-            guard commentsGeneration == targetCommentsGeneration,
-                  videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId,
-                  isSessionActive?() ?? true else { return }
-            actionMessage = "Не удалось загрузить ответы"
+    public func loadMoreReplies(for id: String, using client: any InnerTubeService) async {
+        guard !isLoadingComments, let cursor = replyCursors[id], cursor.next != nil,
+              loadingRepliesFor.insert(id).inserted else { return }
+        let generation = commentsGeneration
+        defer {
+            if commentsGeneration == generation { loadingRepliesFor.remove(id) }
         }
+        guard let batch = await fetchCommentBatch(cursor, existing: expandedReplies[id] ?? [],
+                                                  generation: generation, using: client),
+              commentsGeneration == generation, isSessionActive?() ?? true else { return }
+        replyCursors[id] = batch.cursor
+        expandedReplies[id, default: []].append(contentsOf: batch.items)
     }
 
     public func toggleLike(using client: any InnerTubeService) async {
@@ -502,6 +539,7 @@ public final class WatchStore {
         likeMutationVersion &+= 1
         let mutationVersion = likeMutationVersion
         let target = !isLiked
+        let intent = nextAccountEvent?() ?? mutationVersion
         latestLikeRequestFailed = false
         pendingLikeCount += 1
         isLiked = target
@@ -523,9 +561,10 @@ public final class WatchStore {
                 expectedSessionNamespace: expectedSessionNamespace
             )
             decrementPendingIfSameVideo()
-            guard videoGeneration == targetVideoGeneration,
-                  activeVideoId == targetVideoId,
-                  isSessionActive?() ?? true else { return }
+            guard isSessionActive?() ?? true else { return }
+            // The tab may already be showing another video when the write succeeds.
+            onLikeConfirmed?(targetVideoId, target, intent)
+            guard videoGeneration == targetVideoGeneration, activeVideoId == targetVideoId else { return }
             if mutationVersion >= latestConfirmedLikeOpVersion {
                 confirmedLiked = target
                 latestConfirmedLikeOpVersion = mutationVersion

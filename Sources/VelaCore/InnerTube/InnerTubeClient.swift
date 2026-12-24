@@ -37,11 +37,18 @@ public actor InnerTubeClient: InnerTubeService {
     private var onSessionExpired: SessionExpiredHandler?
     private var lastContextBootstrapAt: Date?
     private var inFlightRecovery: (id: UUID, task: Task<Bool, Never>)?
-    private struct WatchLaterMutationKey: Hashable {
-        let namespace: String?
-        let videoId: String
+    private enum MutationTarget: Hashable, Sendable {
+        case watchLater(String)
+        case like(String)
+        case subscription(String)
     }
-    private var watchLaterMutationTails: [WatchLaterMutationKey: (id: UUID, task: Task<Void, Error>)] = [:]
+
+    private struct MutationKey: Hashable {
+        let namespace: String?
+        let target: MutationTarget
+    }
+
+    private var mutationTails: [MutationKey: (id: UUID, task: Task<Void, Error>)] = [:]
     private let languageCode: String
     private let regionCode: String
 
@@ -371,25 +378,7 @@ public actor InnerTubeClient: InnerTubeService {
     }
 
     public func setLikeStatus(videoId: String, liked: Bool, expectedSessionNamespace: String?) async throws {
-        try requireAuth(expectedSessionNamespace: expectedSessionNamespace)
-        let path = liked ? "like/like" : "like/removelike"
-        let data = try await post(
-            path: path,
-            extraBody: ["target": ["videoId": videoId]],
-            allowTransportRetry: false,
-            allowLoggedOutRetry: false,
-            expectedSessionNamespace: expectedSessionNamespace
-        )
-        if Self.responseIndicatesLoggedOut(data: data) {
-            throw InnerTubeError.notAuthenticated
-        }
-        guard !data.isEmpty,
-              let root = try? JSONNode.parse(data: data),
-              root.keys != nil,
-              root["error"] == nil,
-              !InnerTubeParsers.containsErrorAlert(root) else {
-            throw InnerTubeError.invalidResponse
-        }
+        try await enqueueMutation(.like(videoId), enabled: liked, expectedSessionNamespace: expectedSessionNamespace)
     }
 
     public func editWatchLater(videoId: String, add: Bool) async throws {
@@ -397,27 +386,37 @@ public actor InnerTubeClient: InnerTubeService {
     }
 
     public func editWatchLater(videoId: String, add: Bool, expectedSessionNamespace: String?) async throws {
+        try await enqueueMutation(.watchLater(videoId), enabled: add, expectedSessionNamespace: expectedSessionNamespace)
+    }
+
+    public func setSubscription(channelId: String, subscribe: Bool) async throws {
+        try await setSubscription(channelId: channelId, subscribe: subscribe, expectedSessionNamespace: nil)
+    }
+
+    public func setSubscription(channelId: String, subscribe: Bool, expectedSessionNamespace: String?) async throws {
+        try await enqueueMutation(.subscription(channelId), enabled: subscribe, expectedSessionNamespace: expectedSessionNamespace)
+    }
+
+    private func enqueueMutation(_ target: MutationTarget, enabled: Bool, expectedSessionNamespace: String?) async throws {
         try Task.checkCancellation()
         try requireAuth(expectedSessionNamespace: expectedSessionNamespace)
         let anchorNamespace = sessionNamespace
         let generation = credentialGeneration
-        let key = WatchLaterMutationKey(namespace: anchorNamespace, videoId: videoId)
-        let previous = watchLaterMutationTails[key]?.task
+        let key = MutationKey(namespace: anchorNamespace, target: target)
+        let previous = mutationTails[key]?.task
         let id = UUID()
-        // Keep the actual requests for one video in intent order, not just their UI acknowledgements.
-        // Different videos/accounts retain their independent request lanes.
+        // Await the previous write even when it failed. Other accounts, objects
+        // and action types can proceed independently.
         let task = Task<Void, Error> { [weak self] in
             if let previous { _ = try? await previous.value }
             try Task.checkCancellation()
             guard let self else { throw CancellationError() }
-            try await self.performQueuedWatchLaterEdit(
-                videoId: videoId, add: add, generation: generation, expectedSessionNamespace: anchorNamespace
-            )
+            try await self.performMutation(key, enabled: enabled, generation: generation)
         }
-        watchLaterMutationTails[key] = (id, task)
+        mutationTails[key] = (id, task)
         defer {
-            if watchLaterMutationTails[key]?.id == id {
-                watchLaterMutationTails.removeValue(forKey: key)
+            if mutationTails[key]?.id == id {
+                mutationTails.removeValue(forKey: key)
             }
         }
         try await withTaskCancellationHandler {
@@ -427,65 +426,43 @@ public actor InnerTubeClient: InnerTubeService {
         }
     }
 
-    private func performQueuedWatchLaterEdit(
-        videoId: String,
-        add: Bool,
-        generation: UInt64,
-        expectedSessionNamespace: String?
-    ) async throws {
-        guard credentialGeneration == generation, sessionNamespace == expectedSessionNamespace else {
+    private func performMutation(_ key: MutationKey, enabled: Bool, generation: UInt64) async throws {
+        guard credentialGeneration == generation, sessionNamespace == key.namespace else {
             throw InnerTubeError.notAuthenticated
         }
-        try requireAuth(expectedSessionNamespace: expectedSessionNamespace)
-        let action: [String: String] = add
-            ? ["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId]
-            : ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": videoId]
-        let data = try await post(
-            path: "browse/edit_playlist",
-            extraBody: [
-                "playlistId": "WL",
-                "actions": [action]
-            ],
-            allowTransportRetry: false,
-            allowLoggedOutRetry: false,
-            expectedSessionNamespace: expectedSessionNamespace
-        )
-        guard !data.isEmpty,
-              let root = try? JSONNode.parse(data: data),
-              root["error"] == nil,
-              !InnerTubeParsers.containsErrorAlert(root),
-              root["status"]?.string == "STATUS_SUCCEEDED" else {
-            if Self.responseIndicatesLoggedOut(data: data) {
-                throw InnerTubeError.notAuthenticated
-            }
-            throw InnerTubeError.invalidResponse
+        try requireAuth(expectedSessionNamespace: key.namespace)
+
+        let path: String
+        let body: [String: any Sendable]
+        switch key.target {
+        case .watchLater(let videoId):
+            path = "browse/edit_playlist"
+            let action = enabled
+                ? ["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId]
+                : ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": videoId]
+            body = ["playlistId": "WL", "actions": [action]]
+        case .like(let videoId):
+            path = enabled ? "like/like" : "like/removelike"
+            body = ["target": ["videoId": videoId]]
+        case .subscription(let channelId):
+            path = enabled ? "subscription/subscribe" : "subscription/unsubscribe"
+            body = ["channelIds": [channelId]]
         }
-    }
 
-    public func setSubscription(channelId: String, subscribe: Bool) async throws {
-        try await setSubscription(channelId: channelId, subscribe: subscribe, expectedSessionNamespace: nil)
-    }
-
-    public func setSubscription(channelId: String, subscribe: Bool, expectedSessionNamespace: String?) async throws {
-        try requireAuth(expectedSessionNamespace: expectedSessionNamespace)
-        let path = subscribe ? "subscription/subscribe" : "subscription/unsubscribe"
         let data = try await post(
             path: path,
-            extraBody: ["channelIds": [channelId]],
+            extraBody: body,
             allowTransportRetry: false,
             allowLoggedOutRetry: false,
-            expectedSessionNamespace: expectedSessionNamespace
+            expectedSessionNamespace: key.namespace
         )
-        if Self.responseIndicatesLoggedOut(data: data) {
-            throw InnerTubeError.notAuthenticated
-        }
-        guard !data.isEmpty,
-              let root = try? JSONNode.parse(data: data),
-              root.keys != nil,
-              root["error"] == nil,
-              !InnerTubeParsers.containsErrorAlert(root) else {
-            throw InnerTubeError.invalidResponse
-        }
+        let root = try? JSONNode.parse(data: data)
+        let valid = root.map { $0.keys != nil && $0["error"] == nil && !InnerTubeParsers.containsErrorAlert($0) } ?? false
+        // Playlist edits have an explicit result. Preserve its precedence over tracking metadata.
+        if case .watchLater = key.target, valid, root?["status"]?.string == "STATUS_SUCCEEDED" { return }
+        if Self.responseIndicatesLoggedOut(data: data) { throw InnerTubeError.notAuthenticated }
+        if case .watchLater = key.target { throw InnerTubeError.invalidResponse }
+        guard valid else { throw InnerTubeError.invalidResponse }
     }
 
     // MARK: - Request Mechanics

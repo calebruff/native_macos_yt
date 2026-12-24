@@ -57,6 +57,7 @@ public final class FeedStore {
     public private(set) var lastRefreshedAt: Date?
 
     @ObservationIgnored private var hasLoadedOnce = false
+    @ObservationIgnored private(set) var needsRefreshAfterInsertion = false
     @ObservationIgnored private var requestGeneration: UInt64 = 0
     @ObservationIgnored private var committedGeneration: UInt64 = 0
     @ObservationIgnored private var itemMutationVersion: UInt64 = 0
@@ -197,6 +198,10 @@ public final class FeedStore {
 
     public func loadIfNeeded(using client: any InnerTubeService) async {
         if applyPendingWatchLaterPage() { return }
+        if needsRefreshAfterInsertion {
+            await refresh(using: client, force: true)
+            return
+        }
         guard !hasLoadedOnce, isSessionStillActive() else { return }
         let generation = requestGeneration
         await loadCachedSnapshotIfNeeded()
@@ -307,6 +312,7 @@ public final class FeedStore {
                 fullTraversalGeneration = nil
             }
             items = filtered
+            if itemMutationVersion == localStartVersion { needsRefreshAfterInsertion = false }
             continuation = nextToken
             hasLoadedOnce = true
             lastRefreshedAt = Date()
@@ -492,7 +498,18 @@ public final class FeedStore {
             let cutoff = itemMutationVersion > 128 ? itemMutationVersion - 128 : 0
             removedVideoVersions = removedVideoVersions.filter { $0.value >= cutoff }
         }
+        discardVideo(id: id)
+    }
+
+    func discardVideo(id: String) {
         items.removeAll { $0.id == id }
+    }
+
+    func expectInsertion(id: String) {
+        itemMutationVersion &+= 1
+        clearRemovedVideo(id: id)
+        needsRefreshAfterInsertion = true
+        markStale()
     }
 
     public func clearRemovedVideo(id: String) {
@@ -516,6 +533,7 @@ public final class FeedStore {
         refreshErrorMessage = nil
         lastRefreshedAt = nil
         hasLoadedOnce = false
+        needsRefreshAfterInsertion = false
     }
 
     private func resetPagination() {

@@ -145,6 +145,12 @@ public enum InnerTubeParsers {
         pagination: inout Pagination
     ) {
         let dict = node.dictionary
+        // JSONNode.dictionary omits null values. An explicit null list is
+        // still a malformed response, including inside a selected browse tab.
+        if dict["playlistVideoListRenderer"] == nil,
+           node.keys?.contains("playlistVideoListRenderer") == true {
+            pagination.sawMalformedPlaylist = true
+        }
         if !dict.isEmpty {
             for (key, child) in dict {
                 if ContentFilter.blockedContainerKeys.contains(key) {
@@ -158,6 +164,12 @@ public enum InnerTubeParsers {
                 }
 
                 switch key {
+                case "playlistVideoListRenderer":
+                    guard let contents = child["contents"], contents.isArray else {
+                        pagination.sawMalformedPlaylist = true
+                        continue
+                    }
+                    walkFeedNode(child, allowShelfSections: allowShelfSections, items: &items, pagination: &pagination)
                 case "lockupViewModel":
                     if let video = parseLockupViewModel(child) {
                         items.append(video)
@@ -169,7 +181,7 @@ public enum InnerTubeParsers {
                        (child["videoId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
                         || child["title"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
                         // An incomplete playlist row cannot prove absence from a collection.
-                        pagination.sawMalformedPlaylistRow = true
+                        pagination.sawMalformedPlaylist = true
                     }
                     if let video = parseLegacyVideoRenderer(child) {
                         items.append(video)
@@ -191,26 +203,31 @@ public enum InnerTubeParsers {
         }
     }
 
+    private static func usableToken(_ token: String?) -> String? {
+        guard let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return token
+    }
+
+    private static func continuationToken(_ renderer: JSONNode) -> String? {
+        usableToken(renderer["continuationEndpoint"]?["continuationCommand"]?["token"]?.string)
+            ?? usableToken(renderer["button"]?["buttonRenderer"]?["command"]?["continuationCommand"]?["token"]?.string)
+    }
+
     private struct Pagination {
         private var sawRenderer = false
         private var token: String?
-        var sawMalformedPlaylistRow = false
+        var sawMalformedPlaylist = false
 
         mutating func record(_ renderer: JSONNode) {
             sawRenderer = true
-            let endpoint = renderer["continuationEndpoint"]?["continuationCommand"]?["token"]?.string
-            let button = renderer["button"]?["buttonRenderer"]?["command"]?["continuationCommand"]?["token"]?.string
-            for case let candidate? in [endpoint, button] {
-                if !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    token = candidate
-                    return
-                }
+            if let candidate = continuationToken(renderer) {
+                token = candidate
             }
         }
 
         func resolvedToken() throws -> String? {
             // A broken pointer cannot confirm that the collection is complete.
-            if sawMalformedPlaylistRow || (sawRenderer && token == nil) {
+            if sawMalformedPlaylist || (sawRenderer && token == nil) {
                 throw InnerTubeError.invalidResponse
             }
             return token
@@ -761,6 +778,7 @@ public enum InnerTubeParsers {
         var likeEntityKeys: Set<String> = []
         var subscribeEntityKeys: Set<String> = []
         var watchLaterEntityKeys: Set<String> = []
+        var foreignWatchLaterKeys: Set<String> = []
 
         var commentsCountText: String?
         var commentsContinuation: String?
@@ -814,10 +832,19 @@ public enum InnerTubeParsers {
                     }
 
                     for node in topButtons + flexItems + menuItems {
+                        let hasForeignTarget = node.collectAll(key: "playlistEditEndpoint").contains { endpoint in
+                            endpoint["playlistId"]?.string == "WL" && (endpoint["actions"]?.array ?? []).contains {
+                                targetsAnotherVideo($0, videoId: videoId)
+                            }
+                        }
                         for keyName in ["watchLaterStatusEntityKey", "statusEntityKey"] {
                             for keyNode in node.collectAll(key: keyName) {
                                 if let key = keyNode.string, !key.isEmpty {
-                                    watchLaterEntityKeys.insert(key)
+                                    if hasForeignTarget {
+                                        foreignWatchLaterKeys.insert(key)
+                                    } else {
+                                        watchLaterEntityKeys.insert(key)
+                                    }
                                 }
                             }
                         }
@@ -868,7 +895,7 @@ public enum InnerTubeParsers {
                         commentsCountText = countText
                     }
                     for sub in section["contents"]?.array ?? [] {
-                        if let token = sub["continuationItemRenderer"]?["continuationEndpoint"]?["continuationCommand"]?["token"]?.string {
+                        if let renderer = sub["continuationItemRenderer"], let token = continuationToken(renderer) {
                             commentsContinuation = token
                         }
                     }
@@ -943,9 +970,13 @@ public enum InnerTubeParsers {
             }
             if let wlEntity = mutation["payload"]?["watchLaterStatusEntity"],
                let savedWL = wlEntity["isSaved"]?.bool {
+                let key = mutationKey ?? wlEntity["key"]?.string
+                let targetId = wlEntity["videoId"]?.string
+                // Exclude unrelated keys before the single-candidate fallback too.
+                if let key, foreignWatchLaterKeys.contains(key), targetId != videoId { continue }
                 watchLaterCandidates.append(EntityStatusCandidate(
-                    entityKey: mutationKey ?? wlEntity["key"]?.string,
-                    targetId: wlEntity["videoId"]?.string,
+                    entityKey: key,
+                    targetId: targetId,
                     value: savedWL
                 ))
             }
@@ -979,7 +1010,8 @@ public enum InnerTubeParsers {
                     if let count = panelRenderer?["header"]?["engagementPanelTitleHeaderRenderer"]?["contextualInfo"]?.textValue() {
                         commentsCountText = commentsCountText ?? count
                     }
-                    if let token = panelRenderer?.findFirst(key: "continuationCommand")?["token"]?.string {
+                    if let token = panelRenderer?.collectAll(key: "continuationCommand")
+                        .lazy.compactMap({ usableToken($0["token"]?.string) }).first {
                         commentsContinuation = token
                     }
                 }
@@ -1022,15 +1054,16 @@ public enum InnerTubeParsers {
         return Int(value.rounded(.down))
     }
 
-    private static func parseWatchLaterState(from node: JSONNode, videoId: String) -> Bool? {
-        func hasOtherTarget(_ action: JSONNode) -> Bool {
-            for key in ["addedVideoId", "removedVideoId", "videoId"] {
-                if let id = action[key]?.string, !id.isEmpty, id != videoId { return true }
-            }
-            return false
+    private static func targetsAnotherVideo(_ action: JSONNode, videoId: String) -> Bool {
+        ["addedVideoId", "removedVideoId", "videoId"].contains { key in
+            guard let id = action[key]?.string else { return false }
+            return !id.isEmpty && id != videoId
         }
+    }
+
+    private static func parseWatchLaterState(from node: JSONNode, videoId: String) -> Bool? {
         func state(for action: JSONNode, requireTarget: Bool = false) -> Bool? {
-            guard !hasOtherTarget(action) else { return nil }
+            guard !targetsAnotherVideo(action, videoId: videoId) else { return nil }
             if requireTarget {
                 guard ["addedVideoId", "removedVideoId", "videoId"].contains(where: { action[$0]?.string == videoId }) else { return nil }
             }
@@ -1054,7 +1087,7 @@ public enum InnerTubeParsers {
                     .filter { $0["playlistId"]?.string == "WL" }
                     .flatMap { $0["actions"]?.array ?? [] }
                 // A toggle anchored to another video is not evidence for this video.
-                guard !relevantActions.contains(where: hasOtherTarget) else { return nil }
+                guard !relevantActions.contains(where: { targetsAnotherVideo($0, videoId: videoId) }) else { return nil }
                 if let isToggled = toggle["isToggled"]?.bool {
                     return isToggled
                 }
@@ -1241,7 +1274,7 @@ public enum InnerTubeParsers {
             if let thread = item["commentThreadRenderer"] {
                 let replyRenderer = thread["replies"]?["commentRepliesRenderer"]
                 let repliesContinuation = replyRenderer?["contents"]?.array
-                    .compactMap { $0["continuationItemRenderer"]?["continuationEndpoint"]?["continuationCommand"]?["token"]?.string }
+                    .compactMap { $0["continuationItemRenderer"].flatMap(continuationToken) }
                     .first
                 let replyButtonText = replyRenderer?["viewReplies"]?["buttonRenderer"]?["text"]?.textValue()
 

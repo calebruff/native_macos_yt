@@ -91,7 +91,11 @@ public actor ThumbnailPipeline {
     private var writesSinceLastTrim = 0
     private var estimatedDiskBytes: Int?
     private var cacheGeneration: UInt64 = 0
-    private var inFlight: [String: Task<CGImage?, Never>] = [:]
+    private struct ImageRequest {
+        let task: Task<CGImage?, Never>
+        var hasDemand: Bool
+    }
+    private var inFlight: [String: ImageRequest] = [:]
     private var inFlightDownloads: [String: Task<Data?, Never>] = [:]
     private var prefetchTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     private let maxPrefetchTasks = 8
@@ -183,15 +187,28 @@ public actor ThumbnailPipeline {
     }
 
     public func image(for url: URL, maxPixelSize: Int = 720) async -> CGImage? {
-        guard !Task.isCancelled else { return nil }
+        await image(for: url, maxPixelSize: maxPixelSize, prefetch: false)
+    }
+
+    private func shouldDecode(_ key: String, generation: UInt64) -> Bool {
+        !Task.isCancelled && generation == cacheGeneration &&
+            (pressure == .normal || inFlight[key]?.hasDemand == true)
+    }
+
+    private func image(for url: URL, maxPixelSize: Int, prefetch: Bool) async -> CGImage? {
+        guard !Task.isCancelled, !prefetch || pressure == .normal else { return nil }
         let generation = cacheGeneration
         let memoryKey = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
         if let cached = cachedImage(for: memoryKey) { return cached }
 
-        if let existingTask = inFlight[memoryKey] {
+        if let existingTask = inFlight[memoryKey]?.task {
+            // A visible row can adopt a speculative download while it is suspended.
+            if !prefetch { inFlight[memoryKey]?.hasDemand = true }
             let existingResult = await existingTask.value
             guard cacheGeneration == generation, !Task.isCancelled else { return nil }
-            if let existingResult { cacheImage(existingResult, for: memoryKey) }
+            if let existingResult, !prefetch || pressure == .normal {
+                cacheImage(existingResult, for: memoryKey)
+            }
             return existingResult
         }
 
@@ -199,7 +216,7 @@ public actor ThumbnailPipeline {
         let diskURL = diskDirectory.appendingPathComponent(diskKey)
 
         let task = Task<CGImage?, Never> {
-            guard !Task.isCancelled, self.cacheGeneration == generation else { return nil }
+            guard self.shouldDecode(memoryKey, generation: generation) else { return nil }
             if let diskData = Self.readDiskData(at: diskURL),
                let decoded = Self.downsample(data: diskData, maxPixelSize: maxPixelSize) {
                 guard !Task.isCancelled, self.cacheGeneration == generation else { return nil }
@@ -208,8 +225,7 @@ public actor ThumbnailPipeline {
             }
 
             guard let data = await self.downloadOriginalData(for: url, diskKey: diskKey, generation: generation),
-                  !Task.isCancelled,
-                  self.cacheGeneration == generation,
+                  self.shouldDecode(memoryKey, generation: generation),
                   let decoded = Self.downsample(data: data, maxPixelSize: maxPixelSize) else {
                 return nil
             }
@@ -218,13 +234,15 @@ public actor ThumbnailPipeline {
             return decoded
         }
 
-        inFlight[memoryKey] = task
+        inFlight[memoryKey] = ImageRequest(task: task, hasDemand: !prefetch)
         let result = await task.value
         guard cacheGeneration == generation else { return nil }
         inFlight[memoryKey] = nil
 
         guard !Task.isCancelled else { return nil }
-        if let result { cacheImage(result, for: memoryKey) }
+        if let result, !prefetch || pressure == .normal {
+            cacheImage(result, for: memoryKey)
+        }
         return result
     }
 
@@ -243,7 +261,7 @@ public actor ThumbnailPipeline {
                     }
                 }
                 guard !Task.isCancelled, self.cacheGeneration == generation, self.pressure == .normal else { return }
-                _ = await self.image(for: url, maxPixelSize: maxPixelSize)
+                _ = await self.image(for: url, maxPixelSize: maxPixelSize, prefetch: true)
             }
             prefetchTasks[key] = (id: prefetchID, task: task)
         }
@@ -258,8 +276,8 @@ public actor ThumbnailPipeline {
             entry.task.cancel()
         }
         prefetchTasks.removeAll()
-        for task in inFlight.values {
-            task.cancel()
+        for request in inFlight.values {
+            request.task.cancel()
         }
         inFlight.removeAll()
         for task in inFlightDownloads.values {

@@ -63,7 +63,7 @@ struct CommentsSectionView: View {
                             }
                         }
                         .buttonStyle(.bordered)
-                        .disabled(store.isLoadingMoreComments)
+                        .disabled(store.isLoadingMoreComments || store.isLoadingComments)
                         Spacer()
                     }
                     .padding(.top, 6)
@@ -71,6 +71,7 @@ struct CommentsSectionView: View {
             }
         }
         .task(id: store.commentsContinuation) {
+            guard store.commentsError == nil else { return }
             await store.loadInitialCommentsIfNeeded(using: client)
         }
     }
@@ -101,13 +102,25 @@ struct CommentsSectionView: View {
                         .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
+                    .disabled(isLoading || store.isLoadingComments)
                 }
             },
             nestedReplies: {
-                if let replies = store.expandedReplies[comment.id], !replies.isEmpty {
+                if let replies = store.expandedReplies[comment.id] {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(replies) { reply in
                             CommentBodyRow(comment: reply, avatarSize: 26)
+                        }
+                        if store.hasMoreReplies(for: comment.id) {
+                            let error = store.repliesError(for: comment.id)
+                            if let error {
+                                Text(error).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Button(error == nil ? "Ещё ответы" : "Повторить") {
+                                Task { await store.loadMoreReplies(for: comment.id, using: client) }
+                            }
+                            .controlSize(.small)
+                            .disabled(store.loadingRepliesFor.contains(comment.id) || store.isLoadingComments)
                         }
                     }
                     .padding(.top, 8)
