@@ -196,6 +196,12 @@ public final class PlayerWKWebView: WKWebView {
             return event
         }
 
+        if window.styleMask.contains(.fullScreen) {
+            pendingDragDownEvent = nil
+            draggedMouseEventNumber = nil
+            return event
+        }
+
         switch event.type {
         case .scrollWheel:
             return handleScrollWheelEvent(event, in: window, locationInWindow: event.locationInWindow)
@@ -204,12 +210,17 @@ public final class PlayerWKWebView: WKWebView {
             draggedMouseEventNumber = nil
             guard isInPictureInPicture,
                   event.clickCount == 1,
+                  !event.modifierFlags.contains(.control),
                   let hitView = window.contentView?.hitTest(event.locationInWindow),
                   hitView.isDescendant(of: self) else {
                 pendingDragDownEvent = nil
                 return event
             }
             let localPoint = convert(event.locationInWindow, from: nil)
+            if shouldAllowWebViewScroll(at: localPoint) {
+                pendingDragDownEvent = nil
+                return event
+            }
             let bottomY = isFlipped ? (bounds.height - localPoint.y) : localPoint.y
             let topY = isFlipped ? localPoint.y : (bounds.height - localPoint.y)
             let margins = Self.pictureInPictureHitMargins(for: bounds.size)
@@ -242,6 +253,7 @@ public final class PlayerWKWebView: WKWebView {
                     onPerformWindowDrag(window, downEvent)
                 } else {
                     window.performDrag(with: downEvent)
+                    draggedMouseEventNumber = nil
                 }
                 return nil
             }
@@ -262,10 +274,7 @@ public final class PlayerWKWebView: WKWebView {
                 if let onReplayClickEvents {
                     onReplayClickEvents(window, downEvent, event)
                 } else {
-                    DispatchQueue.main.async { [weak self, weak window] in
-                        guard let self, let window, self.window === window else { return }
-                        self.replayDeferredClick(downEvent: downEvent, upEvent: event, in: window)
-                    }
+                    replayDeferredClick(downEvent: downEvent, upEvent: event, in: window)
                 }
             }
             return nil

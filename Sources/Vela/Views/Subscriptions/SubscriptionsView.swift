@@ -2,12 +2,18 @@ import SwiftUI
 import VelaCore
 import VelaState
 
+private struct SubscriptionsMetadataTaskKey: Equatable {
+    let isAuthenticated: Bool
+    let generation: UInt64
+    let isBootstrapping: Bool
+}
+
 struct SubscriptionsView: View {
     @Bindable var appState: AppState
 
     var body: some View {
         Group {
-            if !appState.auth.isAuthenticated && appState.selectedSubscriptionChannel == nil {
+            if !appState.isStartupLoading && !appState.auth.isAuthenticated && appState.selectedSubscriptionChannel == nil {
                 SignInCalloutView(
                     title: "Подписки и каналы",
                     subtitle: "Войдите в аккаунт Google, чтобы просматривать общую ленту видео ваших подписок и переключаться между каналами.",
@@ -47,12 +53,15 @@ struct SubscriptionsView: View {
                         client: appState.innerTube,
                         emptyTitle: appState.selectedSubscriptionChannel == nil ? "Нет новых видео" : "На канале пока нет видео",
                         emptyDescription: "Попробуйте выбрать другой канал или обновить ленту.",
-                        isExternallyLoading: appState.isBootstrapping,
+                        isExternallyLoading: appState.isStartupLoading,
                         openTabVideoIDs: appState.openVideoTabVideoIDs,
+                        savedToWatchLaterVideoIDs: appState.watchLaterVideoIDs,
+                        watchLaterError: appState.watchLaterActionError,
+                        onDismissWatchLaterError: { appState.clearWatchLaterActionError() },
                         onSelectVideo: { appState.openVideo($0) },
                         onOpenChannel: { appState.openChannel($0) },
                         onWatchLater: { video in
-                            Task { await appState.saveToWatchLater(videoId: video.id) }
+                            Task { await appState.toggleWatchLater(videoId: video.id) }
                         },
                         onOpenInBackgroundTab: { appState.openVideoInBackgroundTab($0) }
                     )
@@ -69,8 +78,13 @@ struct SubscriptionsView: View {
                 }
             }
         }
-        .task(id: appState.auth.isAuthenticated) {
-            if appState.auth.isAuthenticated && appState.subscribedChannels.isEmpty {
+        .task(id: SubscriptionsMetadataTaskKey(
+            isAuthenticated: appState.auth.isAuthenticated,
+            generation: appState.sessionGeneration,
+            isBootstrapping: appState.isBootstrapping
+        )) {
+            guard appState.auth.isAuthenticated, !appState.isBootstrapping else { return }
+            if appState.subscribedChannels.isEmpty {
                 await appState.loadSidebarMetadata()
             }
         }

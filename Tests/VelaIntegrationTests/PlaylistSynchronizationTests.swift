@@ -172,6 +172,87 @@ struct PlaylistSynchronizationTests {
         #expect(feed.items.map(\.id) == ["B"])
     }
 
+    @Test(arguments: [true, false])
+    func newerHeadWhileGridIsVisible(refreshMovesRow: Bool) async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        app.selectedDestination = .watchLater
+        let feed = app.feedStore(for: .watchLater)
+        let (head, other) = (a, b)
+        await service.setPlaylistFeedHandler { _, _ in FeedPage(items: [head]) }
+        await feed.loadIfNeeded(using: service)
+        let delayed = AsyncGate()
+        await service.setPlaylistFeedHandler { _, _ in
+            await delayed.arriveAndWaitForRelease()
+            return FeedPage(items: [refreshMovesRow ? other : head], continuation: "original")
+        }
+        let refresh = Task { await feed.refresh(using: service) }
+        await delayed.waitUntilArrived()
+        await service.setPlaylistFeedHandler { _, _ in FeedPage(items: [head], continuation: "current") }
+        await app.loadSidebarMetadata(force: true)
+        await delayed.release()
+        await refresh.value
+        // No navigation or extra appearance callback to trigger the repair.
+        if refreshMovesRow {
+            for _ in 0..<200 where feed.continuation != "current" {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        #expect(feed.items == [head])
+        #expect(feed.continuation == (refreshMovesRow ? "current" : "original"))
+        #expect(!feed.needsRefreshAfterInsertion)
+        #expect(await service.fetchedPlaylistFeedIDs.count == (refreshMovesRow ? 4 : 3))
+    }
+
+    @Test func subscriptionKeepsOriginalOwnerWhenTabRetargets() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        let watch = app.watchStore(for: app.openVideoInBackgroundTab(a))
+        let gate = AsyncGate()
+        await service.setSubscriptionHandler { _, _ in await gate.arriveAndWaitForRelease() }
+        let subscribe = Task { await watch.toggleSubscribe(using: service) }
+        await gate.waitUntilArrived()
+        watch.retarget(to: b)
+        await gate.release()
+        await subscribe.value
+        let channel = try #require(app.subscribedChannels.first)
+        #expect(channel.id == "C1" && channel.title == "One")
+        #expect(!watch.isSubscribed)
+        #expect(app.makeWatchStore(for: a).isSubscribed)
+    }
+
+    @Test func tabReplacesOwnerEvenWhenVideoTitleDidNotChange() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        let video = VideoItem(id: "A", title: "Alpha", channelName: "One", channelId: "C1",
+                              channelAvatarURL: URL(string: "https://example.invalid/old"))
+        let tab = app.openVideoInBackgroundTab(video)
+        let watch = app.watchStore(for: tab)
+        app.updateVideoTabMetadata(tabID: tab.id, videoId: "A", title: "Alpha", channelName: "", channelId: "C2")
+        app.updateVideoTabMetadata(tabID: tab.id, videoId: "B", title: "Late", channelName: "Late", channelId: "C3")
+        let current = try #require(app.openVideoTabs.first?.video)
+        #expect(current.id == "A" && current.channelId == "C2")
+        #expect(current.channelName.isEmpty && current.channelAvatarURL == nil)
+        #expect(watch.activeChannelId == "C2" && watch.activeChannelAvatarURL == nil)
+    }
+
+    @Test func closedTabCannotReinsertSupersededChannel() async {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeApp()
+        let tab = app.openVideoInBackgroundTab(a)
+        let watch = app.watchStore(for: tab)
+        let gate = AsyncGate()
+        await service.setSubscriptionHandler { _, _ in await gate.arriveAndWaitForRelease() }
+        let pending = Task { await watch.toggleSubscribe(using: service) }
+        await gate.waitUntilArrived()
+        app.closeVideoTab(tab.id)
+        app.updateSubscriptionStatus(channelId: "C1", subscribed: false)
+        await gate.release()
+        await pending.value
+        #expect(app.subscribedChannels.isEmpty)
+        #expect(!app.makeWatchStore(for: a).isSubscribed)
+    }
+
     @Test func completeSidebarReplacesOldContinuation() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let app = makeApp()

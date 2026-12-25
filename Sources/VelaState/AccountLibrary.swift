@@ -1,4 +1,5 @@
 import Observation
+import VelaCore
 
 /// One instance per account session. Tabs and feeds share these memberships.
 /// A feed owns presentation and pagination, never a second copy of button state.
@@ -31,7 +32,9 @@ final class LibraryMembership {
 
     // Side effects only (grid invalidation and persistence). Never used to
     // propagate values to tabs. Pages update their own grid in one batch.
-    @ObservationIgnored var onChange: ((String, Bool) -> Void)?
+    // Channel metadata is transient. It lets a subscription outlive its tab
+    // without retaining a store or adding a second source of membership.
+    @ObservationIgnored var onChange: ((String, Bool, ChannelSummary?) -> Void)?
 
     func beginRead() -> UInt64 { nextVersion() }
 
@@ -61,11 +64,11 @@ final class LibraryMembership {
     // A write competes with other writes in intent order. Its confirmation
     // fences off every read already started, including reads during the write.
     @discardableResult
-    func confirm(_ edit: Edit) -> Bool {
+    func confirm(_ edit: Edit, channel: ChannelSummary? = nil) -> Bool {
         guard !supersedes(edit) else { return false }
         confirmedIntents[edit.id] = edit.intent
         set(edit.id, to: edit.value, version: nextVersion())
-        onChange?(edit.id, edit.value)
+        onChange?(edit.id, edit.value, channel)
         return true
     }
 
@@ -76,12 +79,31 @@ final class LibraryMembership {
         sequence = max(sequence, version)
         let changed = ids.contains(id) != value
         set(id, to: value, version: version)
-        if changed { onChange?(id, value) }
+        if changed { onChange?(id, value, nil) }
         return true
     }
 
+    /// Batch-observes multiple IDs at `version` without emitting per-item `onChange` callbacks.
+    /// Returns `true` if any ID's membership changed.
+    func observeBatch(_ targetIDs: some Sequence<String>, value: Bool, at version: UInt64) -> Bool {
+        var anyChanged = false
+        for id in targetIDs {
+            guard accepts(id, at: version) else { continue }
+            sequence = max(sequence, version)
+            if ids.contains(id) != value {
+                anyChanged = true
+            }
+            set(id, to: value, version: version)
+        }
+        return anyChanged
+    }
+
+    func currentVersion(for id: String) -> UInt64 {
+        max(lastCompletePage, versions[id, default: 0])
+    }
+
     private func accepts(_ id: String, at version: UInt64) -> Bool {
-        version >= lastCompletePage && version >= versions[id, default: 0]
+        version >= currentVersion(for: id)
     }
 
     private func set(_ id: String, to value: Bool, version: UInt64) {

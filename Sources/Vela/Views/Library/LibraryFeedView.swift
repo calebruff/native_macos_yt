@@ -10,7 +10,7 @@ struct LibraryFeedView: View {
 
     var body: some View {
         Group {
-            if requiresAuth && !appState.auth.isAuthenticated {
+            if requiresAuth && !appState.isStartupLoading && !appState.auth.isAuthenticated {
                 SignInCalloutView(
                     title: title,
                     subtitle: "Этот раздел доступен после входа в аккаунт Google.",
@@ -24,12 +24,15 @@ struct LibraryFeedView: View {
                     emptyTitle: "Список пуст",
                     emptyDescription: emptyDescription,
                     emptySystemImage: emptyIcon,
-                    isExternallyLoading: appState.isBootstrapping,
+                    isExternallyLoading: appState.isStartupLoading,
                     openTabVideoIDs: appState.openVideoTabVideoIDs,
+                    savedToWatchLaterVideoIDs: appState.watchLaterVideoIDs,
+                    watchLaterError: appState.watchLaterActionError,
+                    onDismissWatchLaterError: { appState.clearWatchLaterActionError() },
                     onSelectVideo: { appState.openVideo($0) },
                     onOpenChannel: { appState.openChannel($0) },
                     onWatchLater: { video in
-                        Task { await appState.saveToWatchLater(videoId: video.id) }
+                        Task { await appState.toggleWatchLater(videoId: video.id) }
                     },
                     onOpenInBackgroundTab: { appState.openVideoInBackgroundTab($0) }
                 )
@@ -39,7 +42,8 @@ struct LibraryFeedView: View {
                     generation: appState.sessionGeneration,
                     isBootstrapping: appState.isBootstrapping
                 )) {
-                    guard !appState.isBootstrapping else { return }
+                    guard !appState.isBootstrapping,
+                          (!requiresAuth || appState.auth.isAuthenticated) else { return }
                     await appState.feedStore(for: source).loadIfNeeded(using: appState.innerTube)
                 }
             }

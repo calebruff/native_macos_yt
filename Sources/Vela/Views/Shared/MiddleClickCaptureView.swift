@@ -15,6 +15,7 @@ struct MiddleClickCaptureView: NSViewRepresentable {
 
 final class MiddleClickNSView: NSView {
     var onMiddleClick: () -> Void
+    private var trackedButtonNumber: Int?
 
     init(onMiddleClick: @escaping () -> Void) {
         self.onMiddleClick = onMiddleClick
@@ -26,22 +27,60 @@ final class MiddleClickNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            trackedButtonNumber = nil
+        }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHiddenOrHasHiddenAncestor,
               let event = NSApp.currentEvent,
-              event.type == .otherMouseDown,
               event.buttonNumber == 2,
               bounds.contains(convert(point, from: superview)) else {
             return nil
         }
-        return self
+        switch event.type {
+        case .otherMouseDown:
+            return self
+        case .otherMouseDragged, .otherMouseUp:
+            return trackedButtonNumber == event.buttonNumber ? self : nil
+        default:
+            return nil
+        }
     }
 
     override func otherMouseDown(with event: NSEvent) {
-        if event.buttonNumber == 2 {
-            onMiddleClick()
-        } else {
+        guard event.buttonNumber == 2 else {
             super.otherMouseDown(with: event)
+            return
+        }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        trackedButtonNumber = (!isHiddenOrHasHiddenAncestor && bounds.contains(localPoint))
+            ? event.buttonNumber
+            : nil
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard event.buttonNumber == 2, trackedButtonNumber == event.buttonNumber else {
+            super.otherMouseDragged(with: event)
+            return
+        }
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard event.buttonNumber == 2 else {
+            super.otherMouseUp(with: event)
+            return
+        }
+        let wasTracking = (trackedButtonNumber == event.buttonNumber)
+        trackedButtonNumber = nil
+        guard wasTracking, !isHiddenOrHasHiddenAncestor else { return }
+
+        let localPoint = convert(event.locationInWindow, from: nil)
+        if bounds.contains(localPoint) {
+            onMiddleClick()
         }
     }
 }

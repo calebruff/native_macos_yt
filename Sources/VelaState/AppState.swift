@@ -81,6 +81,14 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
         case .playlist: return nil
         }
     }
+
+    public static func == (lhs: SidebarDestination, rhs: SidebarDestination) -> Bool {
+        lhs.id == rhs.id
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
 }
 
 public struct WatchRoute: Hashable, Identifiable, Sendable {
@@ -96,8 +104,22 @@ public struct WatchRoute: Hashable, Identifiable, Sendable {
 }
 
 public enum DetailRoute: Hashable, Sendable {
-    case watch(WatchRoute)
     case playlist(PlaylistSummary)
+
+    public static func == (lhs: DetailRoute, rhs: DetailRoute) -> Bool {
+        switch (lhs, rhs) {
+        case (.playlist(let lhsPlaylist), .playlist(let rhsPlaylist)):
+            return lhsPlaylist.id == rhsPlaylist.id
+        }
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .playlist(let playlist):
+            hasher.combine(0)
+            hasher.combine(playlist.id)
+        }
+    }
 }
 
 public struct VideoPlayerSessionSnapshot: Hashable, Sendable {
@@ -188,10 +210,18 @@ public final class AppState {
     }
     public private(set) var isLoadingSidebarMetadata = false
     public private(set) var isLoadingPlaylists = false
+    public private(set) var openVideoTabVideoIDs: Set<String> = []
+    private var feedStoresRevision: UInt64 = 0
+    public private(set) var watchLaterActionError: String?
+    public private(set) var playlistsError: String?
     public private(set) var sessionGeneration: UInt64 = 0
     public private(set) var isBootstrapping = false
     public private(set) var isAdBlockEnabled: Bool = true
     public private(set) var hasManualAdBlockOverride: Bool = false
+
+    public var isStartupLoading: Bool {
+        isBootstrapping || (auth.isCheckingSession && !auth.isAuthenticated)
+    }
 
     public var isAdBlockUsingPremiumDefault: Bool {
         auth.isAuthenticated && accountInfo?.isPremium == true && !hasManualAdBlockOverride
@@ -210,7 +240,10 @@ public final class AppState {
 
     @ObservationIgnored private var bootstrapActiveCount = 0
     @ObservationIgnored private var isSigningOut = false
+    @ObservationIgnored private var signOutTask: Task<Void, Never>?
     @ObservationIgnored private var playlistsOwnerNamespace: String?
+    @ObservationIgnored private var playlistsLoadedFromNetworkNamespace: String?
+    @ObservationIgnored private var accountInfoLoadedFromNetworkNamespace: String?
     @ObservationIgnored private var searchHistoryOwnerNamespace: String?
     @ObservationIgnored private var pendingWatchLaterDiskMergeNamespace: String?
     @ObservationIgnored private var channelsSaveTask: Task<Void, Never>?
@@ -219,11 +252,8 @@ public final class AppState {
     @ObservationIgnored private var searchHistoryRemovedBeforeMergeQueries: Set<String> = []
     @ObservationIgnored private var searchHistoryClearedBeforeMerge = false
     @ObservationIgnored private var searchHistoryMutationVersion: UInt64 = 0
-    private typealias SidebarMetadata = (
-        subscriptions: SubscriptionPage?, playlists: [PlaylistSummary]?, account: AccountInfo?, watchLaterPage: FeedPage?
-    )
-    @ObservationIgnored private var sidebarMetadataTask: Task<SidebarMetadata, Never>?
-    @ObservationIgnored private var playlistRefreshTask: Task<[PlaylistSummary]?, Never>?
+    @ObservationIgnored private var sidebarMetadataTask: Task<Void, Never>?
+    @ObservationIgnored private var playlistRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var playlistThumbnailTasks: [String: (id: UUID, task: Task<URL?, Never>)] = [:]
     @ObservationIgnored private var attemptedPlaylistThumbnailIDs: Set<String> = []
     @ObservationIgnored private var avatarLoadTask: Task<Void, Never>?
@@ -241,6 +271,8 @@ public final class AppState {
     @ObservationIgnored private var sidebarMetadataRequestID: UInt64 = 0
     @ObservationIgnored private var playlistRefreshRequestID: UInt64 = 0
     @ObservationIgnored private var playlistsStateWriteVersion: UInt64 = 0
+    @ObservationIgnored private var lastCommittedPlaylistsReadVersion: UInt64 = 0
+    @ObservationIgnored private var accountInfoWriteVersion: UInt64 = 0
     @ObservationIgnored private var externalSessionTransitionCount: UInt64 = 0
 
     @ObservationIgnored private var lastActivatedDestination: SidebarDestination?
@@ -300,7 +332,7 @@ public final class AppState {
         let initialNamespace = auth.credentials.cacheNamespace
         prepareLibrary(for: initialNamespace)
         self.playlistsOwnerNamespace = initialNamespace
-        self.searchHistoryOwnerNamespace = initialNamespace
+        self.searchHistoryOwnerNamespace = nil
         self.appliedSessionNamespace = initialNamespace
         if let authManager = auth as? AuthSessionManager {
             authManager.onAccountWillChange = { [weak self] in
@@ -425,6 +457,10 @@ public final class AppState {
 
         if currentCacheNamespace != startNamespace {
             sessionGeneration &+= 1
+            for store in watchStoresByTabID.values {
+                store.cancelReads()
+            }
+            watchStoresByTabID.removeAll()
             resetAllFeeds()
         }
         appliedSessionNamespace = auth.isAuthenticated ? currentCacheNamespace : nil
@@ -508,6 +544,14 @@ public final class AppState {
                 }
                 continue
             }
+            if library.namespace == targetNamespace, let pendingChannelsSave = channelsSaveTask {
+                let awaitedID = channelsSaveTaskID
+                await pendingChannelsSave.value
+                if channelsSaveTaskID == awaitedID {
+                    channelsSaveTask = nil
+                }
+                continue
+            }
             break
         }
         guard !isSigningOut, !Task.isCancelled else { return }
@@ -540,9 +584,12 @@ public final class AppState {
     }
 
     public func signOut() async {
-        isSigningOut = true
-        defer { isSigningOut = false }
+        if let existingTask = signOutTask {
+            await existingTask.value
+            return
+        }
 
+        isSigningOut = true
         externalSessionTransitionCount &+= 1
         sessionTransitionTaskID &+= 1
         sessionTransitionTask?.cancel()
@@ -551,10 +598,19 @@ public final class AppState {
         appliedSessionNamespace = nil
 
         resetSessionPresentationAndState()
-        await innerTube.updateCredentials(AuthCredentials(cookieHeader: ""))
-        await auth.signOut()
-        resetSessionPresentationAndState()
-        await snapshotCache.clearAll()
+
+        let task = Task { @MainActor in
+            defer {
+                self.isSigningOut = false
+                self.signOutTask = nil
+            }
+            await self.innerTube.updateCredentials(AuthCredentials(cookieHeader: ""))
+            await self.auth.signOut()
+            self.resetSessionPresentationAndState()
+            await self.snapshotCache.clearAll()
+        }
+        signOutTask = task
+        await task.value
     }
 
     private func loadCachedAccountState(namespace: String, generation: UInt64) async {
@@ -566,23 +622,30 @@ public final class AppState {
             mergeChannelSummaries(subscribedChannels + cachedChannels)
         }
 
+        let playlistsWriteVersionAtStart = playlistsStateWriteVersion
         let cachedPlaylists = await snapshotCache.load([PlaylistSummary].self, key: "user_playlists", namespace: namespace)
         guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
-        userPlaylists = cachedPlaylists ?? []
-        playlistsOwnerNamespace = namespace
+        if playlistsLoadedFromNetworkNamespace != namespace,
+           (playlistsStateWriteVersion == playlistsWriteVersionAtStart || playlistsOwnerNamespace != namespace) {
+            userPlaylists = cachedPlaylists ?? []
+            playlistsOwnerNamespace = namespace
+        }
 
+        let accountInfoWriteVersionAtStart = accountInfoWriteVersion
         let cachedAccount = await snapshotCache.load(AccountInfo.self, key: "account_info", namespace: namespace)
         guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
-        if let cachedAccount {
-            accountInfo = cachedAccount
-            loadAccountAvatar(for: cachedAccount, generation: generation)
-        } else {
-            accountInfo = nil
-            accountAvatarImage = nil
+        if accountInfoLoadedFromNetworkNamespace != namespace,
+           accountInfoWriteVersion == accountInfoWriteVersionAtStart {
+            if let cachedAccount {
+                accountInfo = cachedAccount
+                loadAccountAvatar(for: cachedAccount, generation: generation)
+            } else {
+                accountInfo = nil
+                accountAvatarImage = nil
+            }
+            syncAdBlockStateFromAccountContext()
         }
-        syncAdBlockStateFromAccountContext()
 
-        let historyMutationVersionAtStart = searchHistoryMutationVersion
         let cachedHistory = await snapshotCache.load(SearchHistory.self, key: "search_history", namespace: namespace)
         guard !isSigningOut, generation == sessionGeneration, !Task.isCancelled, currentCacheNamespace == namespace else { return }
         if searchHistoryOwnerNamespace == namespace && pendingSearchHistoryDiskMergeNamespace == namespace {
@@ -596,14 +659,14 @@ public final class AppState {
             searchHistoryRemovedBeforeMergeQueries.removeAll()
             searchHistoryClearedBeforeMerge = false
             persistSearchHistory(namespace: namespace, mergeDiskCache: false)
-        } else if searchHistoryOwnerNamespace == namespace && (searchHistoryMutationVersion != historyMutationVersionAtStart || searchHistorySaveTask != nil) {
-            // Preserve newer in-memory history edited during this cold load until its pending save finishes.
-        } else if searchHistoryOwnerNamespace == namespace && searchHistoryClearedBeforeMerge {
-            searchHistory = SearchHistory()
-            pendingSearchHistoryDiskMergeNamespace = nil
-            searchHistoryRemovedBeforeMergeQueries.removeAll()
-            searchHistoryClearedBeforeMerge = false
-            persistSearchHistory(namespace: namespace, mergeDiskCache: false)
+        } else if searchHistoryOwnerNamespace == namespace {
+            // Preserve in-memory history already active for this namespace (loaded, cleared, or mutated).
+            if searchHistoryClearedBeforeMerge {
+                pendingSearchHistoryDiskMergeNamespace = nil
+                searchHistoryRemovedBeforeMergeQueries.removeAll()
+                searchHistoryClearedBeforeMerge = false
+                persistSearchHistory(namespace: namespace, mergeDiskCache: false)
+            }
         } else {
             pendingSearchHistoryDiskMergeNamespace = nil
             searchHistoryRemovedBeforeMergeQueries.removeAll()
@@ -638,6 +701,8 @@ public final class AppState {
         case .unchanged, .cookiesRefreshed:
             if auth.isAuthenticated, currentCacheNamespace != appliedSessionNamespace {
                 await onAuthenticated()
+            } else if !auth.isAuthenticated, appliedSessionNamespace != nil {
+                await handleSessionExpired()
             }
         case .accountChanged:
             await onAuthenticated()
@@ -696,9 +761,12 @@ public final class AppState {
 
     public func loadSidebarMetadata(force: Bool = false) async {
         guard !isSigningOut, auth.isAuthenticated else { return }
-        if isLoadingSidebarMetadata {
-            guard force else { return }
-            sidebarMetadataTask?.cancel()
+        if let existingTask = sidebarMetadataTask, !existingTask.isCancelled {
+            if !force {
+                await existingTask.value
+                return
+            }
+            existingTask.cancel()
             sidebarMetadataTask = nil
         }
         let generation = sessionGeneration
@@ -713,100 +781,119 @@ public final class AppState {
         isLoadingSidebarMetadata = true
 
         let client = innerTube
-        let task = Task<SidebarMetadata, Never> {
-            async let channelsTask = try? client.fetchSubscriptionPage()
-            async let playlistsTask = try? client.fetchUserPlaylists()
-            async let accountTask = try? client.fetchAccountInfo()
-            async let watchLaterTask = try? client.fetchPlaylist(playlistId: "WL", continuation: nil)
-            return await (channelsTask, playlistsTask, accountTask, watchLaterTask)
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            defer {
+                if let self, self.sessionGeneration == generation, self.sidebarMetadataRequestID == requestID {
+                    self.sidebarMetadataTask = nil
+                    self.isLoadingSidebarMetadata = false
+                }
+            }
+
+            async let channelsTask: SubscriptionPage? = try? client.fetchSubscriptionPage()
+            async let playlistsTask: [PlaylistSummary]? = try? client.fetchUserPlaylists()
+            async let accountTask: AccountInfo? = try? client.fetchAccountInfo()
+            async let watchLaterTask: FeedPage? = try? client.fetchPlaylist(playlistId: "WL", continuation: nil)
+            let (subscriptions, playlists, account, watchLaterPage) = await (
+                channelsTask, playlistsTask, accountTask, watchLaterTask
+            )
+
+            guard let self,
+                  !self.isSigningOut,
+                  generation == self.sessionGeneration,
+                  self.sidebarMetadataRequestID == requestID,
+                  !Task.isCancelled,
+                  self.auth.isAuthenticated,
+                  self.currentCacheNamespace == namespace else {
+                return
+            }
+
+            if let subscriptions {
+                let membership = self.library.subscriptions
+                membership.applyPage(
+                    Set(subscriptions.channels.map(\.id)),
+                    at: channelsRead,
+                    complete: subscriptions.isComplete
+                )
+                let unsubscribedChanged = membership.observeBatch(
+                    subscriptions.unsubscribedIDs,
+                    value: false,
+                    at: channelsRead
+                )
+                self.mergeChannelSummaries(subscriptions.channels + self.subscribedChannels)
+                self.persistSubscribedChannels(self.subscribedChannels, namespace: namespace)
+                if unsubscribedChanged {
+                    self.feedStores[.subscriptions]?.markStale()
+                }
+            }
+            guard !self.isSigningOut,
+                  generation == self.sessionGeneration,
+                  self.sidebarMetadataRequestID == requestID,
+                  !Task.isCancelled,
+                  self.auth.isAuthenticated,
+                  self.currentCacheNamespace == namespace else { return }
+
+            if let playlists, playlistsWriteVersion > self.lastCommittedPlaylistsReadVersion {
+                if let existingPlaylists = await self.resolvePlaylistsForMerge(namespace: namespace, generation: generation),
+                   !self.isSigningOut,
+                   generation == self.sessionGeneration,
+                   self.sidebarMetadataRequestID == requestID,
+                   playlistsWriteVersion > self.lastCommittedPlaylistsReadVersion,
+                   !Task.isCancelled,
+                   self.auth.isAuthenticated,
+                   self.currentCacheNamespace == namespace {
+                    self.lastCommittedPlaylistsReadVersion = max(self.lastCommittedPlaylistsReadVersion, playlistsWriteVersion)
+                    self.mergePlaylistsPreservingThumbnails(playlists, existing: existingPlaylists)
+                    self.playlistsOwnerNamespace = namespace
+                    self.playlistsLoadedFromNetworkNamespace = namespace
+                    self.playlistsError = nil
+                    await self.snapshotCache.save(self.userPlaylists, key: "user_playlists", namespace: namespace)
+                }
+            }
+            guard !self.isSigningOut,
+                  generation == self.sessionGeneration,
+                  self.sidebarMetadataRequestID == requestID,
+                  !Task.isCancelled,
+                  self.auth.isAuthenticated,
+                  self.currentCacheNamespace == namespace else { return }
+
+            if let page = watchLaterPage {
+                let complete = page.continuation == nil
+                if !complete, self.pendingWatchLaterDiskMergeNamespace == namespace {
+                    let cached = await self.snapshotCache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace)
+                    guard !self.isSigningOut, generation == self.sessionGeneration, self.sidebarMetadataRequestID == requestID,
+                          !Task.isCancelled, self.auth.isAuthenticated, self.currentCacheNamespace == namespace else { return }
+                    self.library.watchLater.seed(cached ?? [])
+                }
+                let membership = self.library.watchLater
+                if membership.applyPage(Set(page.items.map(\.id)), at: sidebarRead, complete: complete) {
+                    self.feedStores[.watchLater]?.receiveWatchLaterPage(
+                        page, readVersion: sidebarRead,
+                        isVisible: self.activeVideoTabID == nil && self.navigationPath.isEmpty && self.activeFeedSource == .watchLater
+                    )
+                    self.watchLaterSaveTask?.cancel()
+                    self.watchLaterSaveTask = nil
+                    self.pendingWatchLaterDiskMergeNamespace = nil
+                    await self.snapshotCache.save(membership.ids, key: "watch_later_ids", namespace: namespace)
+                }
+            }
+            guard !self.isSigningOut,
+                  generation == self.sessionGeneration,
+                  self.sidebarMetadataRequestID == requestID,
+                  !Task.isCancelled,
+                  self.auth.isAuthenticated,
+                  self.currentCacheNamespace == namespace else { return }
+
+            if let account {
+                self.accountInfoWriteVersion &+= 1
+                self.accountInfoLoadedFromNetworkNamespace = namespace
+                self.accountInfo = account
+                self.loadAccountAvatar(for: account, generation: generation)
+                self.syncAdBlockStateFromAccountContext()
+                await self.snapshotCache.save(account, key: "account_info", namespace: namespace)
+            }
         }
         sidebarMetadataTask = task
-
-        let (subscriptions, playlists, account, watchLaterPage) = await task.value
-
-        if generation == sessionGeneration, sidebarMetadataRequestID == requestID {
-            sidebarMetadataTask = nil
-            isLoadingSidebarMetadata = false
-        }
-        guard !isSigningOut,
-              generation == sessionGeneration,
-              sidebarMetadataRequestID == requestID,
-              !Task.isCancelled,
-              auth.isAuthenticated,
-              currentCacheNamespace == namespace else {
-            return
-        }
-
-        if let subscriptions {
-            let membership = library.subscriptions
-            membership.applyPage(Set(subscriptions.channels.map(\.id)), at: channelsRead, complete: false)
-            for id in subscriptions.unsubscribedIDs {
-                membership.observe(id, value: false, at: channelsRead)
-            }
-            mergeChannelSummaries(subscriptions.channels + subscribedChannels)
-            persistSubscribedChannels(subscribedChannels, namespace: namespace)
-        }
-        guard !isSigningOut,
-              generation == sessionGeneration,
-              sidebarMetadataRequestID == requestID,
-              !Task.isCancelled,
-              auth.isAuthenticated,
-              currentCacheNamespace == namespace else { return }
-
-        if let playlists, playlistsStateWriteVersion == playlistsWriteVersion {
-            if let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation),
-               !isSigningOut,
-               generation == sessionGeneration,
-               sidebarMetadataRequestID == requestID,
-               playlistsStateWriteVersion == playlistsWriteVersion,
-               !Task.isCancelled,
-               auth.isAuthenticated,
-               currentCacheNamespace == namespace {
-                mergePlaylistsPreservingThumbnails(playlists, existing: existingPlaylists)
-                playlistsOwnerNamespace = namespace
-                await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
-            }
-        }
-        guard !isSigningOut,
-              generation == sessionGeneration,
-              sidebarMetadataRequestID == requestID,
-              !Task.isCancelled,
-              auth.isAuthenticated,
-              currentCacheNamespace == namespace else { return }
-
-        if let page = watchLaterPage {
-            let complete = page.continuation == nil
-            if !complete, pendingWatchLaterDiskMergeNamespace == namespace {
-                let cached = await snapshotCache.load(Set<String>.self, key: "watch_later_ids", namespace: namespace)
-                guard !isSigningOut, generation == sessionGeneration, sidebarMetadataRequestID == requestID,
-                      !Task.isCancelled, auth.isAuthenticated, currentCacheNamespace == namespace else { return }
-                library.watchLater.seed(cached ?? [])
-            }
-            let membership = library.watchLater
-            if membership.applyPage(Set(page.items.map(\.id)), at: sidebarRead, complete: complete) {
-                feedStores[.watchLater]?.receiveWatchLaterPage(
-                    page, readVersion: sidebarRead,
-                    isVisible: activeVideoTabID == nil && navigationPath.isEmpty && activeFeedSource == .watchLater
-                )
-                watchLaterSaveTask?.cancel()
-                watchLaterSaveTask = nil
-                pendingWatchLaterDiskMergeNamespace = nil
-                await snapshotCache.save(membership.ids, key: "watch_later_ids", namespace: namespace)
-            }
-        }
-        guard !isSigningOut,
-              generation == sessionGeneration,
-              sidebarMetadataRequestID == requestID,
-              !Task.isCancelled,
-              auth.isAuthenticated,
-              currentCacheNamespace == namespace else { return }
-
-        if let account {
-            accountInfo = account
-            loadAccountAvatar(for: account, generation: generation)
-            syncAdBlockStateFromAccountContext()
-            await snapshotCache.save(account, key: "account_info", namespace: namespace)
-        }
+        await task.value
     }
 
     private func loadAccountAvatar(for account: AccountInfo?, generation: UInt64) {
@@ -830,9 +917,12 @@ public final class AppState {
 
     public func refreshPlaylists(force: Bool = false) async {
         guard !isSigningOut, auth.isAuthenticated else { return }
-        if isLoadingPlaylists {
-            guard force else { return }
-            playlistRefreshTask?.cancel()
+        if let existingTask = playlistRefreshTask, !existingTask.isCancelled {
+            if !force {
+                await existingTask.value
+                return
+            }
+            existingTask.cancel()
             playlistRefreshTask = nil
         }
         let generation = sessionGeneration
@@ -842,39 +932,65 @@ public final class AppState {
         let playlistsWriteVersion = playlistsStateWriteVersion
         guard let namespace = currentCacheNamespace else { return }
         isLoadingPlaylists = true
+        playlistsError = nil
 
         let client = innerTube
-        let task = Task<[PlaylistSummary]?, Never> {
-            try? await client.fetchUserPlaylists()
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            defer {
+                if let self, self.sessionGeneration == generation, self.playlistRefreshRequestID == requestID {
+                    self.playlistRefreshTask = nil
+                    self.isLoadingPlaylists = false
+                }
+            }
+
+            do {
+                let playlists = try await client.fetchUserPlaylists()
+                guard let self,
+                      !self.isSigningOut,
+                      generation == self.sessionGeneration,
+                      self.playlistRefreshRequestID == requestID,
+                      playlistsWriteVersion > self.lastCommittedPlaylistsReadVersion,
+                      !Task.isCancelled,
+                      self.auth.isAuthenticated,
+                      self.currentCacheNamespace == namespace else {
+                    return
+                }
+
+                guard let existingPlaylists = await self.resolvePlaylistsForMerge(namespace: namespace, generation: generation),
+                      !self.isSigningOut,
+                      generation == self.sessionGeneration,
+                      self.playlistRefreshRequestID == requestID,
+                      playlistsWriteVersion > self.lastCommittedPlaylistsReadVersion,
+                      !Task.isCancelled,
+                      self.auth.isAuthenticated,
+                      self.currentCacheNamespace == namespace else {
+                    return
+                }
+                self.lastCommittedPlaylistsReadVersion = max(self.lastCommittedPlaylistsReadVersion, playlistsWriteVersion)
+                self.attemptedPlaylistThumbnailIDs.removeAll()
+                self.mergePlaylistsPreservingThumbnails(playlists, existing: existingPlaylists)
+                self.playlistsOwnerNamespace = namespace
+                self.playlistsLoadedFromNetworkNamespace = namespace
+                self.playlistsError = nil
+                await self.snapshotCache.save(self.userPlaylists, key: "user_playlists", namespace: namespace)
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    return
+                }
+                guard let self,
+                      !self.isSigningOut,
+                      generation == self.sessionGeneration,
+                      self.playlistRefreshRequestID == requestID,
+                      playlistsWriteVersion > self.lastCommittedPlaylistsReadVersion,
+                      self.auth.isAuthenticated,
+                      self.currentCacheNamespace == namespace else {
+                    return
+                }
+                self.playlistsError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
         }
         playlistRefreshTask = task
-        let playlists = await task.value
-
-        if generation == sessionGeneration, playlistRefreshRequestID == requestID {
-            playlistRefreshTask = nil
-            isLoadingPlaylists = false
-        }
-        guard !isSigningOut,
-              generation == sessionGeneration,
-              playlistRefreshRequestID == requestID,
-              playlistsStateWriteVersion == playlistsWriteVersion,
-              !Task.isCancelled,
-              auth.isAuthenticated,
-              currentCacheNamespace == namespace else {
-            return
-        }
-
-        if let playlists {
-            guard let existingPlaylists = await resolvePlaylistsForMerge(namespace: namespace, generation: generation),
-                  playlistRefreshRequestID == requestID,
-                  playlistsStateWriteVersion == playlistsWriteVersion else {
-                return
-            }
-            attemptedPlaylistThumbnailIDs.removeAll()
-            mergePlaylistsPreservingThumbnails(playlists, existing: existingPlaylists)
-            playlistsOwnerNamespace = namespace
-            await snapshotCache.save(userPlaylists, key: "user_playlists", namespace: namespace)
-        }
+        await task.value
     }
 
     public func loadLatestThumbnailIfNeeded(for playlist: PlaylistSummary) async {
@@ -1011,8 +1127,11 @@ public final class AppState {
         return openVideoTabs.first { $0.id == activePlayerTabID }
     }
 
-    public var openVideoTabVideoIDs: Set<String> {
-        Set(openVideoTabs.map { $0.video.id })
+    private func syncOpenVideoTabVideoIDs() {
+        let nextIDs = Set(openVideoTabs.map { $0.video.id })
+        if openVideoTabVideoIDs != nextIDs {
+            openVideoTabVideoIDs = nextIDs
+        }
     }
 
     public var canNavigateBack: Bool {
@@ -1022,8 +1141,6 @@ public final class AppState {
     public var browseTabTitle: String {
         if let lastRoute = navigationPath.last {
             switch lastRoute {
-            case .watch(let watchRoute):
-                return watchRoute.video.title
             case .playlist(let playlist):
                 return playlist.title
             }
@@ -1040,8 +1157,6 @@ public final class AppState {
     public var browseTabIcon: String {
         if let lastRoute = navigationPath.last {
             switch lastRoute {
-            case .watch:
-                return "play.rectangle"
             case .playlist:
                 return "list.bullet.rectangle"
             }
@@ -1083,6 +1198,7 @@ public final class AppState {
 
     public var isActiveFeedRefreshing: Bool {
         let _ = sessionGeneration
+        let _ = feedStoresRevision
         if activeVideoTabID != nil {
             return false
         }
@@ -1090,8 +1206,6 @@ public final class AppState {
             switch topRoute {
             case .playlist(let playlist):
                 return feedStores[.playlist(playlist)]?.isLoading ?? false
-            case .watch:
-                return false
             }
         }
         if selectedDestination == .playlists && submittedSearchQuery == nil {
@@ -1146,12 +1260,18 @@ public final class AppState {
                     self.pendingWatchLaterDiskMergeNamespace = nil
                 }
                 self.persistWatchLaterIDs(namespace: expectedNamespace)
+                // The user may already have returned while the stale first page
+                // was in flight. In that case there is no new appearance task.
+                if outcome.isFullRefresh, self.activeFeedSource == .watchLater {
+                    self.refreshLibraryFeedIfNeededOnBrowseView()
+                }
             },
             isSessionActive: isActive,
             shouldCommitPage: { _ in membership == nil || (isActive() && expectedNamespace != nil) }
         )
         created.libraryMembership = membership
         feedStores[source] = created
+        feedStoresRevision &+= 1
         touchFeedSource(source)
         trimFeedStoresIfNeeded()
         return created
@@ -1187,6 +1307,7 @@ public final class AppState {
             let victimSource = feedStoreOrder.remove(at: victimIndex)
             if let victimStore = feedStores.removeValue(forKey: victimSource) {
                 victimStore.reset()
+                feedStoresRevision &+= 1
             }
         }
     }
@@ -1291,6 +1412,11 @@ public final class AppState {
     }
 
     private func refreshLibraryFeedIfNeededOnBrowseView() {
+        if activeVideoTabID == nil,
+           navigationPath.isEmpty,
+           activeFeedSource == .watchLater {
+            feedStores[.watchLater]?.applyPendingWatchLaterPageIfNeeded()
+        }
         guard !isSigningOut,
               auth.isAuthenticated,
               activeVideoTabID == nil,
@@ -1338,11 +1464,12 @@ public final class AppState {
         tab.session.wasPlaying = true
         openVideoTabs[index] = tab
 
+        let switchingTabs = activePlayerTabID != tabID
         activePlayerTabID = tabID
         feedStores[.history]?.markStale()
-        // An explicit chapter selection must also seek when load reuses the
-        // same video (including zero and jumps within the resume tolerance).
-        if startSeconds != nil, playerEngine.currentVideoId == tab.video.id {
+        // load() may reuse the same player, even across tabs after autoplay.
+        // A different tab owns its own position, including zero.
+        if (switchingTabs || startSeconds != nil), playerEngine.currentVideoId == tab.video.id {
             playerEngine.seek(to: start)
         }
         playerEngine.load(
@@ -1386,7 +1513,8 @@ public final class AppState {
         let wasPlayerTab = (activePlayerTabID == tabID)
 
         openVideoTabs.remove(at: index)
-        watchStoresByTabID.removeValue(forKey: tabID)
+        syncOpenVideoTabVideoIDs()
+        watchStoresByTabID.removeValue(forKey: tabID)?.cancelReads()
         videoTabLastAccessedTick.removeValue(forKey: tabID)
 
         if pictureInPictureTabID == tabID {
@@ -1416,6 +1544,10 @@ public final class AppState {
 
     public func closeAllVideoTabs() {
         openVideoTabs.removeAll()
+        syncOpenVideoTabVideoIDs()
+        for store in watchStoresByTabID.values {
+            store.cancelReads()
+        }
         watchStoresByTabID.removeAll()
         videoTabAccessTick = 0
         videoTabLastAccessedTick.removeAll()
@@ -1457,21 +1589,13 @@ public final class AppState {
             return
         }
         guard !navigationPath.isEmpty else { return }
-        let removed = navigationPath.removeLast()
-        if case .watch = removed, activePlayerTabID == nil, !playerEngine.isPictureInPictureActive {
-            playerEngine.stop()
-        }
+        navigationPath.removeLast()
     }
 
     public func closeWatch() {
         if let activeVideoTabID {
             closeVideoTab(activeVideoTabID)
         }
-        var next = navigationPath
-        while let last = next.last, case .watch = last {
-            next.removeLast()
-        }
-        navigationPath = next
         if activePlayerTabID == nil && !playerEngine.isPictureInPictureActive {
             playerEngine.stop()
         }
@@ -1496,14 +1620,10 @@ public final class AppState {
         if let activePlayerTabID {
             pictureInPictureTabID = activePlayerTabID
             if let tab = activePlayerTab {
-                pictureInPictureRoute = WatchRoute(video: tab.video, startSeconds: tab.session.currentTime)
+                pictureInPictureRoute = WatchRoute(video: tab.video, startSeconds: effectiveTime(for: tab))
             }
             playerEngine.enterPictureInPicture()
             return
-        }
-        for case .watch(let route) in navigationPath.reversed() {
-            pictureInPictureRoute = route
-            break
         }
         playerEngine.enterPictureInPicture()
     }
@@ -1532,6 +1652,7 @@ public final class AppState {
 
         if let targetID, openVideoTabs.contains(where: { $0.id == targetID }) {
             activeVideoTabID = targetID
+            markVideoTabAccessed(targetID)
         } else if let activeVideoId = playerEngine.currentVideoId, !activeVideoId.isEmpty {
             let fallbackVideo: VideoItem
             if let savedRoute, savedRoute.video.id == activeVideoId {
@@ -1580,6 +1701,10 @@ public final class AppState {
         selectedSubscriptionChannel = channel
     }
 
+    public func existingWatchStore(for tabID: UUID) -> WatchStore? {
+        watchStoresByTabID[tabID]
+    }
+
     public func watchStore(for tab: VideoTab) -> WatchStore {
         if let existing = watchStoresByTabID[tab.id] {
             if existing.activeVideoId != tab.video.id {
@@ -1595,23 +1720,33 @@ public final class AppState {
         return created
     }
 
-    public func updateVideoTabMetadata(tabID: UUID, videoId: String, title: String, channelName: String) {
+    public func updateVideoTabMetadata(
+        tabID: UUID, videoId: String, title: String, channelName: String,
+        channelId: String? = nil, channelAvatarURL: URL? = nil
+    ) {
         guard let index = openVideoTabs.firstIndex(where: { $0.id == tabID }) else { return }
         var tab = openVideoTabs[index]
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanChannel = channelName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedId = videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? tab.video.id : videoId
+        // Autoplay retargets the tab separately. A late metadata callback must
+        // never retarget it back to the previous video or restore its owner.
+        guard resolvedId == tab.video.id else { return }
         let resolvedTitle = cleanTitle.isEmpty ? tab.video.title : cleanTitle
-        let resolvedChannel = cleanChannel.isEmpty ? tab.video.channelName : cleanChannel
-        guard resolvedId != tab.video.id || resolvedTitle != tab.video.title || resolvedChannel != tab.video.channelName else {
+        let ownerId = channelId ?? tab.video.channelId
+        let sameOwner = ownerId == tab.video.channelId
+        let resolvedChannel = cleanChannel.isEmpty && sameOwner ? tab.video.channelName : cleanChannel
+        let avatar = channelAvatarURL ?? (sameOwner ? tab.video.channelAvatarURL : nil)
+        guard !sameOwner || avatar != tab.video.channelAvatarURL
+                || resolvedTitle != tab.video.title || resolvedChannel != tab.video.channelName else {
             return
         }
         tab.video = VideoItem(
             id: resolvedId,
             title: resolvedTitle,
             channelName: resolvedChannel,
-            channelId: tab.video.channelId,
-            channelAvatarURL: tab.video.channelAvatarURL,
+            channelId: ownerId,
+            channelAvatarURL: avatar,
             thumbnailURL: tab.video.thumbnailURL ?? URL(string: "https://i.ytimg.com/vi/\(resolvedId)/hqdefault.jpg"),
             durationText: tab.video.durationText,
             viewsText: tab.video.viewsText,
@@ -1636,12 +1771,13 @@ public final class AppState {
             tab.session.duration = 0
             let updatedVideo = VideoItem(
                 id: videoId,
-                title: title.isEmpty ? tab.video.title : title,
-                channelName: channelName.isEmpty ? tab.video.channelName : channelName,
+                title: title,
+                channelName: channelName,
                 thumbnailURL: URL(string: "https://i.ytimg.com/vi/\(videoId)/hqdefault.jpg")
             )
             tab.video = updatedVideo
             openVideoTabs[index] = tab
+            syncOpenVideoTabVideoIDs()
             if let existingStore = watchStoresByTabID[playerTabID] {
                 existingStore.retarget(to: updatedVideo, savedToWatchLater: isVideoInWatchLater(videoId))
             }
@@ -1664,6 +1800,7 @@ public final class AppState {
         let snapshot = VideoPlayerSessionSnapshot(currentTime: max(0, startSeconds))
         let tab = VideoTab(video: video, session: snapshot)
         openVideoTabs.append(tab)
+        syncOpenVideoTabVideoIDs()
         markVideoTabAccessed(tab.id)
         return tab
     }
@@ -1691,7 +1828,8 @@ public final class AppState {
                 break
             }
             let removed = openVideoTabs.remove(at: victim.offset)
-            watchStoresByTabID.removeValue(forKey: removed.id)
+            syncOpenVideoTabVideoIDs()
+            watchStoresByTabID.removeValue(forKey: removed.id)?.cancelReads()
             videoTabLastAccessedTick.removeValue(forKey: removed.id)
         }
     }
@@ -1723,8 +1861,8 @@ public final class AppState {
            engineVideoId != tab.video.id {
             let updatedVideo = VideoItem(
                 id: engineVideoId,
-                title: playerEngine.currentTitle.isEmpty ? tab.video.title : playerEngine.currentTitle,
-                channelName: playerEngine.currentChannelName.isEmpty ? tab.video.channelName : playerEngine.currentChannelName,
+                title: playerEngine.currentTitle,
+                channelName: playerEngine.currentChannelName,
                 thumbnailURL: URL(string: "https://i.ytimg.com/vi/\(engineVideoId)/hqdefault.jpg")
             )
             tab.video = updatedVideo
@@ -1748,6 +1886,7 @@ public final class AppState {
             )
         }
         openVideoTabs[index] = tab
+        syncOpenVideoTabVideoIDs()
     }
 
     // MARK: - Search & Search History
@@ -1780,7 +1919,7 @@ public final class AppState {
             searchHistoryRemovedBeforeMergeQueries.removeAll()
         }
         searchHistoryClearedBeforeMerge = false
-        searchHistoryRemovedBeforeMergeQueries.remove(trimmed)
+        searchHistoryRemovedBeforeMergeQueries.remove(trimmed.lowercased())
         searchHistoryMutationVersion &+= 1
         searchText = trimmed
         searchHistory.record(trimmed)
@@ -1809,8 +1948,10 @@ public final class AppState {
         }
         searchHistoryMutationVersion &+= 1
         searchHistory.remove(query)
-        if ownerChanged || pendingSearchHistoryDiskMergeNamespace == activeNamespace {
-            searchHistoryRemovedBeforeMergeQueries.insert(query)
+        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedQuery.isEmpty,
+           ownerChanged || pendingSearchHistoryDiskMergeNamespace == activeNamespace {
+            searchHistoryRemovedBeforeMergeQueries.insert(normalizedQuery)
         }
         persistSearchHistory(namespace: activeNamespace, mergeDiskCache: ownerChanged)
     }
@@ -1913,12 +2054,17 @@ public final class AppState {
         guard !cleared, let cached else {
             return current
         }
+        let removedLower = Set(
+            removedQueries
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
         var combined = current.queries
         var seenLower = Set(combined.map { $0.lowercased() })
         for query in cached.queries {
             if combined.count >= SearchHistory.maxCount { break }
             let lower = query.lowercased()
-            if removedQueries.contains(query) || seenLower.contains(lower) {
+            if removedLower.contains(lower) || seenLower.contains(lower) {
                 continue
             }
             seenLower.insert(lower)
@@ -1937,19 +2083,19 @@ public final class AppState {
         pendingWatchLaterDiskMergeNamespace = namespace
         guard let namespace else { return }
 
-        session.watchLater.onChange = { [weak self, weak session] id, saved in
+        session.watchLater.onChange = { [weak self, weak session] id, saved, _ in
             guard let self, self.library === session, self.currentCacheNamespace == namespace else { return }
             self.persistWatchLaterIDs(namespace: namespace)
             self.updateLibraryGrid(.watchLater, id: id, present: saved)
         }
-        session.likes.onChange = { [weak self, weak session] id, liked in
+        session.likes.onChange = { [weak self, weak session] id, liked, _ in
             guard let self, self.library === session, self.currentCacheNamespace == namespace else { return }
             self.updateLibraryGrid(.liked, id: id, present: liked)
         }
-        session.subscriptions.onChange = { [weak self, weak session] id, subscribed in
+        session.subscriptions.onChange = { [weak self, weak session] id, subscribed, snapshot in
             guard let self, self.library === session, self.currentCacheNamespace == namespace else { return }
             var channels = self.subscribedChannels
-            if subscribed, let summary = self.channelSummary(for: id) {
+            if subscribed, let summary = self.channelSummary(for: id) ?? snapshot, summary.id == id {
                 channels.append(summary)
             }
             self.mergeChannelSummaries(channels)
@@ -1969,14 +2115,7 @@ public final class AppState {
     }
 
     private func channelSummary(for id: String) -> ChannelSummary? {
-        for store in watchStoresByTabID.values where (store.details?.channelId ?? store.video.channelId) == id {
-            let title = store.activeChannelName
-            if !title.isEmpty {
-                return ChannelSummary(id: id, title: title,
-                                      avatarURL: store.details?.channelAvatarURL ?? store.video.channelAvatarURL)
-            }
-        }
-        return nil
+        watchStoresByTabID.values.lazy.compactMap(\.activeChannelSummary).first { $0.id == id }
     }
 
     private func mergeChannelSummaries(_ channels: [ChannelSummary]) {
@@ -2081,7 +2220,26 @@ public final class AppState {
     }
 
     public func saveToWatchLater(videoId: String) async {
-        guard !isSigningOut else { return }
+        try? await performWatchLaterEdit(videoId: videoId, add: true)
+    }
+
+    public func toggleWatchLater(videoId: String) async {
+        watchLaterActionError = nil
+        let add = !isVideoInWatchLater(videoId)
+        do {
+            try await performWatchLaterEdit(videoId: videoId, add: add)
+        } catch {
+            if error is CancellationError { return }
+            watchLaterActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
+    public func clearWatchLaterActionError() {
+        watchLaterActionError = nil
+    }
+
+    private func performWatchLaterEdit(videoId: String, add: Bool) async throws {
+        guard !isSigningOut, !Task.isCancelled else { return }
         guard auth.isAuthenticated else {
             auth.isShowingLoginSheet = true
             return
@@ -2093,26 +2251,22 @@ public final class AppState {
         let generation = sessionGeneration
         prepareLibrary(for: expectedNamespace)
         let membership = library.watchLater
-        let edit = membership.beginEdit(videoId, value: true)
-        do {
-            try await innerTube.editWatchLater(
-                videoId: videoId,
-                add: true,
-                expectedSessionNamespace: expectedNamespace
-            )
-            guard !isSigningOut,
-                  generation == sessionGeneration,
-                  currentCacheNamespace == expectedNamespace,
-                  !Task.isCancelled,
-                  auth.isAuthenticated else {
-                return
-            }
-            guard membership === library.watchLater else { return }
-            if !membership.confirm(edit) {
-                feedStores[.watchLater]?.markStale()
-            }
-        } catch {
-            // Preserve existing Watch Later state if network request fails.
+        let edit = membership.beginEdit(videoId, value: add)
+        try await innerTube.editWatchLater(
+            videoId: videoId,
+            add: add,
+            expectedSessionNamespace: expectedNamespace
+        )
+        // A successful response confirms a submitted write even if the caller was cancelled.
+        guard !isSigningOut,
+              generation == sessionGeneration,
+              currentCacheNamespace == expectedNamespace,
+              auth.isAuthenticated else {
+            return
+        }
+        guard membership === library.watchLater else { return }
+        if !membership.confirm(edit) {
+            feedStores[.watchLater]?.markStale()
         }
     }
 
@@ -2133,8 +2287,6 @@ public final class AppState {
             switch topRoute {
             case .playlist(let playlist):
                 await feedStore(for: .playlist(playlist)).refresh(using: innerTube, force: true)
-            case .watch:
-                watchRefreshID = UUID()
             }
             return
         }
@@ -2197,16 +2349,11 @@ public final class AppState {
         if activeVideoTabID == nil,
            navigationPath.isEmpty,
            let source = activeFeedSource,
-           let existing = feedStores[source],
-           existing.isStale(maxAge: 300) {
-            await existing.refresh(using: innerTube, force: false)
-        }
-    }
-
-    private func containsWatchRoute(in path: [DetailRoute]) -> Bool {
-        path.contains {
-            if case .watch = $0 { return true }
-            return false
+           let existing = feedStores[source] {
+            let needsErrorRecovery = existing.errorMessage != nil || existing.refreshErrorMessage != nil
+            if needsErrorRecovery || existing.isStale(maxAge: 300) {
+                await existing.refresh(using: innerTube, force: needsErrorRecovery)
+            }
         }
     }
 
@@ -2226,7 +2373,13 @@ public final class AppState {
         isSidebarPlaylistsExpanded = false
         navigationPath.removeAll()
         openVideoTabs.removeAll()
+        syncOpenVideoTabVideoIDs()
+        for store in watchStoresByTabID.values {
+            store.cancelReads()
+        }
         watchStoresByTabID.removeAll()
+        watchLaterActionError = nil
+        lastCommittedPlaylistsReadVersion = playlistsStateWriteVersion
         videoTabAccessTick = 0
         videoTabLastAccessedTick.removeAll()
         activeVideoTabID = nil
@@ -2244,9 +2397,12 @@ public final class AppState {
         searchHistoryClearedBeforeMerge = false
         accountInfo = nil
         accountAvatarImage = nil
+        accountInfoLoadedFromNetworkNamespace = nil
         subscribedChannels = []
         userPlaylists = []
+        playlistsError = nil
         playlistsOwnerNamespace = nil
+        playlistsLoadedFromNetworkNamespace = nil
         library = AccountLibrary()
         pendingWatchLaterDiskMergeNamespace = nil
         syncAdBlockStateFromAccountContext()
@@ -2257,6 +2413,8 @@ public final class AppState {
         sidebarMetadataRequestID &+= 1
         playlistRefreshRequestID &+= 1
         playlistsStateWriteVersion &+= 1
+        lastCommittedPlaylistsReadVersion = playlistsStateWriteVersion
+        accountInfoWriteVersion &+= 1
         channelsSaveTaskID &+= 1
         searchHistorySaveTaskID &+= 1
         watchLaterSaveTaskID &+= 1
@@ -2289,10 +2447,14 @@ public final class AppState {
     }
 
     private func resetAllFeeds() {
+        let hadStores = !feedStores.isEmpty
         for store in feedStores.values {
             store.reset()
         }
         feedStores.removeAll()
         feedStoreOrder.removeAll()
+        if hadStores {
+            feedStoresRevision &+= 1
+        }
     }
 }

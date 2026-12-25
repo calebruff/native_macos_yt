@@ -49,6 +49,10 @@ public actor ThumbnailPipeline {
     // upper bound also keeps the prefetch and displayed-image keys identical.
     public static let defaultCardThumbnailPoints: Int = 360
 
+    public static let maxDownloadBytes: Int = 10 * 1024 * 1024
+    private static let maxSourceImageDimension: Int = 8192
+    private static let maxSourcePixelCount: Int = 33_554_432
+
     public static func targetPixelSize(points: Int, displayScale: CGFloat) -> Int {
         max(120, Int(ceil(Double(points) * Double(max(1.0, displayScale)))))
     }
@@ -89,33 +93,135 @@ public actor ThumbnailPipeline {
     private let diskDirectory: URL
     private let maxDiskBytes: Int
     private let trimWriteInterval: Int
+    private final class DiskIOExecutor: Sendable {
+        private let queue = DispatchQueue(label: "Vela.thumbnail-disk-io", qos: .utility)
+        private let generation = Mutex<UInt64>(0)
+
+        func setGeneration(_ value: UInt64) {
+            generation.withLock { $0 = value }
+        }
+
+        func matchesGeneration(_ expected: UInt64) -> Bool {
+            generation.withLock { $0 == expected }
+        }
+
+        func run<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    continuation.resume(returning: work())
+                }
+            }
+        }
+
+        func sync<T>(_ work: () -> T) -> T {
+            queue.sync(execute: work)
+        }
+    }
+
+    private let diskExecutor = DiskIOExecutor()
     private var writesSinceLastTrim = 0
     private var estimatedDiskBytes: Int?
     private var cacheGeneration: UInt64 = 0
     private final class ImageRequest: Sendable {
-        let task: Task<CGImage?, Never>
-        // Cancellation can run off-actor while the shared task is suspended.
-        // Drop demand synchronously, before a racing response can start decoding.
-        private let consumers = Mutex<Set<UUID>>([])
+        let id: UUID
+        let startedAsPrefetch: Bool
+        private let taskBox = Mutex<Task<CGImage?, Never>?>(nil)
+        private struct DemandState {
+            var consumers: Set<UUID> = []
+            var cancelledOnZeroDemand = false
+        }
+        private let demandState = Mutex(DemandState())
 
-        init(task: Task<CGImage?, Never>) { self.task = task }
+        init(id: UUID = UUID(), startedAsPrefetch: Bool) {
+            self.id = id
+            self.startedAsPrefetch = startedAsPrefetch
+        }
 
-        var hasDemand: Bool { consumers.withLock { !$0.isEmpty } }
+        func setTask(_ task: Task<CGImage?, Never>) {
+            taskBox.withLock { $0 = task }
+        }
+
+        func cancel() {
+            let task = taskBox.withLock { $0 }
+            task?.cancel()
+        }
+
+        var hasDemand: Bool { demandState.withLock { !$0.consumers.isEmpty } }
+        var wasCancelledOnZeroDemand: Bool { demandState.withLock { $0.cancelledOnZeroDemand } }
 
         func result(prefetch: Bool, isolation: isolated (any Actor)? = #isolation) async -> CGImage? {
-            if prefetch { return await task.value }
-            let id = UUID()
-            consumers.withLock { _ = $0.insert(id) }
-            defer { consumers.withLock { _ = $0.remove(id) } }
+            guard let task = taskBox.withLock({ $0 }) else { return nil }
+            if prefetch {
+                guard !wasCancelledOnZeroDemand else { return nil }
+                return await task.value
+            }
+            let consumerID = UUID()
+            let joined = demandState.withLock { state -> Bool in
+                guard !state.cancelledOnZeroDemand else { return false }
+                state.consumers.insert(consumerID)
+                return true
+            }
+            guard joined else { return nil }
+            defer { _ = demandState.withLock { $0.consumers.remove(consumerID) } }
             return await withTaskCancellationHandler {
                 await task.value
             } onCancel: {
-                self.consumers.withLock { _ = $0.remove(id) }
+                let shouldCancel = self.demandState.withLock { state -> Bool in
+                    state.consumers.remove(consumerID)
+                    guard !self.startedAsPrefetch && state.consumers.isEmpty else {
+                        return false
+                    }
+                    state.cancelledOnZeroDemand = true
+                    return true
+                }
+                if shouldCancel {
+                    self.cancel()
+                }
             }
         }
     }
+    private final class InFlightDownload: Sendable {
+        let id: UUID
+        let task: Task<Data?, Never>
+        private struct State {
+            var holders: Set<UUID>
+            var cancelled = false
+        }
+        private let state: Mutex<State>
+
+        init(id: UUID = UUID(), task: Task<Data?, Never>, initialHolderID: UUID) {
+            self.id = id
+            self.task = task
+            self.state = Mutex(State(holders: [initialHolderID]))
+        }
+
+        func addHolderIfActive(_ holderID: UUID) -> Bool {
+            guard !task.isCancelled else { return false }
+            return state.withLock {
+                guard !$0.cancelled else { return false }
+                $0.holders.insert(holderID)
+                return true
+            }
+        }
+
+        /// Removes `holderID` if still present and marks cancelled when the last holder drops,
+        /// returning `true` only on that single last-holder transition.
+        func removeHolder(_ holderID: UUID) -> Bool {
+            state.withLock {
+                guard $0.holders.remove(holderID) != nil, $0.holders.isEmpty else {
+                    return false
+                }
+                $0.cancelled = true
+                return true
+            }
+        }
+
+        var hasHolders: Bool {
+            state.withLock { !$0.holders.isEmpty }
+        }
+    }
     private var inFlight: [String: ImageRequest] = [:]
-    private var inFlightDownloads: [String: Task<Data?, Never>] = [:]
+    private var inFlightDownloads: [String: InFlightDownload] = [:]
     private var prefetchTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     private let maxPrefetchTasks = 8
 
@@ -133,10 +239,7 @@ public actor ThumbnailPipeline {
         if let session {
             self.session = session
         } else {
-            let config = URLSessionConfiguration.default
-            config.httpMaximumConnectionsPerHost = 8
-            config.timeoutIntervalForRequest = 12
-            self.session = URLSession(configuration: config)
+            self.session = URLSession(configuration: Self.makeDefaultSessionConfiguration())
         }
 
         if let diskDirectory {
@@ -150,6 +253,18 @@ public actor ThumbnailPipeline {
         self.maxDiskBytes = max(0, maxDiskBytes)
         self.trimWriteInterval = max(1, trimWriteInterval)
         try? FileManager.default.createDirectory(at: self.diskDirectory, withIntermediateDirectories: true)
+    }
+
+    internal static func makeDefaultSessionConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.httpMaximumConnectionsPerHost = 8
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 30
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return config
     }
 
     private func startMemoryPressureMonitoring() {
@@ -198,6 +313,11 @@ public actor ThumbnailPipeline {
     }
 
     private func trimMemoryCache() {
+        if currentMemoryLimit == 0 {
+            memoryCache.removeAll()
+            memoryCacheBytes = 0
+            return
+        }
         while memoryCacheBytes > currentMemoryLimit || memoryCache.count > maxMemoryEntries {
             guard let victim = memoryCache.min(by: { $0.value.lastAccess < $1.value.lastAccess }) else { break }
             memoryCacheBytes -= victim.value.cost
@@ -206,7 +326,7 @@ public actor ThumbnailPipeline {
     }
 
     public func image(for url: URL, maxPixelSize: Int = 720) async -> CGImage? {
-        await image(for: url, maxPixelSize: maxPixelSize, prefetch: false)
+        await image(for: url, maxPixelSize: maxPixelSize, prefetch: false, allowPrefetchRetry: true)
     }
 
     private func shouldDecode(_ key: String, generation: UInt64) -> Bool {
@@ -214,51 +334,96 @@ public actor ThumbnailPipeline {
             (pressure == .normal || inFlight[key]?.hasDemand == true)
     }
 
-    private func image(for url: URL, maxPixelSize: Int, prefetch: Bool) async -> CGImage? {
-        guard !Task.isCancelled, !prefetch || pressure == .normal else { return nil }
+    private func clearInFlightIfMatching(memoryKey: String, request: ImageRequest) {
+        if inFlight[memoryKey] === request {
+            inFlight.removeValue(forKey: memoryKey)
+        }
+    }
+
+    private static func isAllowedThumbnailURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    private func image(
+        for url: URL,
+        maxPixelSize: Int,
+        prefetch: Bool,
+        allowPrefetchRetry: Bool = true
+    ) async -> CGImage? {
+        guard !Task.isCancelled,
+              Self.isAllowedThumbnailURL(url),
+              !prefetch || pressure == .normal else {
+            return nil
+        }
+        let clampedMaxPixelSize = max(1, maxPixelSize)
         let generation = cacheGeneration
-        let memoryKey = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
+        let memoryKey = Self.memoryCacheKey(for: url, maxPixelSize: clampedMaxPixelSize)
         if let cached = cachedImage(for: memoryKey) { return cached }
 
-        if let request = inFlight[memoryKey] {
+        if let request = inFlight[memoryKey], !request.wasCancelledOnZeroDemand {
             let existingResult = await request.result(prefetch: prefetch)
             guard cacheGeneration == generation, !Task.isCancelled else { return nil }
-            if let existingResult, !prefetch || pressure == .normal {
-                cacheImage(existingResult, for: memoryKey)
+            if let existingResult {
+                if !prefetch || pressure == .normal {
+                    cacheImage(existingResult, for: memoryKey)
+                }
+                return existingResult
             }
-            return existingResult
+            if !prefetch && allowPrefetchRetry && (request.startedAsPrefetch || request.wasCancelledOnZeroDemand) {
+                return await image(for: url, maxPixelSize: clampedMaxPixelSize, prefetch: false, allowPrefetchRetry: false)
+            }
+            return nil
         }
 
         let diskKey = Self.diskCacheKey(for: url)
         let diskURL = diskDirectory.appendingPathComponent(diskKey)
+        let executor = diskExecutor
+        let request = ImageRequest(startedAsPrefetch: prefetch)
 
         let task = Task<CGImage?, Never> {
+            defer {
+                self.clearInFlightIfMatching(memoryKey: memoryKey, request: request)
+            }
             guard self.shouldDecode(memoryKey, generation: generation) else { return nil }
-            if let diskData = Self.readDiskData(at: diskURL),
-               let decoded = Self.downsample(data: diskData, maxPixelSize: maxPixelSize) {
+
+            if let diskData = await executor.run({ Self.readDiskData(at: diskURL) }),
+               diskData.count <= Self.maxDownloadBytes,
+               let decoded = await Self.downsampleOffActor(data: diskData, maxPixelSize: clampedMaxPixelSize) {
                 guard !Task.isCancelled, self.cacheGeneration == generation else { return nil }
-                Self.touchDiskFile(at: diskURL)
+                await executor.run {
+                    guard executor.matchesGeneration(generation) else { return }
+                    Self.touchDiskFile(at: diskURL)
+                }
                 return decoded
             }
 
-            guard let data = await self.downloadOriginalData(for: url, diskKey: diskKey, generation: generation),
-                  self.shouldDecode(memoryKey, generation: generation),
-                  let decoded = Self.downsample(data: data, maxPixelSize: maxPixelSize) else {
+            let acquisition = await self.acquireDownload(for: url, diskKey: diskKey, generation: generation)
+            defer {
+                self.releaseDownloadHolder(diskKey: diskKey, downloadID: acquisition.download.id, holderID: acquisition.holderID)
+            }
+            guard let data = acquisition.data,
+                  self.shouldDecode(memoryKey, generation: generation) else {
                 return nil
             }
 
-            guard self.shouldDecode(memoryKey, generation: generation) else { return nil }
-            self.persistOriginalDataToDisk(data, at: diskURL, expectedGeneration: generation)
+            guard let decoded = await Self.downsampleOffActor(data: data, maxPixelSize: clampedMaxPixelSize),
+                  self.shouldDecode(memoryKey, generation: generation) else {
+                return nil
+            }
+
+            await self.persistOriginalDataToDisk(data, at: diskURL, expectedGeneration: generation)
             return decoded
         }
 
-        let request = ImageRequest(task: task)
+        request.setTask(task)
         inFlight[memoryKey] = request
         let result = await request.result(prefetch: prefetch)
-        guard cacheGeneration == generation else { return nil }
-        inFlight[memoryKey] = nil
-
-        guard !Task.isCancelled else { return nil }
+        guard cacheGeneration == generation, !Task.isCancelled else { return nil }
         if let result, !prefetch || pressure == .normal {
             cacheImage(result, for: memoryKey)
         }
@@ -267,10 +432,12 @@ public actor ThumbnailPipeline {
 
     public func prefetch(urls: [URL], maxPixelSize: Int = 720) {
         guard pressure == .normal, currentMemoryLimit > 0 else { return }
+        let clampedMaxPixelSize = max(1, maxPixelSize)
         let generation = cacheGeneration
         for url in urls.prefix(16) {
+            guard Self.isAllowedThumbnailURL(url) else { continue }
             guard prefetchTasks.count < maxPrefetchTasks else { break }
-            let key = Self.memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
+            let key = Self.memoryCacheKey(for: url, maxPixelSize: clampedMaxPixelSize)
             if memoryCache[key] != nil || inFlight[key] != nil || prefetchTasks[key] != nil { continue }
             let prefetchID = UUID()
             let task = Task(priority: .utility) {
@@ -280,7 +447,7 @@ public actor ThumbnailPipeline {
                     }
                 }
                 guard !Task.isCancelled, self.cacheGeneration == generation, self.pressure == .normal else { return }
-                _ = await self.image(for: url, maxPixelSize: maxPixelSize, prefetch: true)
+                _ = await self.image(for: url, maxPixelSize: clampedMaxPixelSize, prefetch: true, allowPrefetchRetry: false)
             }
             prefetchTasks[key] = (id: prefetchID, task: task)
         }
@@ -288,6 +455,7 @@ public actor ThumbnailPipeline {
 
     public func clearAll() {
         cacheGeneration &+= 1
+        diskExecutor.setGeneration(cacheGeneration)
         memoryCache.removeAll()
         memoryCacheBytes = 0
         memoryAccessTick = 0
@@ -296,20 +464,176 @@ public actor ThumbnailPipeline {
         }
         prefetchTasks.removeAll()
         for request in inFlight.values {
-            request.task.cancel()
+            request.cancel()
         }
         inFlight.removeAll()
-        for task in inFlightDownloads.values {
-            task.cancel()
+        for entry in inFlightDownloads.values {
+            entry.task.cancel()
         }
         inFlightDownloads.removeAll()
         writesSinceLastTrim = 0
         estimatedDiskBytes = 0
-        try? FileManager.default.removeItem(at: diskDirectory)
-        try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+        let dir = diskDirectory
+        diskExecutor.sync {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
     }
 
-    public func diskCacheUsage() -> Int {
+    public func diskCacheUsage() async -> Int {
+        let dir = diskDirectory
+        return await diskExecutor.run {
+            Self.computeDiskCacheUsage(in: dir)
+        }
+    }
+
+    @discardableResult
+    public func trimDiskCacheIfNeeded() async -> Int {
+        let generation = cacheGeneration
+        let dir = diskDirectory
+        let limit = maxDiskBytes
+        let remaining = await diskExecutor.run {
+            Self.performDiskTrim(in: dir, maxDiskBytes: limit)
+        }
+        if cacheGeneration == generation {
+            estimatedDiskBytes = remaining
+        }
+        return remaining
+    }
+
+    private func acquireDownload(
+        for url: URL,
+        diskKey: String,
+        generation: UInt64
+    ) async -> (download: InFlightDownload, holderID: UUID, data: Data?) {
+        let holderID = UUID()
+        let entry: InFlightDownload
+        if let existing = inFlightDownloads[diskKey], existing.addHolderIfActive(holderID) {
+            entry = existing
+        } else {
+            let downloadID = UUID()
+            let session = self.session
+            let downloadTask = Task<Data?, Never> {
+                let fetched = await Self.fetchDataOffActor(session: session, url: url)
+                if fetched == nil,
+                   self.inFlightDownloads[diskKey]?.id == downloadID {
+                    self.inFlightDownloads.removeValue(forKey: diskKey)
+                }
+                return fetched
+            }
+            let created = InFlightDownload(id: downloadID, task: downloadTask, initialHolderID: holderID)
+            inFlightDownloads[diskKey] = created
+            entry = created
+        }
+
+        let result = await withTaskCancellationHandler {
+            await entry.task.value
+        } onCancel: {
+            if entry.removeHolder(holderID) {
+                entry.task.cancel()
+            }
+        }
+        guard !Task.isCancelled, cacheGeneration == generation else {
+            return (entry, holderID, nil)
+        }
+        return (entry, holderID, result)
+    }
+
+    private func releaseDownloadHolder(diskKey: String, downloadID: UUID, holderID: UUID) {
+        guard let entry = inFlightDownloads[diskKey], entry.id == downloadID else { return }
+        _ = entry.removeHolder(holderID)
+        if !entry.hasHolders {
+            inFlightDownloads.removeValue(forKey: diskKey)
+        }
+    }
+
+    private func persistOriginalDataToDisk(_ data: Data, at diskURL: URL, expectedGeneration: UInt64) async {
+        guard cacheGeneration == expectedGeneration, maxDiskBytes > 0, data.count <= maxDiskBytes else { return }
+        let dir = diskDirectory
+        let limit = maxDiskBytes
+        let executor = diskExecutor
+        let writeOutcome = await executor.run { () -> (written: Bool, previousSize: Int) in
+            guard executor.matchesGeneration(expectedGeneration) else {
+                return (false, 0)
+            }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let previousSize = (try? diskURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            guard (try? data.write(to: diskURL, options: .atomic)) != nil else {
+                return (false, previousSize)
+            }
+            Self.touchDiskFile(at: diskURL)
+            return (true, previousSize)
+        }
+
+        guard writeOutcome.written, cacheGeneration == expectedGeneration else { return }
+
+        let needsTrim: Bool
+        if let currentEstimate = estimatedDiskBytes {
+            let updatedEstimate = max(0, currentEstimate - writeOutcome.previousSize) + data.count
+            estimatedDiskBytes = updatedEstimate
+            writesSinceLastTrim += 1
+            if updatedEstimate > limit || writesSinceLastTrim >= trimWriteInterval {
+                writesSinceLastTrim = 0
+                needsTrim = true
+            } else {
+                needsTrim = false
+            }
+        } else {
+            writesSinceLastTrim = 0
+            needsTrim = true
+        }
+
+        if needsTrim {
+            let remaining = await executor.run { () -> Int? in
+                guard executor.matchesGeneration(expectedGeneration) else { return nil }
+                return Self.performDiskTrim(in: dir, maxDiskBytes: limit)
+            }
+            if let remaining, cacheGeneration == expectedGeneration {
+                estimatedDiskBytes = remaining
+            }
+        }
+    }
+
+    private nonisolated static func fetchDataOffActor(session: URLSession, url: URL) async -> Data? {
+        guard !Task.isCancelled, isAllowedThumbnailURL(url) else { return nil }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, response) = try? await session.data(for: request),
+              !Task.isCancelled,
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              http.url.map(isAllowedThumbnailURL) ?? true else {
+            return nil
+        }
+        if http.expectedContentLength > Int64(maxDownloadBytes) || data.count > maxDownloadBytes || data.isEmpty {
+            return nil
+        }
+        if let rawContentType = http.value(forHTTPHeaderField: "Content-Type")?
+            .split(separator: ";")
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !rawContentType.isEmpty,
+           !rawContentType.hasPrefix("image/") {
+            return nil
+        }
+        return data
+    }
+
+    private nonisolated static func downsampleOffActor(data: Data, maxPixelSize: Int) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let decodeTask = Task.detached(priority: .utility) { () -> CGImage? in
+            guard !Task.isCancelled else { return nil }
+            return Self.downsample(data: data, maxPixelSize: maxPixelSize)
+        }
+        return await withTaskCancellationHandler {
+            await decodeTask.value
+        } onCancel: {
+            decodeTask.cancel()
+        }
+    }
+
+    private nonisolated static func computeDiskCacheUsage(in diskDirectory: URL) -> Int {
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: diskDirectory,
@@ -331,15 +655,13 @@ public actor ThumbnailPipeline {
         return total
     }
 
-    @discardableResult
-    public func trimDiskCacheIfNeeded() -> Int {
+    private nonisolated static func performDiskTrim(in diskDirectory: URL, maxDiskBytes: Int) -> Int {
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: diskDirectory,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles]
         ) else {
-            estimatedDiskBytes = 0
             return 0
         }
 
@@ -364,7 +686,6 @@ public actor ThumbnailPipeline {
         }
 
         guard totalBytes > maxDiskBytes else {
-            estimatedDiskBytes = totalBytes
             return totalBytes
         }
 
@@ -381,53 +702,7 @@ public actor ThumbnailPipeline {
                 totalBytes -= entry.size
             }
         }
-        estimatedDiskBytes = totalBytes
         return totalBytes
-    }
-
-    private func downloadOriginalData(for url: URL, diskKey: String, generation: UInt64) async -> Data? {
-        if let existing = inFlightDownloads[diskKey] {
-            let data = await existing.value
-            guard !Task.isCancelled, cacheGeneration == generation else { return nil }
-            return data
-        }
-
-        let downloadTask = Task<Data?, Never> { [session] in
-            var request = URLRequest(url: url)
-            request.cachePolicy = .returnCacheDataElseLoad
-            guard let (data, response) = try? await session.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode) else {
-                return nil
-            }
-            return data
-        }
-
-        inFlightDownloads[diskKey] = downloadTask
-        let result = await downloadTask.value
-        guard cacheGeneration == generation else { return nil }
-        inFlightDownloads[diskKey] = nil
-        return result
-    }
-
-    private func persistOriginalDataToDisk(_ data: Data, at diskURL: URL, expectedGeneration: UInt64) {
-        guard cacheGeneration == expectedGeneration, maxDiskBytes > 0, data.count <= maxDiskBytes else { return }
-        let previousSize = (try? diskURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        if (try? data.write(to: diskURL, options: .atomic)) != nil {
-            Self.touchDiskFile(at: diskURL)
-            if let currentEstimate = estimatedDiskBytes {
-                let updatedEstimate = max(0, currentEstimate - previousSize) + data.count
-                estimatedDiskBytes = updatedEstimate
-                writesSinceLastTrim += 1
-                if updatedEstimate > maxDiskBytes || writesSinceLastTrim >= trimWriteInterval {
-                    writesSinceLastTrim = 0
-                    trimDiskCacheIfNeeded()
-                }
-            } else {
-                writesSinceLastTrim = 0
-                trimDiskCacheIfNeeded()
-            }
-        }
     }
 
     private nonisolated static func readDiskData(at diskURL: URL) -> Data? {
@@ -442,17 +717,32 @@ public actor ThumbnailPipeline {
     }
 
     private static func downsample(data: Data, maxPixelSize: Int) -> CGImage? {
+        guard data.count <= maxDownloadBytes else { return nil }
+        let clampedMaxPixelSize = max(1, maxPixelSize)
         let sourceOptions: [CFString: Any] = [
             kCGImageSourceShouldCache: false
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
             return nil
         }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0,
+              height > 0,
+              width <= maxSourceImageDimension,
+              height <= maxSourceImageDimension else {
+            return nil
+        }
+        let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, pixelCount <= maxSourcePixelCount else {
+            return nil
+        }
         let downsampleOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            kCGImageSourceThumbnailMaxPixelSize: clampedMaxPixelSize
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, downsampleOptions as CFDictionary)
     }

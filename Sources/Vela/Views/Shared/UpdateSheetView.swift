@@ -61,10 +61,12 @@ struct UpdateSheetView: View {
             HStack {
                 Spacer()
                 Button("Отмена") {
+                    updater.cancelCheck()
                     updater.isShowingSheet = false
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
+                .keyboardShortcut(.cancelAction)
             }
 
         case .upToDate(let current):
@@ -97,6 +99,7 @@ struct UpdateSheetView: View {
                     primaryActionLabel("Готово")
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(.defaultAction)
             }
 
         case .available(let release):
@@ -106,7 +109,7 @@ struct UpdateSheetView: View {
                         .font(.headline)
 
                     if release.isPrerelease {
-                        Text("Pre-release")
+                        Text("Предрелиз")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 8)
@@ -126,7 +129,7 @@ struct UpdateSheetView: View {
                 }
 
                 ScrollView {
-                    Text(release.notes.isEmpty ? release.title : release.notes)
+                    Text(renderedReleaseNotes(release.notes.isEmpty ? release.title : release.notes))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -149,6 +152,7 @@ struct UpdateSheetView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(.primary)
+                    .keyboardShortcut(.cancelAction)
 
                     Button("На GitHub") {
                         NSWorkspace.shared.open(release.htmlURL)
@@ -164,6 +168,7 @@ struct UpdateSheetView: View {
                         primaryActionLabel("Обновить и перезапустить")
                     }
                     .buttonStyle(.plain)
+                    .keyboardShortcut(.defaultAction)
                 }
             }
 
@@ -195,6 +200,7 @@ struct UpdateSheetView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(.primary)
+                    .keyboardShortcut(.cancelAction)
                 }
             }
             .padding(.vertical, 4)
@@ -244,6 +250,7 @@ struct UpdateSheetView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(.primary)
+                    .keyboardShortcut(.cancelAction)
 
                     Button {
                         updater.checkForUpdates(presentSheet: true)
@@ -251,6 +258,7 @@ struct UpdateSheetView: View {
                         primaryActionLabel("Повторить")
                     }
                     .buttonStyle(.plain)
+                    .keyboardShortcut(.defaultAction)
                 }
             }
         }
@@ -264,5 +272,55 @@ struct UpdateSheetView: View {
             .padding(.vertical, 7)
             .background(Capsule().fill(Color.primary))
             .contentShape(Capsule())
+    }
+
+    private func renderedReleaseNotes(_ raw: String) -> AttributedString {
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+
+        var combined = AttributedString()
+        for (index, rawLine) in lines.enumerated() {
+            if index > 0 {
+                combined.append(AttributedString("\n"))
+            }
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let formattedLine: String
+            var isHeading = false
+
+            if let headingRange = trimmed.range(of: "^#{1,6}\\s+", options: .regularExpression) {
+                formattedLine = String(trimmed[headingRange.upperBound...])
+                isHeading = true
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                formattedLine = "• " + String(trimmed.dropFirst(2))
+            } else {
+                formattedLine = rawLine
+            }
+
+            var lineAttr: AttributedString
+            if let parsed = try? AttributedString(markdown: formattedLine, options: options) {
+                lineAttr = parsed
+            } else {
+                lineAttr = AttributedString(formattedLine)
+            }
+
+            for run in lineAttr.runs {
+                if let url = run.link {
+                    let scheme = url.scheme?.lowercased()
+                    if scheme != "http" && scheme != "https" {
+                        lineAttr[run.range].link = nil
+                    }
+                }
+            }
+            if isHeading {
+                lineAttr.inlinePresentationIntent = .stronglyEmphasized
+            }
+            combined.append(lineAttr)
+        }
+        return combined
     }
 }

@@ -1097,7 +1097,7 @@ struct InnerTubeClientTests {
         let requests = StubInnerTubeURLProtocol.Registry.shared.requests()
         #expect(requests.count == 2)
         #expect(requests[0].value(forHTTPHeaderField: "Authorization") != nil)
-        #expect(requests[1].value(forHTTPHeaderField: "Cookie")?.contains("SAPISID") == false)
+        #expect(requests[1].value(forHTTPHeaderField: "Cookie") == nil)
         #expect(requests[1].value(forHTTPHeaderField: "Authorization") == nil)
     }
 
@@ -1128,7 +1128,9 @@ struct InnerTubeClientTests {
         }
 
         let client = InnerTubeClient(credentials: initialCreds, session: Self.makeStubSession())
-        _ = try await client.fetchHome()
+        await #expect(throws: InnerTubeError.self) {
+            _ = try await client.fetchHome()
+        }
         _ = try await client.fetchHome()
 
         let requests = StubInnerTubeURLProtocol.Registry.shared.requests()

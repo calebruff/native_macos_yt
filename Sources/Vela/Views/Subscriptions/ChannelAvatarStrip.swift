@@ -2,20 +2,43 @@ import SwiftUI
 import VelaCore
 
 struct ChannelAvatarStrip: View {
+    private enum ScrollTarget: Hashable {
+        case all
+        case channel(String)
+    }
+
     let channels: [ChannelSummary]
     @Binding var selectedChannel: ChannelSummary?
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                allChannelsButton
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 10) {
+                    allChannelsButton
+                        .id(ScrollTarget.all)
 
-                ForEach(channels) { channel in
-                    channelChip(channel)
+                    ForEach(channels) { channel in
+                        channelChip(channel)
+                            .id(ScrollTarget.channel(channel.id))
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+            }
+            .onAppear {
+                if let id = selectedChannel?.id {
+                    proxy.scrollTo(ScrollTarget.channel(id), anchor: .center)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            .onChange(of: selectedChannel?.id) { _, newChannelID in
+                withAnimation(.easeOut(duration: 0.2)) {
+                    if let newChannelID {
+                        proxy.scrollTo(ScrollTarget.channel(newChannelID), anchor: .center)
+                    } else {
+                        proxy.scrollTo(ScrollTarget.all, anchor: .leading)
+                    }
+                }
+            }
         }
     }
 

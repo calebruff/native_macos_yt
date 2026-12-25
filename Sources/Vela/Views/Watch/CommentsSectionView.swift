@@ -107,20 +107,36 @@ struct CommentsSectionView: View {
             },
             nestedReplies: {
                 if let replies = store.expandedReplies[comment.id] {
+                    let isLoading = store.loadingRepliesFor.contains(comment.id)
+                    let error = store.repliesError(for: comment.id)
+                    let hasMore = store.hasMoreReplies(for: comment.id)
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(replies) { reply in
                             CommentBodyRow(comment: reply, avatarSize: 26)
                         }
-                        if store.hasMoreReplies(for: comment.id) {
-                            let error = store.repliesError(for: comment.id)
-                            if let error {
-                                Text(error).font(.caption).foregroundStyle(.secondary)
+                        if replies.isEmpty && !isLoading && error == nil && !hasMore {
+                            Text("Ответов пока нет.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let error {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if hasMore {
+                            HStack(spacing: 8) {
+                                Button(error == nil ? "Ещё ответы" : "Повторить") {
+                                    Task { await store.loadMoreReplies(for: comment.id, using: client) }
+                                }
+                                .controlSize(.small)
+                                .disabled(isLoading || store.isLoadingComments)
+
+                                if isLoading {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
                             }
-                            Button(error == nil ? "Ещё ответы" : "Повторить") {
-                                Task { await store.loadMoreReplies(for: comment.id, using: client) }
-                            }
-                            .controlSize(.small)
-                            .disabled(store.loadingRepliesFor.contains(comment.id) || store.isLoadingComments)
                         }
                     }
                     .padding(.top, 8)

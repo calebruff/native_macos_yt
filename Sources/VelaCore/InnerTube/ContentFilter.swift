@@ -28,7 +28,18 @@ public enum ContentFilter {
         "movieRenderer",
         "showRenderer",
         "compactRadioRenderer",
-        "compactPlaylistRenderer"
+        "compactPlaylistRenderer",
+        "searchPyvRenderer",
+        "displayAdRenderer",
+        "bannerPromoRenderer",
+        "brandVideoShelfRenderer",
+        "brandVideoSingletonRenderer",
+        "compactPromotedVideoRenderer",
+        "compactPromotedItemRenderer",
+        "gridRadioRenderer",
+        "gridPlaylistRenderer",
+        "gridMovieRenderer",
+        "gridShowRenderer"
     ]
 
     public static func isAllowedVideoURL(_ url: String?) -> Bool {
@@ -65,7 +76,8 @@ public enum ContentFilter {
             let cleanID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanID.isEmpty, !cleanTitle.isEmpty else { continue }
-            if let duration = item.durationText, duration.uppercased() == "SHORTS" {
+            if let duration = item.durationText,
+               duration.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "SHORTS" {
                 continue
             }
             if seenIDs.insert(cleanID).inserted {

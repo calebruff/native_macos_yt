@@ -5,6 +5,7 @@ import VelaCore
 struct VideoCardView: View {
     let video: VideoItem
     var isOpenInTab: Bool = false
+    var isSavedToWatchLater: Bool = false
     let onSelect: () -> Void
     let onOpenChannel: ((ChannelSummary) -> Void)?
     let onWatchLater: (() -> Void)?
@@ -39,16 +40,20 @@ struct VideoCardView: View {
             Button("Открыть видео", systemImage: "play.fill") {
                 onSelect()
             }
-            if let onOpenInBackgroundTab {
-                Button(
-                    isOpenInTab ? "Открыть вкладку в фоне" : "Открыть в новой вкладке",
-                    systemImage: "plus.rectangle.on.rectangle"
-                ) {
+            if isOpenInTab {
+                Button("Перейти к вкладке", systemImage: "arrow.up.right.square") {
+                    onSelect()
+                }
+            } else if let onOpenInBackgroundTab {
+                Button("Открыть в новой вкладке", systemImage: "plus.rectangle.on.rectangle") {
                     onOpenInBackgroundTab()
                 }
             }
             if let onWatchLater {
-                Button("Смотреть позже", systemImage: "bookmark") {
+                Button(
+                    isSavedToWatchLater ? "Удалить из «Смотреть позже»" : "Смотреть позже",
+                    systemImage: isSavedToWatchLater ? "bookmark.slash" : "bookmark"
+                ) {
                     onWatchLater()
                 }
             }
@@ -78,7 +83,7 @@ struct VideoCardView: View {
                     .frame(width: proxy.size.width, height: proxy.size.height)
                     .clipped()
 
-                if isOpenInTab {
+                if isOpenInTab && !isHovered {
                     VStack {
                         HStack {
                             Text("Во вкладке")
@@ -97,28 +102,43 @@ struct VideoCardView: View {
                     .padding(8)
                 }
 
-                if isHovered, let onOpenInBackgroundTab {
+                if isHovered, isOpenInTab || onOpenInBackgroundTab != nil {
                     VStack {
                         HStack {
                             Spacer()
-                            Button {
-                                onOpenInBackgroundTab()
-                            } label: {
-                                Label(
-                                    isOpenInTab ? "Во вкладке" : "Вкладка",
-                                    systemImage: isOpenInTab ? "checkmark" : "plus"
-                                )
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(Color.black.opacity(0.82))
-                                )
+                            if isOpenInTab {
+                                Button {
+                                    onSelect()
+                                } label: {
+                                    Label("Перейти к вкладке", systemImage: "arrow.up.right.square")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .fill(Color.black.opacity(0.82))
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help("Перейти к открытой вкладке")
+                            } else if let onOpenInBackgroundTab {
+                                Button {
+                                    onOpenInBackgroundTab()
+                                } label: {
+                                    Label("Вкладка", systemImage: "plus")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .fill(Color.black.opacity(0.82))
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help("Открыть в фоновой вкладке (⌘+клик или СКМ)")
                             }
-                            .buttonStyle(.plain)
-                            .help("Открыть в фоновой вкладке (⌘+клик или СКМ)")
                         }
                         Spacer()
                     }
@@ -170,8 +190,9 @@ struct VideoCardView: View {
         HStack(alignment: .top, spacing: 10) {
             if video.channelAvatarURL != nil || !video.channelName.isEmpty {
                 Button {
-                    if let channelId = video.channelId, !video.channelName.isEmpty {
-                        onOpenChannel?(
+                    if let channelId = video.channelId, !channelId.isEmpty,
+                       !video.channelName.isEmpty, let onOpenChannel {
+                        onOpenChannel(
                             ChannelSummary(
                                 id: channelId,
                                 title: video.channelName,
@@ -199,10 +220,29 @@ struct VideoCardView: View {
                     .multilineTextAlignment(.leading)
 
                 if !video.channelName.isEmpty {
-                    Text(video.channelName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if let channelId = video.channelId, !channelId.isEmpty, let onOpenChannel {
+                        Button {
+                            onOpenChannel(
+                                ChannelSummary(
+                                    id: channelId,
+                                    title: video.channelName,
+                                    avatarURL: video.channelAvatarURL
+                                )
+                            )
+                        } label: {
+                            Text(video.channelName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Открыть канал «\(video.channelName)»")
+                    } else {
+                        Text(video.channelName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
 
                 if !video.metadataLine.isEmpty {

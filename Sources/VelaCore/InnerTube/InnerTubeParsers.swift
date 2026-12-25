@@ -4,6 +4,10 @@ public enum InnerTubeParsers {
 
     private static func responseRoot(_ data: Data) throws -> JSONNode {
         let root = try JSONNode.parse(data: data)
+        return try validateResponseRoot(root)
+    }
+
+    private static func validateResponseRoot(_ root: JSONNode) throws -> JSONNode {
         let rootDict = root.dictionary
         guard !rootDict.isEmpty, rootDict["error"] == nil else {
             throw InnerTubeError.invalidResponse
@@ -30,24 +34,34 @@ public enum InnerTubeParsers {
         data: Data, allowShelfSections: Bool, libraryPlaylistID: String? = nil
     ) throws -> FeedPage {
         let root = try responseRoot(data)
+        return try parseFeed(root: root, allowShelfSections: allowShelfSections, libraryPlaylistID: libraryPlaylistID)
+    }
+
+    static func parseFeed(
+        root rawRoot: JSONNode, allowShelfSections: Bool, libraryPlaylistID: String? = nil
+    ) throws -> FeedPage {
+        let root = try validateResponseRoot(rawRoot)
         var items: [VideoItem] = []
         var pagination = Pagination()
         let lists = continuationLists(from: root)
         let roots = initialFeedRoots(from: root)
-        let playlist = try primaryPlaylistRows(in: roots, expectedID: libraryPlaylistID)
-        // A playlist owns its rows and its cursor. Sibling shelves and other
-        // commands in the same response are not part of that collection.
-        if let playlist {
-            try walkPlaylistRows(playlist, items: &items, pagination: &pagination)
-        } else if libraryPlaylistID != nil {
-            // Direct lists, grids and continuations also occur without a
-            // playlistVideoListRenderer. Do not merge unrelated list commands.
-            let sources = roots + lists
-            guard sources.count == 1, let source = sources.first else { throw InnerTubeError.invalidResponse }
-            let rows = source["richGridRenderer"]?["contents"] ?? source["gridRenderer"]?["items"] ?? source
-            try walkPlaylistRows(rows, items: &items, pagination: &pagination)
+        let effectiveLists: [JSONNode]
+        if !roots.isEmpty {
+            // When `contents` is present, ignore non-list/UI-only continuation commands
+            // (e.g. header/chrome reloads without feed rows or pagination pointers).
+            effectiveLists = lists.filter(containsFeedRowsOrContinuation)
         } else {
-            for node in roots + lists {
+            effectiveLists = lists
+        }
+        let sources = roots + effectiveLists
+        if sources.count == 1, let source = sources.first,
+           let match = try playlistRows(in: source, expectedID: libraryPlaylistID) {
+            try walkPlaylistRows(match.rows, strict: match.strict, items: &items, pagination: &pagination)
+        } else {
+            // Only generic feeds may combine unrelated sources. A library
+            // page must have a single owner for its rows and continuation.
+            guard libraryPlaylistID == nil else { throw InnerTubeError.invalidResponse }
+            for node in sources {
                 walkFeedNode(node, allowShelfSections: allowShelfSections, items: &items, pagination: &pagination)
             }
         }
@@ -64,26 +78,76 @@ public enum InnerTubeParsers {
         )
     }
 
-    private static func primaryPlaylistRows(in roots: [JSONNode], expectedID: String?) throws -> JSONNode? {
-        var rows: JSONNode?
-        func visit(_ node: JSONNode) throws {
-            if node.keys?.contains("playlistVideoListRenderer") == true {
-                guard let list = node["playlistVideoListRenderer"],
-                      let contents = list["contents"], contents.isArray, rows == nil else {
-                    throw InnerTubeError.invalidResponse
-                }
-                if let expectedID, let id = list["playlistId"]?.string, id != expectedID {
-                    throw InnerTubeError.invalidResponse
-                }
-                rows = contents
-                return
-            }
-            for key in ["sectionListRenderer", "itemSectionRenderer"] {
-                for child in node[key]?["contents"]?.array ?? [] { try visit(child) }
+    private struct PlaylistRowsMatch {
+        let rows: JSONNode
+        let strict: Bool
+    }
+
+    private static func containsFeedRowsOrContinuation(_ list: JSONNode) -> Bool {
+        for entry in list.array {
+            let content = entry["richItemRenderer"]?["content"] ?? entry
+            if content["continuationItemRenderer"] != nil
+                || content["lockupViewModel"] != nil
+                || content["playlistVideoRenderer"] != nil
+                || content["videoRenderer"] != nil
+                || content["gridVideoRenderer"] != nil
+                || content["compactVideoRenderer"] != nil
+                || content["playlistVideoListRenderer"] != nil {
+                return true
             }
         }
-        for root in roots { try visit(root) }
-        return rows
+        return false
+    }
+
+    // Follow only a single chain of primary sections. A playlist embedded in
+    // a mixed feed cannot take over the other sections or their pagination.
+    private static func playlistRows(in node: JSONNode, expectedID: String?) throws -> PlaylistRowsMatch? {
+        if node.keys?.contains("playlistVideoListRenderer") == true {
+            guard let list = node["playlistVideoListRenderer"],
+                  let contents = list["contents"], contents.isArray else {
+                throw InnerTubeError.invalidResponse
+            }
+            let hasPlaylistIDKey = list.keys?.contains("playlistId") == true
+            let listID = list["playlistId"]?.string
+            if let expectedID, hasPlaylistIDKey {
+                guard let listID, listID == expectedID else {
+                    throw InnerTubeError.invalidResponse
+                }
+            }
+            let isStrict = expectedID != nil || listID == nil || listID == "WL" || listID == "LL"
+            return PlaylistRowsMatch(rows: contents, strict: isStrict)
+        }
+
+        let section = node["sectionListRenderer"] ?? node["itemSectionRenderer"]
+        if let rows = section?["contents"], rows.isArray {
+            guard !rows.hasNullElements else { throw InnerTubeError.invalidResponse }
+            let primary = rows.array.filter { $0["shelfRenderer"] == nil && $0["richShelfRenderer"] == nil }
+            if primary.isEmpty {
+                // Allow explicitly empty sectionListRenderer/itemSectionRenderer contents for WL/LL,
+                // while rejecting shelf-only responses that carry no primary rows.
+                return (expectedID != nil && rows.array.isEmpty)
+                    ? PlaylistRowsMatch(rows: rows, strict: true)
+                    : nil
+            }
+            if primary.count == 1, let child = primary.first,
+               let nested = try playlistRows(in: child, expectedID: expectedID) {
+                return nested
+            }
+            // Only direct rows are valid here. walkPlaylistRows rejects a
+            // second container, including a list next to a separate cursor.
+            return expectedID != nil ? PlaylistRowsMatch(rows: rows, strict: true) : nil
+        }
+        guard expectedID != nil else { return nil }
+        if node["messageRenderer"] != nil {
+            return PlaylistRowsMatch(rows: JSONNode([]), strict: true)
+        }
+        if node.isArray {
+            return PlaylistRowsMatch(rows: node, strict: true)
+        }
+        if let gridRows = node["richGridRenderer"]?["contents"] ?? node["gridRenderer"]?["items"] {
+            return PlaylistRowsMatch(rows: gridRows, strict: true)
+        }
+        return nil
     }
 
     private static func isIncompletePlaylistVideo(_ video: JSONNode) -> Bool {
@@ -95,11 +159,14 @@ public enum InnerTubeParsers {
     }
 
     private static func walkPlaylistRows(
-        _ rows: JSONNode, items: inout [VideoItem], pagination: inout Pagination
+        _ rows: JSONNode, strict: Bool, items: inout [VideoItem], pagination: inout Pagination
     ) throws {
-        guard rows.isArray, !rows.hasNullElements else { throw InnerTubeError.invalidResponse }
+        guard rows.isArray else { throw InnerTubeError.invalidResponse }
+        if strict {
+            guard !rows.hasNullElements else { throw InnerTubeError.invalidResponse }
+        }
         let entries = rows.array
-        var sawListEntry = entries.isEmpty
+        var sawListEntry = entries.isEmpty || !strict
         for row in entries {
             let content = row["richItemRenderer"]?["content"] ?? row
             // Only direct row renderers can supply videos or a cursor.
@@ -107,15 +174,24 @@ public enum InnerTubeParsers {
             if let pointer = content["continuationItemRenderer"] {
                 pagination.record(pointer)
             } else if let lockup = content["lockupViewModel"] {
-                if let item = parseLockupViewModel(lockup) { items.append(item) }
+                if strict {
+                    if let item = try parseLockupVideo(lockup) { items.append(item) }
+                } else if let item = parseLockupViewModel(lockup) {
+                    items.append(item)
+                }
             } else if let video = content["playlistVideoRenderer"] ?? content["videoRenderer"]
                         ?? content["gridVideoRenderer"] ?? content["compactVideoRenderer"] {
                 if let item = parseLegacyVideoRenderer(video) {
                     items.append(item)
-                } else if isIncompletePlaylistVideo(video) {
+                } else if strict && isIncompletePlaylistVideo(video) {
                     throw InnerTubeError.invalidResponse
                 }
             } else if content["shelfRenderer"] != nil || content["richShelfRenderer"] != nil {
+                continue
+            } else if content["messageRenderer"] != nil {
+                sawListEntry = true
+                continue
+            } else if !strict {
                 continue
             } else if content.keys?.contains(where: ContentFilter.blockedContainerKeys.contains) != true {
                 throw InnerTubeError.invalidResponse
@@ -158,25 +234,42 @@ public enum InnerTubeParsers {
         return false
     }
 
-    private static func continuationLists(from root: JSONNode) -> [JSONNode] {
-        // Notifications share these envelopes with pagination. Follow only list commands.
+    private static func continuationLists(from root: JSONNode, rejectMalformed: Bool = false) throws -> [JSONNode] {
+        // Notifications and header reloads share these envelopes with pagination. Follow only list commands.
         var lists: [JSONNode] = []
-        func collect(_ command: JSONNode) {
+        func collect(_ command: JSONNode) throws {
             for key in ["appendContinuationItemsAction", "reloadContinuationItemsCommand"] {
-                if let items = command[key]?["continuationItems"], items.isArray {
+                guard let payload = command[key] else { continue }
+                if let slot = payload["slot"]?.string,
+                   slot.uppercased().contains("HEADER") {
+                    continue
+                }
+                if let items = payload["continuationItems"], items.isArray {
+                    if rejectMalformed, items.hasNullElements {
+                        throw InnerTubeError.invalidResponse
+                    }
                     lists.append(items)
+                } else if rejectMalformed {
+                    throw InnerTubeError.invalidResponse
                 }
             }
             for nested in command["commandExecutorCommand"]?["commands"]?.array ?? [] {
-                collect(nested)
+                try collect(nested)
+            }
+            for nested in command["serialCommand"]?["commands"]?.array ?? [] {
+                try collect(nested)
             }
         }
         for key in ["onResponseReceivedActions", "onResponseReceivedCommands", "onResponseReceivedEndpoints"] {
             for command in root[key]?.array ?? [] {
-                collect(command)
+                try collect(command)
             }
         }
         return lists
+    }
+
+    private static func continuationLists(from root: JSONNode) -> [JSONNode] {
+        (try? continuationLists(from: root, rejectMalformed: false)) ?? []
     }
 
     private static func initialFeedRoots(from root: JSONNode) -> [JSONNode] {
@@ -216,6 +309,21 @@ public enum InnerTubeParsers {
         return nodes
     }
 
+    private static func feedKeySortRank(_ key: String) -> Int {
+        switch key {
+        case "primaryContents", "content", "contents", "items", "results":
+            return 0
+        case "sectionListRenderer", "richGridRenderer", "gridRenderer", "itemSectionRenderer", "playlistVideoListRenderer":
+            return 1
+        case "richItemRenderer", "lockupViewModel", "videoRenderer", "gridVideoRenderer", "playlistVideoRenderer", "compactVideoRenderer":
+            return 2
+        case "continuationItemRenderer":
+            return 3
+        default:
+            return 4
+        }
+    }
+
     private static func walkFeedNode(
         _ node: JSONNode,
         allowShelfSections: Bool,
@@ -223,15 +331,20 @@ public enum InnerTubeParsers {
         pagination: inout Pagination
     ) {
         let dict = node.dictionary
-        // JSONNode.dictionary omits null values. Neither a null container
-        // nor a null row is proof of an empty playlist.
+        // JSONNode.dictionary omits null values. A null playlist container
+        // cannot prove an empty playlist.
         if let keys = node.keys,
-           (dict["playlistVideoListRenderer"] == nil && keys.contains("playlistVideoListRenderer"))
-            || (dict["playlistVideoRenderer"] == nil && keys.contains("playlistVideoRenderer")) {
+           dict["playlistVideoListRenderer"] == nil && keys.contains("playlistVideoListRenderer") {
             pagination.sawMalformedPlaylist = true
         }
         if !dict.isEmpty {
-            for (key, child) in dict {
+            let orderedKeys = dict.keys.sorted { lhs, rhs in
+                let lr = feedKeySortRank(lhs)
+                let rr = feedKeySortRank(rhs)
+                return lr != rr ? lr < rr : lhs < rhs
+            }
+            for key in orderedKeys {
+                guard let child = dict[key] else { continue }
                 if ContentFilter.blockedContainerKeys.contains(key) {
                     continue
                 }
@@ -254,10 +367,6 @@ public enum InnerTubeParsers {
                         items.append(video)
                     }
                 case "videoRenderer", "gridVideoRenderer", "playlistVideoRenderer", "compactVideoRenderer":
-                    if key == "playlistVideoRenderer", isIncompletePlaylistVideo(child) {
-                        // An incomplete playlist row cannot prove absence from a collection.
-                        pagination.sawMalformedPlaylist = true
-                    }
                     if let video = parseLegacyVideoRenderer(child) {
                         items.append(video)
                     }
@@ -283,9 +392,87 @@ public enum InnerTubeParsers {
         return token
     }
 
+    private static func extractContinuationToken(fromCommand command: JSONNode?, depth: Int = 0) -> String? {
+        guard let command, depth < 8 else { return nil }
+        if let token = usableToken(command["continuationCommand"]?["token"]?.string) {
+            return token
+        }
+        if let nested = command["innertubeCommand"],
+           let token = extractContinuationToken(fromCommand: nested, depth: depth + 1) {
+            return token
+        }
+        if let commands = command["commandExecutorCommand"]?["commands"]?.array {
+            for sub in commands {
+                if let token = extractContinuationToken(fromCommand: sub, depth: depth + 1) {
+                    return token
+                }
+            }
+        }
+        if let commands = command["serialCommand"]?["commands"]?.array {
+            for sub in commands {
+                if let token = extractContinuationToken(fromCommand: sub, depth: depth + 1) {
+                    return token
+                }
+            }
+        }
+        return nil
+    }
+
     private static func continuationToken(_ renderer: JSONNode) -> String? {
-        usableToken(renderer["continuationEndpoint"]?["continuationCommand"]?["token"]?.string)
-            ?? usableToken(renderer["button"]?["buttonRenderer"]?["command"]?["continuationCommand"]?["token"]?.string)
+        extractContinuationToken(fromCommand: renderer["continuationEndpoint"])
+            ?? extractContinuationToken(fromCommand: renderer["serviceEndpoint"])
+            ?? extractContinuationToken(fromCommand: renderer["button"]?["buttonRenderer"]?["command"])
+            ?? extractContinuationToken(fromCommand: renderer["button"]?["buttonRenderer"]?["serviceEndpoint"])
+            ?? extractContinuationToken(fromCommand: renderer["button"]?["buttonViewModel"]?["onTap"])
+            ?? extractContinuationToken(fromCommand: renderer["buttonViewModel"]?["onTap"])
+    }
+
+    private static func firstContinuationItemToken(in node: JSONNode, depth: Int = 0) -> String? {
+        guard depth < 32 else { return nil }
+        let dict = node.dictionary
+        if !dict.isEmpty {
+            if let renderer = dict["continuationItemRenderer"],
+               let token = continuationToken(renderer) {
+                return token
+            }
+            for key in dict.keys.sorted() where key != "continuationItemRenderer" {
+                if let child = dict[key],
+                   let token = firstContinuationItemToken(in: child, depth: depth + 1) {
+                    return token
+                }
+            }
+            return nil
+        }
+        for element in node.array {
+            if let token = firstContinuationItemToken(in: element, depth: depth + 1) {
+                return token
+            }
+        }
+        return nil
+    }
+
+    private static func firstContinuationCommandToken(in node: JSONNode, depth: Int = 0) -> String? {
+        guard depth < 32 else { return nil }
+        let dict = node.dictionary
+        if !dict.isEmpty {
+            if let command = dict["continuationCommand"],
+               let token = usableToken(command["token"]?.string) {
+                return token
+            }
+            for key in dict.keys.sorted() where key != "continuationCommand" {
+                if let child = dict[key],
+                   let token = firstContinuationCommandToken(in: child, depth: depth + 1) {
+                    return token
+                }
+            }
+            return nil
+        }
+        for element in node.array {
+            if let token = firstContinuationCommandToken(in: element, depth: depth + 1) {
+                return token
+            }
+        }
+        return nil
     }
 
     private struct Pagination {
@@ -309,9 +496,61 @@ public enum InnerTubeParsers {
         }
     }
 
+    private enum ThumbnailBadgeOutcome {
+        case ignore
+        case shorts
+        case live(String)
+        case duration(String)
+    }
+
+    private static func parseThumbnailBadge(_ badge: JSONNode) -> ThumbnailBadgeOutcome {
+        let badgeVM = badge["thumbnailBadgeViewModel"] ?? badge["badgeViewModel"] ?? badge
+        let rawText = badgeVM["text"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = (rawText?.isEmpty == false) ? rawText : nil
+        let style = badgeVM["badgeStyle"]?.string ?? badgeVM["style"]?.string
+        if ContentFilter.isShortsBadge(text, style: style) {
+            return .shorts
+        }
+        let upperText = text?.uppercased()
+        if style == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"
+            || style == "BADGE_STYLE_TYPE_LIVE_NOW"
+            || upperText == "LIVE"
+            || upperText == "В ЭФИРЕ" {
+            return .live(text ?? "LIVE")
+        }
+        if let text {
+            return .duration(text)
+        }
+        return .ignore
+    }
+
+    private static func extractPlaylistBadgeText(from thumbnailVM: JSONNode?) -> String? {
+        guard let overlays = thumbnailVM?["overlays"]?.array else { return nil }
+        for overlay in overlays {
+            let badges = overlay["thumbnailOverlayBadgeViewModel"]?["thumbnailBadges"]?.array
+                ?? overlay["thumbnailBottomOverlayViewModel"]?["badges"]?.array
+                ?? []
+            for badge in badges {
+                if case .duration(let label) = parseThumbnailBadge(badge) {
+                    return label
+                }
+            }
+        }
+        return nil
+    }
+
     public static func parseLockupViewModel(_ node: JSONNode) -> VideoItem? {
-        guard ContentFilter.isAllowedLockupContentType(node["contentType"]?.string) else {
-            return nil
+        try? parseLockupVideo(node)
+    }
+
+    // Filter non-video rows and Shorts deliberately. A missing ID or title
+    // on an otherwise eligible video makes a membership page incomplete.
+    private static func parseLockupVideo(_ node: JSONNode) throws -> VideoItem? {
+        if node.keys?.contains("contentType") == true {
+            guard let contentType = node["contentType"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  contentType == "LOCKUP_CONTENT_TYPE_VIDEO" else {
+                return nil
+            }
         }
 
         let onTap = node["rendererContext"]?["commandContext"]?["onTap"]?["innertubeCommand"]
@@ -322,13 +561,19 @@ public enum InnerTubeParsers {
         guard ContentFilter.isAllowedVideoURL(tapURL) else {
             return nil
         }
-        if node["contentType"] == nil, onTap?["browseEndpoint"] != nil, onTap?["watchEndpoint"] == nil {
+        let watchVideoID = onTap?["watchEndpoint"]?["videoId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasWatchVideoID = (watchVideoID?.isEmpty == false)
+        if onTap?["browseEndpoint"] != nil, !hasWatchVideoID {
             return nil
         }
-
-        let rawID = onTap?["watchEndpoint"]?["videoId"]?.string ?? node["contentId"]?.string
-        guard let videoId = rawID?.trimmingCharacters(in: .whitespacesAndNewlines), !videoId.isEmpty else {
-            return nil
+        if !hasWatchVideoID {
+            if node["contentImage"]?["collectionThumbnailViewModel"] != nil {
+                return nil
+            }
+            if let contentID = node["contentId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               contentID.hasPrefix("RD") {
+                return nil
+            }
         }
 
         let thumbnailVM = node["contentImage"]?["thumbnailViewModel"]
@@ -338,23 +583,29 @@ public enum InnerTubeParsers {
         var isLive = false
         var watchedProgress: Double?
 
+        func applyThumbnailBadges(_ badges: [JSONNode]) -> Bool {
+            for badge in badges {
+                switch parseThumbnailBadge(badge) {
+                case .shorts:
+                    return false
+                case .live(let label):
+                    isLive = true
+                    durationText = label
+                case .duration(let label):
+                    if durationText == nil {
+                        durationText = label
+                    }
+                case .ignore:
+                    break
+                }
+            }
+            return true
+        }
+
         if let overlays = thumbnailVM?["overlays"]?.array {
             for overlay in overlays {
                 if let badges = overlay["thumbnailOverlayBadgeViewModel"]?["thumbnailBadges"]?.array {
-                    for badge in badges {
-                        let badgeVM = badge["badgeViewModel"] ?? badge
-                        let text = badgeVM["text"]?.string
-                        let style = badgeVM["style"]?.string ?? badgeVM["badgeStyle"]?.string
-                        if ContentFilter.isShortsBadge(text, style: style) {
-                            return nil
-                        }
-                        if style == "BADGE_STYLE_TYPE_LIVE_NOW" || text?.uppercased() == "LIVE" || text?.uppercased() == "В ЭФИРЕ" {
-                            isLive = true
-                            durationText = text ?? "LIVE"
-                        } else if durationText == nil, let text, !text.isEmpty {
-                            durationText = text
-                        }
-                    }
+                    guard applyThumbnailBadges(badges) else { return nil }
                 }
 
                 if let bottomOverlay = overlay["thumbnailBottomOverlayViewModel"] {
@@ -362,20 +613,7 @@ public enum InnerTubeParsers {
                         watchedProgress = max(0.0, min(1.0, percent / 100.0))
                     }
                     if let badges = bottomOverlay["badges"]?.array {
-                        for badge in badges {
-                            let badgeVM = badge["thumbnailBadgeViewModel"] ?? badge["badgeViewModel"] ?? badge
-                            let text = badgeVM["text"]?.string
-                            let style = badgeVM["badgeStyle"]?.string ?? badgeVM["style"]?.string
-                            if ContentFilter.isShortsBadge(text, style: style) {
-                                return nil
-                            }
-                            if style == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE" || style == "BADGE_STYLE_TYPE_LIVE_NOW" || text?.uppercased() == "LIVE" {
-                                isLive = true
-                                durationText = text ?? "LIVE"
-                            } else if durationText == nil, let text, !text.isEmpty {
-                                durationText = text
-                            }
-                        }
+                        guard applyThumbnailBadges(badges) else { return nil }
                     }
                 }
 
@@ -385,10 +623,12 @@ public enum InnerTubeParsers {
             }
         }
 
+        let rawID = onTap?["watchEndpoint"]?["videoId"]?.string ?? node["contentId"]?.string
         let lockupMeta = node["metadata"]?["lockupMetadataViewModel"]
-        guard let title = lockupMeta?["title"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let videoId = rawID?.trimmingCharacters(in: .whitespacesAndNewlines), !videoId.isEmpty,
+              let title = lockupMeta?["title"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines),
               !title.isEmpty else {
-            return nil
+            throw InnerTubeError.invalidResponse
         }
 
         let decoratedAvatar = lockupMeta?["image"]?["decoratedAvatarViewModel"]
@@ -562,11 +802,17 @@ public enum InnerTubeParsers {
     }
 
     public static func parseSubscriptionPage(guideData: Data?, channelsBrowseData: Data?) -> SubscriptionPage {
+        let guideRoot = guideData.flatMap { try? responseRoot($0) }
+        let browseRoot = channelsBrowseData.flatMap { try? responseRoot($0) }
+        return parseSubscriptionPage(guideRoot: guideRoot, channelsBrowseRoot: browseRoot)
+    }
+
+    static func parseSubscriptionPage(guideRoot rawGuideRoot: JSONNode?, channelsBrowseRoot rawBrowseRoot: JSONNode?) -> SubscriptionPage {
         var channels: [ChannelSummary] = []
         var unsubscribedIDs: Set<String> = []
         var seenIDs: Set<String> = []
 
-        if let guideData, let guideRoot = try? JSONNode.parse(data: guideData) {
+        if let rawGuideRoot, let guideRoot = try? validateResponseRoot(rawGuideRoot) {
             let sections = guideRoot.collectAll(key: "guideSubscriptionsSectionRenderer")
             for section in sections {
                 for item in section["items"]?.array ?? [] {
@@ -587,19 +833,46 @@ public enum InnerTubeParsers {
             }
         }
 
-        if let channelsBrowseData, let browseRoot = try? JSONNode.parse(data: channelsBrowseData) {
+        var isComplete = false
+        if let rawBrowseRoot,
+           let browseRoot = try? validateResponseRoot(rawBrowseRoot) {
             // Only FEchannels' primary list represents subscriptions. Cards
             // in secondary contents, other tabs and recommendation shelves do not.
             var renderers: [JSONNode] = []
+            var parsedPrimaryBrowse = false
+            var sawContinuation = false
+            var sawMalformed = false
             func collectRows(_ node: JSONNode) {
+                if node.keys?.contains("continuationItemRenderer") == true {
+                    sawContinuation = true
+                    return
+                }
                 if let row = node["channelRenderer"] ?? node["gridChannelRenderer"] {
                     renderers.append(row)
                     return
                 }
-                for key in ["sectionListRenderer", "itemSectionRenderer", "gridRenderer", "richGridRenderer"] {
+                for key in ["sectionListRenderer", "itemSectionRenderer", "gridRenderer", "richGridRenderer", "expandedShelfContentsRenderer"] {
                     guard let section = node[key] else { continue }
-                    for item in (section["contents"] ?? section["items"])?.array ?? [] {
-                        collectRows(item)
+                    if let continuations = section["continuations"]?.array, !continuations.isEmpty {
+                        sawContinuation = true
+                    }
+                    if let list = section["contents"] ?? section["items"] {
+                        if list.hasNullElements {
+                            sawMalformed = true
+                        }
+                        for item in list.array {
+                            collectRows(item)
+                        }
+                    }
+                }
+                if let expanded = node["shelfRenderer"]?["content"]?["expandedShelfContentsRenderer"] {
+                    if let items = expanded["items"] {
+                        if items.hasNullElements {
+                            sawMalformed = true
+                        }
+                        for item in items.array {
+                            collectRows(item)
+                        }
                     }
                 }
                 if let content = node["richItemRenderer"]?["content"] { collectRows(content) }
@@ -608,9 +881,22 @@ public enum InnerTubeParsers {
                 if let browse = contents["twoColumnBrowseResultsRenderer"] ?? contents["singleColumnBrowseResultsRenderer"] {
                     let tabs = browse["tabs"]?.array.compactMap { $0["tabRenderer"] } ?? []
                     for tab in tabs where tab["selected"]?.bool == true || (tabs.count == 1 && tab["selected"] == nil) {
-                        if let content = tab["content"] { collectRows(content) }
+                        if let content = tab["content"] {
+                            parsedPrimaryBrowse = true
+                            collectRows(content)
+                        }
                     }
                 } else {
+                    let primaryKeys: Set<String> = [
+                        "sectionListRenderer",
+                        "itemSectionRenderer",
+                        "gridRenderer",
+                        "richGridRenderer",
+                        "expandedShelfContentsRenderer"
+                    ]
+                    if let keys = contents.keys, !Set(keys).isDisjoint(with: primaryKeys) {
+                        parsedPrimaryBrowse = true
+                    }
                     collectRows(contents)
                 }
             }
@@ -638,9 +924,15 @@ public enum InnerTubeParsers {
                     )
                 }
             }
+            isComplete = parsedPrimaryBrowse && !sawContinuation && !sawMalformed
         }
 
-        return SubscriptionPage(channels: channels, unsubscribedIDs: unsubscribedIDs)
+        let activeChannels = channels.filter { !unsubscribedIDs.contains($0.id) }
+        return SubscriptionPage(
+            channels: activeChannels,
+            unsubscribedIDs: unsubscribedIDs,
+            isComplete: isComplete
+        )
     }
 
     private static func parseGuideChannelEntry(_ entry: JSONNode) -> ChannelSummary? {
@@ -671,6 +963,12 @@ public enum InnerTubeParsers {
     // MARK: - User Playlists
 
     public static func parseUserPlaylists(browseData: Data?, guideData: Data?) -> [PlaylistSummary] {
+        let browseRoot = browseData.flatMap { try? responseRoot($0) }
+        let guideRoot = guideData.flatMap { try? responseRoot($0) }
+        return parseUserPlaylists(browseRoot: browseRoot, guideRoot: guideRoot)
+    }
+
+    static func parseUserPlaylists(browseRoot rawBrowseRoot: JSONNode?, guideRoot rawGuideRoot: JSONNode?) -> [PlaylistSummary] {
         var playlists: [PlaylistSummary] = []
         var seenIDs: Set<String> = []
 
@@ -690,30 +988,69 @@ public enum InnerTubeParsers {
             }
         }
 
-        if let browseData, let root = try? JSONNode.parse(data: browseData) {
-            for lockup in root.collectAll(key: "lockupViewModel") where lockup["contentType"]?.string == "LOCKUP_CONTENT_TYPE_PLAYLIST" {
-                let id = lockup["contentId"]?.string
-                    ?? lockup["rendererContext"]?["commandContext"]?["onTap"]?["innertubeCommand"]?["browseEndpoint"]?["browseId"]?.string
-                let meta = lockup["metadata"]?["lockupMetadataViewModel"]
-                let title = meta?["title"]?.textValue()
-                let thumb = (lockup["contentImage"]?["collectionThumbnailViewModel"]?["primaryThumbnail"]?["thumbnailViewModel"]
-                    ?? lockup["contentImage"]?["thumbnailViewModel"])?["image"]?.firstURL(preferringMaxWidth: 480)
-                let countBadge = lockup["contentImage"]?["collectionThumbnailViewModel"]?["primaryThumbnail"]?["thumbnailViewModel"]?["overlays"]?.array.first?["thumbnailOverlayBadgeViewModel"]?["thumbnailBadges"]?[0]?["badgeViewModel"]?["text"]?.string
-                appendIfValid(rawID: id, title: title, countText: countBadge, thumb: thumb)
+        func collectPlaylists(from node: JSONNode) {
+            let dict = node.dictionary
+            if !dict.isEmpty {
+                if let lockup = dict["lockupViewModel"] {
+                    if lockup["contentType"]?.string == "LOCKUP_CONTENT_TYPE_PLAYLIST" {
+                        let id = lockup["contentId"]?.string
+                            ?? lockup["rendererContext"]?["commandContext"]?["onTap"]?["innertubeCommand"]?["browseEndpoint"]?["browseId"]?.string
+                        let meta = lockup["metadata"]?["lockupMetadataViewModel"]
+                        let title = meta?["title"]?.textValue()
+                        let thumbnailVM = lockup["contentImage"]?["collectionThumbnailViewModel"]?["primaryThumbnail"]?["thumbnailViewModel"]
+                            ?? lockup["contentImage"]?["thumbnailViewModel"]
+                        let thumb = thumbnailVM?["image"]?.firstURL(preferringMaxWidth: 480)
+                        let countBadge = extractPlaylistBadgeText(from: thumbnailVM)
+                        appendIfValid(rawID: id, title: title, countText: countBadge, thumb: thumb)
+                    }
+                    return
+                }
+                if let renderer = dict["gridPlaylistRenderer"] ?? dict["playlistRenderer"] {
+                    let id = renderer["playlistId"]?.string
+                        ?? renderer["navigationEndpoint"]?["browseEndpoint"]?["browseId"]?.string
+                    let title = renderer["title"]?.textValue()
+                    let count = renderer["videoCountText"]?.textValue() ?? renderer["videoCountShortText"]?.textValue()
+                    let thumb = renderer["thumbnail"]?.firstURL(preferringMaxWidth: 480)
+                        ?? renderer["thumbnails"]?[0]?.firstURL(preferringMaxWidth: 480)
+                    appendIfValid(rawID: id, title: title, countText: count, thumb: thumb)
+                    return
+                }
+                for key in dict.keys.sorted() {
+                    if key == "shelfRenderer" || key == "richShelfRenderer"
+                        || key == "secondaryResults" || key == "feedNudgeRenderer" || key == "endorsementRenderer" {
+                        continue
+                    }
+                    if let child = dict[key] {
+                        collectPlaylists(from: child)
+                    }
+                }
+                return
             }
-
-            for renderer in root.collectAll(key: "gridPlaylistRenderer") + root.collectAll(key: "playlistRenderer") {
-                let id = renderer["playlistId"]?.string
-                    ?? renderer["navigationEndpoint"]?["browseEndpoint"]?["browseId"]?.string
-                let title = renderer["title"]?.textValue()
-                let count = renderer["videoCountText"]?.textValue() ?? renderer["videoCountShortText"]?.textValue()
-                let thumb = renderer["thumbnail"]?.firstURL(preferringMaxWidth: 480)
-                    ?? renderer["thumbnails"]?[0]?.firstURL(preferringMaxWidth: 480)
-                appendIfValid(rawID: id, title: title, countText: count, thumb: thumb)
+            for element in node.array {
+                collectPlaylists(from: element)
             }
         }
 
-        if let guideData, let guideRoot = try? JSONNode.parse(data: guideData) {
+        if let rawBrowseRoot, let root = try? validateResponseRoot(rawBrowseRoot) {
+            var targetRoots: [JSONNode] = []
+            if let browse = root["contents"]?["twoColumnBrowseResultsRenderer"]
+                ?? root["contents"]?["singleColumnBrowseResultsRenderer"],
+               let rawTabs = browse["tabs"]?.array {
+                let tabs = rawTabs.compactMap { $0["tabRenderer"] }
+                for tab in tabs where tab["selected"]?.bool == true || (tabs.count == 1 && tab["selected"] == nil) {
+                    if let content = tab["content"] {
+                        targetRoots.append(content)
+                    }
+                }
+            } else if let contents = root["contents"] {
+                targetRoots.append(contents)
+            }
+            for target in targetRoots {
+                collectPlaylists(from: target)
+            }
+        }
+
+        if let rawGuideRoot, let guideRoot = try? validateResponseRoot(rawGuideRoot) {
             for section in guideRoot.collectAll(key: "guideSectionRenderer") {
                 for entry in section.collectAll(key: "guideEntryRenderer") {
                     guard let browseId = entry["navigationEndpoint"]?["browseEndpoint"]?["browseId"]?.string,
@@ -733,7 +1070,10 @@ public enum InnerTubeParsers {
 
     public static func parsePlaylistLatestThumbnail(data: Data) throws -> URL? {
         let root = try JSONNode.parse(data: data)
+        return try parsePlaylistLatestThumbnail(root: root)
+    }
 
+    static func parsePlaylistLatestThumbnail(root: JSONNode) throws -> URL? {
         var isNewestFirst = false
         for sortMenu in root.collectAll(key: "sortFilterSubMenuRenderer") {
             for item in sortMenu["subMenuItems"]?.array ?? [] where item["selected"]?.bool == true {
@@ -746,7 +1086,7 @@ public enum InnerTubeParsers {
             }
         }
 
-        let page = try parseFeed(data: data, allowShelfSections: true)
+        let page = try parseFeed(root: root, allowShelfSections: true)
         if isNewestFirst {
             return page.items.first?.thumbnailURL
         }
@@ -763,7 +1103,7 @@ public enum InnerTubeParsers {
         return parseTopbarAvatarURL(node: root)
     }
 
-    private static func parseTopbarAvatarURL(node: JSONNode) -> URL? {
+    static func parseTopbarAvatarURL(node: JSONNode) -> URL? {
         for button in node.collectAll(key: "topbarMenuButtonRenderer") {
             if let avatarURL = button["avatar"]?.firstURL(preferringMaxWidth: 128) {
                 return avatarURL
@@ -772,7 +1112,7 @@ public enum InnerTubeParsers {
         return nil
     }
 
-    private static func parseIsPremiumFromTopbar(node: JSONNode) -> Bool? {
+    static func parseIsPremiumFromTopbar(node: JSONNode) -> Bool? {
         guard let logo = node.findFirst(key: "topbarLogoRenderer") else {
             return nil
         }
@@ -792,19 +1132,25 @@ public enum InnerTubeParsers {
     }
 
     public static func parseAccountInfo(accountMenuData: Data?, topbarData: Data?) -> AccountInfo {
+        let menuRoot = accountMenuData.flatMap { try? responseRoot($0) }
+        let topbarRoot = topbarData.flatMap { try? responseRoot($0) }
+        return parseAccountInfo(accountMenuRoot: menuRoot, topbarRoot: topbarRoot)
+    }
+
+    static func parseAccountInfo(accountMenuRoot rawMenuRoot: JSONNode?, topbarRoot rawTopbarRoot: JSONNode?) -> AccountInfo {
         var displayName: String?
         var handle: String?
         var avatarURL: URL?
         var isPremium = false
 
-        if let topbarData, let topbarRoot = try? JSONNode.parse(data: topbarData) {
+        if let rawTopbarRoot, let topbarRoot = try? validateResponseRoot(rawTopbarRoot) {
             if parseIsPremiumFromTopbar(node: topbarRoot) == true {
                 isPremium = true
             }
             avatarURL = parseTopbarAvatarURL(node: topbarRoot)
         }
 
-        if let accountMenuData, let menuRoot = try? JSONNode.parse(data: accountMenuData) {
+        if let rawMenuRoot, let menuRoot = try? validateResponseRoot(rawMenuRoot) {
             if parseIsPremiumFromTopbar(node: menuRoot) == true {
                 isPremium = true
             }
@@ -855,8 +1201,27 @@ public enum InnerTubeParsers {
 
     // MARK: - Watch Details (Minimal: Title, Channel, Actions, Description, Chapters, Comments Continuation)
 
+    private static func likeStatus(_ status: String?) -> Bool? {
+        switch status {
+        case "LIKE": true
+        case "DISLIKE", "INDIFFERENT": false
+        default: nil
+        }
+    }
+
     public static func parseWatchDetails(videoId: String, data: Data) throws -> WatchDetails {
         let root = try responseRoot(data)
+        return try parseWatchDetails(videoId: videoId, root: root)
+    }
+
+    static func parseWatchDetails(videoId: String, root rawRoot: JSONNode) throws -> WatchDetails {
+        let root = try validateResponseRoot(rawRoot)
+        // The returned details carry the requested ID. Validate explicit
+        // response identity before attaching any button state to that ID.
+        if let endpoint = root["currentVideoEndpoint"]?["watchEndpoint"],
+           endpoint.keys?.contains("videoId") == true, endpoint["videoId"]?.string != videoId {
+            throw InnerTubeError.invalidResponse
+        }
         // Only primary watch results describe this video, never secondaryResults.
         guard let primary = root["contents"]?["twoColumnWatchNextResults"]?["results"]?["results"]?["contents"],
               primary.isArray else {
@@ -919,18 +1284,15 @@ public enum InnerTubeParsers {
                                     likeEntityKeys.insert(key)
                                 }
                             }
-                            let toggleVM = segVM["likeButtonViewModel"]?["likeButtonViewModel"]?["toggleButtonViewModel"]?["toggleButtonViewModel"]
+                            let likeButton = segVM["likeButtonViewModel"]?["likeButtonViewModel"]
+                            let toggleVM = likeButton?["toggleButtonViewModel"]?["toggleButtonViewModel"]
                             let count = toggleVM?["defaultButtonViewModel"]?["buttonViewModel"]?["title"]?.string
                             if let count, !count.isEmpty {
                                 likeCountText = count
                             }
-                            if let toggled = toggleVM?["isTogglingDisabled"]?.bool, toggled == false,
-                               let status = segVM["likeButtonViewModel"]?["likeButtonViewModel"]?["likeStatusEntity"]?["likeStatus"]?.string {
-                                if status == "LIKE" {
-                                    buttonIsLiked = true
-                                } else if status == "DISLIKE" || status == "INDIFFERENT" {
-                                    buttonIsLiked = false
-                                }
+                            if toggleVM?["isTogglingDisabled"]?.bool != true,
+                               let status = likeStatus(likeButton?["likeStatusEntity"]?["likeStatus"]?.string) {
+                                buttonIsLiked = status
                             }
                         } else if let segLegacy = button["segmentedLikeDislikeButtonRenderer"] {
                             let toggle = segLegacy["likeButton"]?["toggleButtonRenderer"]
@@ -942,13 +1304,32 @@ public enum InnerTubeParsers {
                     }
 
                     for node in topButtons + flexItems + menuItems {
-                        let hasForeignTarget = node.collectAll(key: "playlistEditEndpoint").contains { endpoint in
-                            endpoint["playlistId"]?.string == "WL" && (endpoint["actions"]?.array ?? []).contains {
+                        let wlEndpoints = node.collectAll(key: "playlistEditEndpoint").filter {
+                            $0["playlistId"]?.string == "WL"
+                        }
+                        let hasForeignTarget = wlEndpoints.contains { endpoint in
+                            (endpoint["actions"]?.array ?? []).contains {
                                 targetsAnotherVideo($0, videoId: videoId)
                             }
                         }
-                        for keyName in ["watchLaterStatusEntityKey", "statusEntityKey"] {
-                            for keyNode in node.collectAll(key: keyName) {
+                        let parsedWL = parseWatchLaterState(from: node, videoId: videoId)
+                        let hasWatchLaterKey = !node.collectAll(key: "watchLaterStatusEntityKey").isEmpty
+                        let isWatchLaterNode = hasWatchLaterKey
+                            || parsedWL != nil
+                            || !wlEndpoints.isEmpty
+                            || nodeContainsWatchLaterIcon(node)
+
+                        for keyNode in node.collectAll(key: "watchLaterStatusEntityKey") {
+                            if let key = keyNode.string, !key.isEmpty {
+                                if hasForeignTarget {
+                                    foreignWatchLaterKeys.insert(key)
+                                } else {
+                                    watchLaterEntityKeys.insert(key)
+                                }
+                            }
+                        }
+                        if isWatchLaterNode {
+                            for keyNode in node.collectAll(key: "statusEntityKey") {
                                 if let key = keyNode.string, !key.isEmpty {
                                     if hasForeignTarget {
                                         foreignWatchLaterKeys.insert(key)
@@ -958,7 +1339,7 @@ public enum InnerTubeParsers {
                                 }
                             }
                         }
-                        if let parsedWL = parseWatchLaterState(from: node, videoId: videoId) {
+                        if let parsedWL {
                             buttonIsSavedToWatchLater = parsedWL
                         }
                     }
@@ -1070,11 +1451,11 @@ public enum InnerTubeParsers {
         for mutation in mutations {
             let mutationKey = mutation["entityKey"]?.string
             if let likeEntity = mutation["payload"]?["likeStatusEntity"],
-               let likeStatus = likeEntity["likeStatus"]?.string {
+               let liked = likeStatus(likeEntity["likeStatus"]?.string) {
                 likeCandidates.append(EntityStatusCandidate(
                     entityKey: mutationKey ?? likeEntity["key"]?.string,
                     targetId: likeEntity["videoId"]?.string,
-                    value: (likeStatus == "LIKE")
+                    value: liked
                 ))
             }
             if let subEntity = mutation["payload"]?["subscriptionStateEntity"],
@@ -1125,16 +1506,34 @@ public enum InnerTubeParsers {
 
         if commentsContinuation == nil, let panels = root["engagementPanels"]?.array {
             for panel in panels {
-                let panelRenderer = panel["engagementPanelSectionListRenderer"]
-                let panelId = panelRenderer?["panelIdentifier"]?.string
-                if panelId == "engagement-panel-comments-section" {
-                    if let count = panelRenderer?["header"]?["engagementPanelTitleHeaderRenderer"]?["contextualInfo"]?.textValue() {
-                        commentsCountText = commentsCountText ?? count
+                guard let panelRenderer = panel["engagementPanelSectionListRenderer"],
+                      panelRenderer["panelIdentifier"]?.string == "engagement-panel-comments-section" else {
+                    continue
+                }
+                if let count = panelRenderer["header"]?["engagementPanelTitleHeaderRenderer"]?["contextualInfo"]?.textValue() {
+                    commentsCountText = commentsCountText ?? count
+                }
+                if let content = panelRenderer["content"] {
+                    commentsContinuation = firstContinuationItemToken(in: content)
+                        ?? firstContinuationCommandToken(in: content)
+                }
+                if commentsContinuation == nil, let panelContents = panelRenderer["contents"] {
+                    commentsContinuation = firstContinuationItemToken(in: panelContents)
+                        ?? firstContinuationCommandToken(in: panelContents)
+                }
+                if commentsContinuation == nil {
+                    for key in panelRenderer.dictionary.keys.sorted()
+                    where key != "header" && key != "content" && key != "contents" {
+                        guard let child = panelRenderer[key] else { continue }
+                        if let token = firstContinuationItemToken(in: child)
+                            ?? firstContinuationCommandToken(in: child) {
+                            commentsContinuation = token
+                            break
+                        }
                     }
-                    if let token = panelRenderer?.collectAll(key: "continuationCommand")
-                        .lazy.compactMap({ usableToken($0["token"]?.string) }).first {
-                        commentsContinuation = token
-                    }
+                }
+                if commentsContinuation != nil {
+                    break
                 }
             }
         }
@@ -1182,6 +1581,18 @@ public enum InnerTubeParsers {
         }
     }
 
+    private static func nodeContainsWatchLaterIcon(_ node: JSONNode) -> Bool {
+        for iconKey in ["iconType", "iconName"] {
+            for candidate in node.collectAll(key: iconKey) {
+                if let name = candidate.string,
+                   name == "WATCH_LATER" || name == "WATCH_LATER_FILLED" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private static func parseWatchLaterState(from node: JSONNode, videoId: String) -> Bool? {
         func state(for action: JSONNode, requireTarget: Bool = false) -> Bool? {
             guard !targetsAnotherVideo(action, videoId: videoId) else { return nil }
@@ -1194,30 +1605,93 @@ public enum InnerTubeParsers {
             default: return nil
             }
         }
+
+        func iconSavedState(_ iconType: String?) -> Bool? {
+            switch iconType {
+            case "WATCH_LATER_FILLED": return true
+            case "WATCH_LATER": return false
+            default: return nil
+            }
+        }
+
+        func wlEndpoints(in container: JSONNode?) -> [JSONNode] {
+            guard let container else { return [] }
+            return container.collectAll(key: "playlistEditEndpoint")
+                .filter { $0["playlistId"]?.string == "WL" }
+        }
+
+        func actionState(in endpoints: [JSONNode]) -> Bool? {
+            for endpoint in endpoints {
+                for action in endpoint["actions"]?.array ?? [] {
+                    if let saved = state(for: action) {
+                        return saved
+                    }
+                }
+            }
+            return nil
+        }
+
+        if let rawToggleVM = node["toggleButtonViewModel"]
+            ?? node["menuFlexibleItemRenderer"]?["topLevelButton"]?["toggleButtonViewModel"] {
+            let toggleVM = rawToggleVM["toggleButtonViewModel"] ?? rawToggleVM
+            let defaultButton = toggleVM["defaultButtonViewModel"]?["buttonViewModel"]
+                ?? toggleVM["defaultButtonViewModel"]
+            let toggledButton = toggleVM["toggledButtonViewModel"]?["buttonViewModel"]
+                ?? toggleVM["toggledButtonViewModel"]
+
+            let defaultIcon = defaultButton?["iconName"]?.string ?? defaultButton?["icon"]?["iconType"]?.string
+            let toggledIcon = toggledButton?["iconName"]?.string ?? toggledButton?["icon"]?["iconType"]?.string
+            let defaultEndpoints = wlEndpoints(in: defaultButton)
+            let toggledEndpoints = wlEndpoints(in: toggledButton)
+
+            let isWatchLaterToggle = iconSavedState(defaultIcon) != nil
+                || iconSavedState(toggledIcon) != nil
+                || !defaultEndpoints.isEmpty
+                || !toggledEndpoints.isEmpty
+            if isWatchLaterToggle {
+                let allRelevantActions = (defaultEndpoints + toggledEndpoints)
+                    .flatMap { $0["actions"]?.array ?? [] }
+                guard !allRelevantActions.contains(where: { targetsAnotherVideo($0, videoId: videoId) }) else {
+                    return nil
+                }
+                let defaultState = actionState(in: defaultEndpoints) ?? iconSavedState(defaultIcon)
+                let toggledState = actionState(in: toggledEndpoints) ?? iconSavedState(toggledIcon)
+                if let isToggled = toggleVM["isToggled"]?.bool {
+                    if isToggled {
+                        return toggledState ?? defaultState.map { !$0 } ?? true
+                    } else {
+                        return defaultState ?? toggledState.map { !$0 } ?? false
+                    }
+                }
+                return defaultState
+            }
+        }
+
         if let toggle = node["toggleButtonRenderer"]
             ?? node["menuFlexibleItemRenderer"]?["topLevelButton"]?["toggleButtonRenderer"] {
-            let iconType = toggle["defaultIcon"]?["iconType"]?.string
-            let defaultPlaylistID = toggle["defaultServiceEndpoint"]?["playlistEditEndpoint"]?["playlistId"]?.string
-            let toggledPlaylistID = toggle["toggledServiceEndpoint"]?["playlistEditEndpoint"]?["playlistId"]?.string
-            let isWatchLaterToggle = iconType == "WATCH_LATER"
-                || iconType == "WATCH_LATER_FILLED"
-                || defaultPlaylistID == "WL"
-                || toggledPlaylistID == "WL"
+            let defaultIcon = toggle["defaultIcon"]?["iconType"]?.string
+            let toggledIcon = toggle["toggledIcon"]?["iconType"]?.string
+            let defaultEndpoints = wlEndpoints(in: toggle["defaultServiceEndpoint"])
+            let toggledEndpoints = wlEndpoints(in: toggle["toggledServiceEndpoint"])
+            let isWatchLaterToggle = iconSavedState(defaultIcon) != nil
+                || iconSavedState(toggledIcon) != nil
+                || !defaultEndpoints.isEmpty
+                || !toggledEndpoints.isEmpty
             if isWatchLaterToggle {
-                let relevantActions = toggle.collectAll(key: "playlistEditEndpoint")
-                    .filter { $0["playlistId"]?.string == "WL" }
+                let relevantActions = wlEndpoints(in: toggle)
                     .flatMap { $0["actions"]?.array ?? [] }
                 // A toggle anchored to another video is not evidence for this video.
                 guard !relevantActions.contains(where: { targetsAnotherVideo($0, videoId: videoId) }) else { return nil }
+                let defaultState = actionState(in: defaultEndpoints) ?? iconSavedState(defaultIcon)
+                let toggledState = actionState(in: toggledEndpoints) ?? iconSavedState(toggledIcon)
                 if let isToggled = toggle["isToggled"]?.bool {
-                    return isToggled
-                }
-                if let endpoint = toggle["defaultServiceEndpoint"]?["playlistEditEndpoint"],
-                   endpoint["playlistId"]?.string == "WL" {
-                    for action in endpoint["actions"]?.array ?? [] {
-                        if let saved = state(for: action) { return saved }
+                    if isToggled {
+                        return toggledState ?? defaultState.map { !$0 } ?? true
+                    } else {
+                        return defaultState ?? toggledState.map { !$0 } ?? false
                     }
                 }
+                return defaultState
             }
         }
 
@@ -1233,10 +1707,12 @@ public enum InnerTubeParsers {
 
     private static func parseEngagementChapters(from root: JSONNode) -> [VideoChapter] {
         guard let panels = root["engagementPanels"]?.array else { return [] }
-        var chapters: [VideoChapter] = []
 
-        for panel in panels {
+        func extractChapters(from panel: JSONNode) -> [VideoChapter] {
             let items = panel.collectAll(key: "macroMarkersListItemRenderer")
+            var result: [VideoChapter] = []
+            var seenIDs: Set<String> = []
+
             for (index, item) in items.enumerated() {
                 guard let title = item["title"]?.textValue()?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !title.isEmpty else {
@@ -1257,9 +1733,18 @@ public enum InnerTubeParsers {
                     continue
                 }
 
-                chapters.append(
+                var chapterID = "\(index)_\(safeIDSeconds)"
+                if !seenIDs.insert(chapterID).inserted {
+                    var suffix = 1
+                    while !seenIDs.insert("\(chapterID)_\(suffix)").inserted {
+                        suffix += 1
+                    }
+                    chapterID = "\(chapterID)_\(suffix)"
+                }
+
+                result.append(
                     VideoChapter(
-                        id: "\(index)_\(safeIDSeconds)",
+                        id: chapterID,
                         title: title,
                         startSeconds: startSeconds,
                         timeText: timeText,
@@ -1267,9 +1752,35 @@ public enum InnerTubeParsers {
                     )
                 )
             }
+            return result
         }
 
-        return chapters
+        let orderedPanels = panels.sorted { lhs, rhs in
+            chapterPanelPriority(lhs) < chapterPanelPriority(rhs)
+        }
+        for panel in orderedPanels {
+            let chapters = extractChapters(from: panel)
+            if !chapters.isEmpty {
+                return chapters
+            }
+        }
+        return []
+    }
+
+    private static func chapterPanelPriority(_ panel: JSONNode) -> Int {
+        guard let identifier = panel["engagementPanelSectionListRenderer"]?["panelIdentifier"]?.string?.lowercased() else {
+            return 3
+        }
+        if identifier == "engagement-panel-macro-markers-description-chapters" {
+            return 0
+        }
+        if identifier == "engagement-panel-macro-markers-auto-chapters" {
+            return 1
+        }
+        if identifier.contains("chapters") || identifier.contains("macro-markers") {
+            return 2
+        }
+        return 3
     }
 
     public static func parseChaptersFromDescription(_ description: String) -> [VideoChapter] {
@@ -1323,7 +1834,8 @@ public enum InnerTubeParsers {
     }
 
     public static func parseTimestampSeconds(_ text: String) -> TimeInterval? {
-        let rawParts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        let rawParts = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ":", omittingEmptySubsequences: false)
         guard rawParts.count == 2 || rawParts.count == 3 else {
             return nil
         }
@@ -1374,8 +1886,15 @@ public enum InnerTubeParsers {
 
     public static func parseComments(data: Data) throws -> CommentsPage {
         let root = try responseRoot(data)
-        let lists = continuationLists(from: root)
-        guard !lists.isEmpty else { throw InnerTubeError.invalidResponse }
+        return try parseComments(root: root)
+    }
+
+    static func parseComments(root rawRoot: JSONNode) throws -> CommentsPage {
+        let root = try validateResponseRoot(rawRoot)
+        let lists = try continuationLists(from: root, rejectMalformed: true)
+        guard !lists.isEmpty else {
+            throw InnerTubeError.invalidResponse
+        }
 
         // Step 1: Index comment entity mutations by entityKey
         var entityPayloads: [String: JSONNode] = [:]
@@ -1399,6 +1918,7 @@ public enum InnerTubeParsers {
                     .compactMap { $0["continuationItemRenderer"].flatMap(continuationToken) }
                     .first
                 let replyButtonText = replyRenderer?["viewReplies"]?["buttonRenderer"]?["text"]?.textValue()
+                    ?? replyRenderer?["viewReplies"]?["buttonViewModel"]?["title"]?.textValue()
 
                 if let viewModel = thread["commentViewModel"]?["commentViewModel"],
                    let comment = parseCommentViewModel(
@@ -1436,8 +1956,8 @@ public enum InnerTubeParsers {
             }
             // A valid sibling cannot make an unresolved row safe to drop.
             // Reject the batch so the caller retains both rows and retry token.
-            if comments.count == countBefore,
-               item["commentThreadRenderer"] != nil || item["commentViewModel"] != nil || item["commentRenderer"] != nil {
+            if comments.count == countBefore, let keys = item.keys,
+               keys.contains("commentThreadRenderer") || keys.contains("commentViewModel") || keys.contains("commentRenderer") {
                 throw InnerTubeError.invalidResponse
             }
         }
@@ -1460,13 +1980,15 @@ public enum InnerTubeParsers {
         let toolbar = payload["toolbar"]
 
         let commentId = properties?["commentId"]?.string ?? key
-        let contentText = properties?["content"]?["content"]?.string ?? ""
+        let contentText = properties?["content"]?.textValue() ?? ""
         let publishedText = properties?["publishedTime"]?.string ?? ""
         let authorName = author?["displayName"]?.string ?? ""
         let avatarURL = author?["avatarThumbnailUrl"]?.string.flatMap { JSONNode.normalizedURL(from: $0) }
         let isCreator = author?["isCreator"]?.bool ?? false
 
-        let rawLikes = toolbar?["likeCountNotliked"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawNotLiked = toolbar?["likeCountNotliked"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLiked = toolbar?["likeCountLiked"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLikes = (rawNotLiked?.isEmpty == false && rawNotLiked != "0") ? rawNotLiked : rawLiked
         let likeCountText = (rawLikes?.isEmpty == false && rawLikes != "0") ? rawLikes : nil
 
         let rawReplies = toolbar?["replyCount"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)

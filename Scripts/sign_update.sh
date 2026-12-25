@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULT_KEY_FILE="${VELA_UPDATE_PRIVATE_KEY_FILE:-$HOME/.config/vela/update-signing.key}"
+INFO_PLIST="$ROOT_DIR/Resources/Info.plist"
 
 usage() {
     cat <<'EOF'
@@ -29,31 +31,88 @@ KEY_FILE="$DEFAULT_KEY_FILE"
 ARTIFACT_PATH=""
 FORCE=0
 
+SAW_KEY_FILE=0
+
 case "$1" in
     --generate-key)
         MODE="generate"
         shift
         for arg in "$@"; do
-            if [[ "$arg" == "--force" ]]; then
-                FORCE=1
-            else
-                KEY_FILE="$arg"
-            fi
+            case "$arg" in
+                --force)
+                    FORCE=1
+                    ;;
+                -h|--help)
+                    usage
+                    exit 0
+                    ;;
+                -*)
+                    echo "Error: unknown option: $arg" >&2
+                    exit 1
+                    ;;
+                *)
+                    if [[ "$SAW_KEY_FILE" -eq 1 ]]; then
+                        echo "Error: unexpected argument: $arg" >&2
+                        exit 1
+                    fi
+                    KEY_FILE="$arg"
+                    SAW_KEY_FILE=1
+                    ;;
+            esac
         done
         ;;
     --public-key)
         MODE="public"
         shift
-        if [[ "${1:-}" != "" ]]; then
-            KEY_FILE="$1"
-        fi
+        for arg in "$@"; do
+            case "$arg" in
+                -h|--help)
+                    usage
+                    exit 0
+                    ;;
+                -*)
+                    echo "Error: unknown option: $arg" >&2
+                    exit 1
+                    ;;
+                *)
+                    if [[ "$SAW_KEY_FILE" -eq 1 ]]; then
+                        echo "Error: unexpected argument: $arg" >&2
+                        exit 1
+                    fi
+                    KEY_FILE="$arg"
+                    SAW_KEY_FILE=1
+                    ;;
+            esac
+        done
+        ;;
+    -*)
+        echo "Error: unknown option: $1" >&2
+        usage >&2
+        exit 1
         ;;
     *)
         ARTIFACT_PATH="$1"
         shift
-        if [[ "${1:-}" != "" ]]; then
-            KEY_FILE="$1"
-        fi
+        for arg in "$@"; do
+            case "$arg" in
+                -h|--help)
+                    usage
+                    exit 0
+                    ;;
+                -*)
+                    echo "Error: unknown option: $arg" >&2
+                    exit 1
+                    ;;
+                *)
+                    if [[ "$SAW_KEY_FILE" -eq 1 ]]; then
+                        echo "Error: unexpected argument: $arg" >&2
+                        exit 1
+                    fi
+                    KEY_FILE="$arg"
+                    SAW_KEY_FILE=1
+                    ;;
+            esac
+        done
         ;;
 esac
 
@@ -62,8 +121,8 @@ if [[ "$MODE" == "generate" ]]; then
         echo "Error: key already exists at $KEY_FILE (pass --force to overwrite)." >&2
         exit 1
     fi
-    mkdir -p "$(dirname "$KEY_FILE")"
     umask 077
+    mkdir -p "$(dirname "$KEY_FILE")"
     swift - "$KEY_FILE" <<'SWIFT'
 import CryptoKit
 import Foundation
@@ -107,12 +166,19 @@ if [[ ! -f "$ARTIFACT_PATH" ]]; then
     exit 1
 fi
 
-swift - "$ARTIFACT_PATH" "$KEY_FILE" <<'SWIFT'
+EXPECTED_PUBLIC_KEY=""
+if [[ -f "$INFO_PLIST" ]]; then
+    EXPECTED_PUBLIC_KEY="$(plutil -extract VelaUpdatePublicKey raw "$INFO_PLIST" 2>/dev/null || true)"
+fi
+
+swift - "$ARTIFACT_PATH" "$KEY_FILE" "$EXPECTED_PUBLIC_KEY" "$INFO_PLIST" <<'SWIFT'
 import CryptoKit
 import Foundation
 
 let filePath = CommandLine.arguments[1]
 let keyPath = CommandLine.arguments[2]
+let expectedPublicKey = CommandLine.arguments[3].trimmingCharacters(in: .whitespacesAndNewlines)
+let infoPlistPath = CommandLine.arguments[4]
 
 let fileURL = URL(fileURLWithPath: filePath)
 let rawKey = try String(contentsOfFile: keyPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -121,6 +187,14 @@ guard let keyData = Data(base64Encoded: rawKey) else {
     exit(1)
 }
 let privateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: keyData)
+let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
+if !expectedPublicKey.isEmpty && publicKeyBase64 != expectedPublicKey {
+    fputs(
+        "Error: signing key public key (\(publicKeyBase64)) does not match VelaUpdatePublicKey (\(expectedPublicKey)) in \(infoPlistPath).\n",
+        stderr
+    )
+    exit(1)
+}
 
 let handle = try FileHandle(forReadingFrom: fileURL)
 defer { try? handle.close() }

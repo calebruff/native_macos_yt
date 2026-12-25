@@ -186,7 +186,7 @@ struct AdBlockTests {
             forIdentifier: YouTubeAdBlockRules.ruleListIdentifier,
             encodedContentRuleList: YouTubeAdBlockRules.contentRuleListJSON
         )
-        #expect(YouTubeAdBlockRules.ruleListIdentifier == "app.vela.youtube-adblock.v2")
+        #expect(YouTubeAdBlockRules.ruleListIdentifier == "app.vela.youtube-adblock.v3")
         #expect(compiled != nil)
         #expect(compiled?.identifier == YouTubeAdBlockRules.ruleListIdentifier)
 

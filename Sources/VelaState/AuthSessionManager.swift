@@ -84,6 +84,7 @@ public final class AuthSessionManager: AuthSessionProviding {
 
     @ObservationIgnored private var sessionEpoch: UInt64 = 0
     @ObservationIgnored private var isSigningOut = false
+    @ObservationIgnored private var signOutTask: Task<Void, Never>?
     @ObservationIgnored public var onAccountWillChange: (@MainActor () -> Void)?
 
     public init(
@@ -171,10 +172,12 @@ public final class AuthSessionManager: AuthSessionProviding {
         }
 
         if parsed.cacheNamespace != previousNamespace {
-            onAccountWillChange?()
+            sessionEpoch &+= 1
+            let switchEpoch = sessionEpoch
             self.credentials = parsed
+            onAccountWillChange?()
             await innerTube.updateCredentials(parsed)
-            if sessionEpoch != epoch || isSigningOut {
+            if sessionEpoch != switchEpoch || isSigningOut {
                 await innerTube.updateCredentials(self.credentials)
                 return .unchanged
             }
@@ -213,11 +216,15 @@ public final class AuthSessionManager: AuthSessionProviding {
         revokingNamespace: String?,
         recordRevocation: Bool = true
     ) async -> Bool {
+        let wasAuthenticated = self.credentials.isAuthenticated
         sessionEpoch &+= 1
         let epoch = sessionEpoch
         isCheckingSession = false
         let empty = AuthCredentials(cookieHeader: "")
         self.credentials = empty
+        if wasAuthenticated {
+            onAccountWillChange?()
+        }
 
         if let revokingNamespace, !revokingNamespace.isEmpty {
             if recordRevocation {
@@ -271,27 +278,40 @@ public final class AuthSessionManager: AuthSessionProviding {
     }
 
     public func signOut() async {
+        if let existingTask = signOutTask {
+            await existingTask.value
+            return
+        }
+
         sessionEpoch &+= 1
         isSigningOut = true
         isCheckingSession = false
-        defer { isSigningOut = false }
-
         let empty = AuthCredentials(cookieHeader: "")
         self.credentials = empty
-        await innerTube.updateCredentials(empty)
 
-        let allCookies = await cookieStore.allCookies()
-        for cookie in allCookies {
-            if Self.isAuthSessionCookieDomain(cookie.domain) {
-                await cookieStore.deleteCookie(cookie)
+        let task = Task { @MainActor in
+            defer {
+                self.isSigningOut = false
+                self.signOutTask = nil
+            }
+
+            await self.innerTube.updateCredentials(empty)
+
+            let allCookies = await self.cookieStore.allCookies()
+            for cookie in allCookies {
+                if Self.isAuthSessionCookieDomain(cookie.domain) {
+                    await self.cookieStore.deleteCookie(cookie)
+                }
+            }
+
+            await self.snapshotCache.clearAll()
+            await self.thumbnailPipeline.clearAll()
+            if self.credentials == empty {
+                await self.innerTube.updateCredentials(empty)
             }
         }
-
-        await snapshotCache.clearAll()
-        await thumbnailPipeline.clearAll()
-        if self.credentials == empty {
-            await innerTube.updateCredentials(empty)
-        }
+        signOutTask = task
+        await task.value
     }
 
     public static func extractCredentials(

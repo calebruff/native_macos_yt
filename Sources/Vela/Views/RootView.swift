@@ -11,6 +11,8 @@ struct RootView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var isSearchHistoryPopoverVisible = false
     @State private var isHoveringSearchHistory = false
+    @State private var searchHistoryDismissTask: Task<Void, Never>?
+    @State private var authSheetMode: GoogleAuthSheetMode = .signIn
 
     private var isSidebarCollapsed: Bool {
         columnVisibility == .detailOnly
@@ -20,30 +22,14 @@ struct RootView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
         } detail: {
-            NavigationStack(path: $appState.navigationPath) {
-                detailShell(isTopNavigationLevel: appState.navigationPath.isEmpty) {
+            detailShell {
+                NavigationStack(path: $appState.navigationPath) {
                     detailContent
-                }
-                .navigationDestination(for: DetailRoute.self) { route in
-                    detailShell(isTopNavigationLevel: appState.navigationPath.last == route) {
-                        switch route {
-                        case .watch(let watchRoute):
-                            WatchView(
-                                appState: appState,
-                                tab: VideoTab(
-                                    video: watchRoute.video,
-                                    session: VideoPlayerSessionSnapshot(currentTime: watchRoute.startSeconds)
-                                )
-                            )
-                        case .playlist(let playlist):
-                            LibraryFeedView(
-                                appState: appState,
-                                source: .playlist(playlist),
-                                title: playlist.title,
-                                requiresAuth: true
-                            )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .navigationDestination(for: DetailRoute.self) { route in
+                            detailDestinationView(for: route)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                    }
                 }
             }
         }
@@ -51,49 +37,33 @@ struct RootView: View {
         .onChange(of: appState.searchFocusRequestID) { _, _ in
             if appState.isSearchExpanded {
                 isSearchFocused = true
-                if !appState.searchHistory.queries.isEmpty {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        isSearchHistoryPopoverVisible = true
-                    }
-                }
+                showSearchHistoryPopoverIfAvailable()
             }
         }
         .onChange(of: appState.isSearchExpanded) { _, expanded in
             if !expanded {
                 isSearchFocused = false
-                isSearchHistoryPopoverVisible = false
+                hideSearchHistoryPopover(animated: false)
             }
         }
         .onChange(of: isSearchFocused) { _, focused in
             if focused {
-                if !appState.searchHistory.queries.isEmpty {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        isSearchHistoryPopoverVisible = true
-                    }
-                }
+                showSearchHistoryPopoverIfAvailable()
             } else {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(160))
-                    if !isSearchFocused && !isHoveringSearchHistory {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            isSearchHistoryPopoverVisible = false
-                        }
-                    }
-                }
+                scheduleSearchHistoryPopoverDismiss()
             }
         }
-        .onChange(of: appState.navigationPath) { oldPath, newPath in
-            let hadWatch = oldPath.contains {
-                if case .watch = $0 { return true }
-                return false
+        .onChange(of: isHoveringSearchHistory) { _, hovering in
+            if hovering {
+                searchHistoryDismissTask?.cancel()
+                searchHistoryDismissTask = nil
+            } else if !isSearchFocused {
+                hideSearchHistoryPopover()
             }
-            let hasWatch = newPath.contains {
-                if case .watch = $0 { return true }
-                return false
-            }
-            if hadWatch && !hasWatch && appState.activePlayerTabID == nil && !appState.playerEngine.isPictureInPictureActive {
-                appState.playerEngine.stop()
-            }
+        }
+        .onDisappear {
+            searchHistoryDismissTask?.cancel()
+            searchHistoryDismissTask = nil
         }
         .sheet(
             isPresented: Binding(
@@ -101,10 +71,14 @@ struct RootView: View {
                 set: { appState.auth.isShowingLoginSheet = $0 }
             ),
             onDismiss: {
+                authSheetMode = .signIn
                 Task { await appState.syncSessionCookiesIfNeeded() }
             }
         ) {
-            GoogleSignInSheet(authManager: appState.auth) {
+            GoogleSignInSheet(
+                authManager: appState.auth,
+                mode: authSheetMode
+            ) {
                 Task { await appState.onAuthenticated() }
             }
         }
@@ -120,8 +94,55 @@ struct RootView: View {
     }
 
     @ViewBuilder
+    private func detailDestinationView(for route: DetailRoute) -> some View {
+        switch route {
+        case .playlist(let playlist):
+            let resolvedPlaylist = appState.userPlaylists.first(where: { $0.id == playlist.id }) ?? playlist
+            LibraryFeedView(
+                appState: appState,
+                source: .playlist(resolvedPlaylist),
+                title: resolvedPlaylist.title,
+                requiresAuth: true
+            )
+        }
+    }
+
+    private func showSearchHistoryPopoverIfAvailable() {
+        searchHistoryDismissTask?.cancel()
+        searchHistoryDismissTask = nil
+        guard !appState.searchHistory.queries.isEmpty else { return }
+        withAnimation(.easeOut(duration: 0.14)) {
+            isSearchHistoryPopoverVisible = true
+        }
+    }
+
+    private func hideSearchHistoryPopover(animated: Bool = true) {
+        searchHistoryDismissTask?.cancel()
+        searchHistoryDismissTask = nil
+        isHoveringSearchHistory = false
+        if animated {
+            withAnimation(.easeOut(duration: 0.14)) {
+                isSearchHistoryPopoverVisible = false
+            }
+        } else {
+            isSearchHistoryPopoverVisible = false
+        }
+    }
+
+    private func scheduleSearchHistoryPopoverDismiss() {
+        searchHistoryDismissTask?.cancel()
+        searchHistoryDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            searchHistoryDismissTask = nil
+            if !isSearchFocused && !isHoveringSearchHistory {
+                hideSearchHistoryPopover()
+            }
+        }
+    }
+
+    @ViewBuilder
     private func detailShell<Content: View>(
-        isTopNavigationLevel: Bool,
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         HStack(spacing: 0) {
@@ -143,8 +164,7 @@ struct RootView: View {
 
                 ZStack {
                     let showingVideoTab = (appState.activeVideoTab != nil)
-                    let shouldParkActivePlayerInBackground = isTopNavigationLevel
-                        && appState.activePlayerTabID != nil
+                    let shouldParkActivePlayerInBackground = appState.activePlayerTabID != nil
                         && appState.activeVideoTabID != appState.activePlayerTabID
                         && !appState.playerEngine.isPictureInPictureActive
 
@@ -194,20 +214,23 @@ struct RootView: View {
                 onSelectQuery: { query in
                     appState.submitSearch(query: query)
                     isSearchFocused = false
-                    isSearchHistoryPopoverVisible = false
+                    hideSearchHistoryPopover(animated: false)
                 },
                 onRemoveQuery: { query in
                     appState.removeSearchHistoryItem(query)
                 },
                 onClearAll: {
                     appState.clearSearchHistory()
-                    isSearchHistoryPopoverVisible = false
+                    hideSearchHistoryPopover(animated: false)
                 }
             )
             .padding(.top, 8)
             .padding(.trailing, 16)
             .onHover { hovering in
                 isHoveringSearchHistory = hovering
+            }
+            .onDisappear {
+                isHoveringSearchHistory = false
             }
             .transition(.opacity.combined(with: .move(edge: .top)))
         }
@@ -257,20 +280,17 @@ struct RootView: View {
                     .focused($isSearchFocused)
                     .simultaneousGesture(
                         TapGesture().onEnded {
-                            guard !appState.searchHistory.queries.isEmpty else { return }
-                            withAnimation(.easeOut(duration: 0.14)) {
-                                isSearchHistoryPopoverVisible = true
-                            }
+                            showSearchHistoryPopoverIfAvailable()
                         }
                     )
                     .onSubmit {
                         appState.submitSearch()
                         isSearchFocused = false
-                        isSearchHistoryPopoverVisible = false
+                        hideSearchHistoryPopover(animated: false)
                     }
                     .onExitCommand {
                         isSearchFocused = false
-                        isSearchHistoryPopoverVisible = false
+                        hideSearchHistoryPopover(animated: false)
                         appState.collapseSearch()
                     }
 
@@ -289,7 +309,7 @@ struct RootView: View {
 
                 Button {
                     isSearchFocused = false
-                    isSearchHistoryPopoverVisible = false
+                    hideSearchHistoryPopover(animated: false)
                     appState.collapseSearch()
                 } label: {
                     Image(systemName: "xmark")
@@ -315,7 +335,7 @@ struct RootView: View {
         } else {
             Button {
                 withAnimation(.easeOut(duration: 0.16)) {
-                    appState.expandSearch()
+                    appState.activateSearch()
                 }
             } label: {
                 Label("Поиск", systemImage: "magnifyingglass")
@@ -340,6 +360,7 @@ struct RootView: View {
                 }
                 Divider()
                 Button("Сменить аккаунт…") {
+                    authSheetMode = .switchAccount
                     appState.auth.isShowingLoginSheet = true
                 }
                 Button("Выйти из аккаунта", role: .destructive) {
@@ -347,6 +368,7 @@ struct RootView: View {
                 }
             } else {
                 Button("Войти через Google…") {
+                    authSheetMode = .signIn
                     appState.auth.isShowingLoginSheet = true
                 }
             }
@@ -514,10 +536,11 @@ struct RootView: View {
             case .playlists:
                 PlaylistsView(appState: appState)
             case .playlist(let playlist):
+                let resolvedPlaylist = appState.userPlaylists.first(where: { $0.id == playlist.id }) ?? playlist
                 LibraryFeedView(
                     appState: appState,
-                    source: .playlist(playlist),
-                    title: playlist.title,
+                    source: .playlist(resolvedPlaylist),
+                    title: resolvedPlaylist.title,
                     requiresAuth: true
                 )
             }
@@ -559,11 +582,34 @@ private struct YouTubeBrandBadge: View {
 }
 
 private enum ToolbarAvatarFactory {
+    private struct CacheKey: Equatable {
+        let imageID: ObjectIdentifier?
+        let fallbackName: String?
+        let isAuthenticated: Bool
+    }
+
+    @MainActor private static var cachedKey: CacheKey?
+    @MainActor private static var cachedImage: NSImage?
+
     @MainActor
     static func makeImage(cgImage: CGImage?, fallbackName: String?, isAuthenticated: Bool) -> NSImage? {
-        guard isAuthenticated else { return nil }
+        guard isAuthenticated else {
+            cachedKey = nil
+            cachedImage = nil
+            return nil
+        }
+
+        let key = CacheKey(
+            imageID: cgImage.map(ObjectIdentifier.init),
+            fallbackName: fallbackName,
+            isAuthenticated: isAuthenticated
+        )
+        if cachedKey == key, let cachedImage {
+            return cachedImage
+        }
 
         let size = NSSize(width: 26, height: 26)
+        var result: NSImage?
 
         if let cgImage {
             let image = NSImage(size: size, flipped: false) { rect in
@@ -594,10 +640,8 @@ private enum ToolbarAvatarFactory {
                 return true
             }
             image.isTemplate = false
-            return image
-        }
-
-        if let firstChar = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines).first {
+            result = image
+        } else if let firstChar = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines).first {
             let initial = String(firstChar).uppercased()
             let image = NSImage(size: size, flipped: false) { rect in
                 guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
@@ -622,10 +666,12 @@ private enum ToolbarAvatarFactory {
                 return true
             }
             image.isTemplate = false
-            return image
+            result = image
         }
 
-        return nil
+        cachedKey = key
+        cachedImage = result
+        return result
     }
 }
 
@@ -753,7 +799,7 @@ private struct CompactSidebarRailView: View {
             ForEach(libraryDestinations) { destination in
                 CompactSidebarRailButton(
                     destination: destination,
-                    isSelected: selectedDestination == destination,
+                    isSelected: isDestinationSelected(destination),
                     onSelect: { onSelect(destination) }
                 )
             }
@@ -768,6 +814,16 @@ private struct CompactSidebarRailView: View {
             Color(nsColor: .windowBackgroundColor)
                 .ignoresSafeArea(.container, edges: .top)
         )
+    }
+
+    private func isDestinationSelected(_ destination: SidebarDestination) -> Bool {
+        if selectedDestination == destination {
+            return true
+        }
+        if case .playlists = destination, case .playlist = selectedDestination {
+            return true
+        }
+        return false
     }
 }
 
@@ -923,43 +979,46 @@ private struct VideoTabChipView: View {
         let duration = appState.effectiveDuration(for: tab)
         let progress = duration > 0 ? min(1.0, max(0.0, currentTime / duration)) : 0
 
-        ZStack(alignment: .bottomLeading) {
-            HStack(spacing: 6) {
-                tabStatusIcon(isLoaded: isLoaded, isPiP: isPiP)
-                    .frame(width: 14, height: 14)
+        HStack(spacing: 6) {
+            tabStatusIcon(isLoaded: isLoaded, isPiP: isPiP)
+                .frame(width: 14, height: 14)
 
-                Text(tab.video.title.isEmpty ? "Видео" : tab.video.title)
-                    .font(.caption.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? .primary : .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+            Text(tab.video.title.isEmpty ? "Видео" : tab.video.title)
+                .font(.caption.weight(isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? .primary : .secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
 
-                if currentTime >= 1 || duration > 0 {
-                    Text(VideoTab.formatTimestamp(currentTime))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-
-                Button {
-                    appState.closeVideoTab(tab.id)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16, height: 16)
-                        .background(
-                            Circle()
-                                .fill(isHovered ? Color.primary.opacity(0.09) : Color.clear)
-                        )
-                }
-                .buttonStyle(.plain)
-                .opacity(isHovered || isSelected ? 1 : 0.55)
-                .help("Закрыть вкладку (⌘W)")
+            if currentTime >= 1 || duration > 0 {
+                Text(VideoTab.formatTimestamp(currentTime))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             }
-            .padding(.leading, 9)
-            .padding(.trailing, 6)
-            .padding(.vertical, 5)
 
+            Spacer(minLength: 0)
+
+            Button {
+                appState.closeVideoTab(tab.id)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .background(
+                        Circle()
+                            .fill(isHovered ? Color.primary.opacity(0.09) : Color.clear)
+                    )
+            }
+            .buttonStyle(.plain)
+            .opacity(isHovered || isSelected ? 1 : 0.55)
+            .help(isSelected ? "Закрыть вкладку (⌘W)" : "Закрыть вкладку")
+            .accessibilityLabel("Закрыть вкладку")
+        }
+        .padding(.leading, 9)
+        .padding(.trailing, 6)
+        .padding(.vertical, 5)
+        .frame(minWidth: 110, maxWidth: 235, alignment: .leading)
+        .overlay(alignment: .bottomLeading) {
             if progress > 0.01 {
                 GeometryReader { proxy in
                     Rectangle()
@@ -969,7 +1028,6 @@ private struct VideoTabChipView: View {
                 .frame(height: 2)
             }
         }
-        .frame(minWidth: 110, maxWidth: 235)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(chipBackgroundColor(isSelected: isSelected))
@@ -983,6 +1041,9 @@ private struct VideoTabChipView: View {
                 )
         )
         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(tab.video.title.isEmpty ? "Вкладка видео" : tab.video.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .overlay {
             MiddleClickCaptureView {
                 appState.closeVideoTab(tab.id)

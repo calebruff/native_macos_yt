@@ -33,7 +33,7 @@ final class VelaAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppUpdateManager.writeUpdateLaunchMarkerIfRequested()
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
 
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -86,7 +86,17 @@ final class VelaAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        .terminateNow
+        if let updater = appState?.updater, !updater.isTerminatingForUpdate {
+            switch updater.state {
+            case .checking:
+                updater.cancelCheck()
+            case .downloading, .installing:
+                updater.cancelDownload()
+            case .idle, .upToDate, .available, .failed:
+                break
+            }
+        }
+        return .terminateNow
     }
 }
 
@@ -119,19 +129,33 @@ struct VelaApp: App {
                 )
             }
 
+            CommandGroup(replacing: .saveItem) {
+                Button(closeCommandTitle) {
+                    handleCloseCommand()
+                }
+                .keyboardShortcut("w", modifiers: .command)
+                .disabled(appState.updater.isBusy)
+            }
+
             CommandMenu("Навигация") {
                 Button("Главная") { appState.handleSidebarDestinationActivated(.home) }
                     .keyboardShortcut("1", modifiers: .command)
+                    .disabled(hasModalSheet)
                 Button("Подписки") { appState.handleSidebarDestinationActivated(.subscriptions) }
                     .keyboardShortcut("2", modifiers: .command)
+                    .disabled(hasModalSheet)
                 Button("История") { appState.handleSidebarDestinationActivated(.history) }
                     .keyboardShortcut("3", modifiers: .command)
+                    .disabled(hasModalSheet)
                 Button("Понравившиеся") { appState.handleSidebarDestinationActivated(.liked) }
                     .keyboardShortcut("4", modifiers: .command)
+                    .disabled(hasModalSheet)
                 Button("Смотреть позже") { appState.handleSidebarDestinationActivated(.watchLater) }
                     .keyboardShortcut("5", modifiers: .command)
+                    .disabled(hasModalSheet)
                 Button("Плейлисты") { appState.handleSidebarDestinationActivated(.playlists) }
                     .keyboardShortcut("6", modifiers: .command)
+                    .disabled(hasModalSheet)
 
                 Divider()
 
@@ -139,40 +163,37 @@ struct VelaApp: App {
                     appState.activateSearch()
                 }
                 .keyboardShortcut("f", modifiers: .command)
+                .disabled(hasModalSheet)
 
                 Button("Назад") {
                     appState.navigateBack()
                 }
                 .keyboardShortcut("[", modifiers: .command)
-                .disabled(!appState.canNavigateBack)
+                .disabled(hasModalSheet || !appState.canNavigateBack)
 
                 Divider()
 
                 Button("Закрыть вкладку видео") {
-                    if appState.activeVideoTabID != nil {
-                        appState.closeActiveVideoTab()
-                    } else {
-                        NSApp.keyWindow?.performClose(nil)
-                    }
+                    appState.closeActiveVideoTab()
                 }
-                .keyboardShortcut("w", modifiers: .command)
+                .disabled(hasModalSheet || appState.activeVideoTabID == nil || appState.updater.isBusy)
 
                 Button("Предыдущая вкладка") {
                     appState.selectPreviousTab()
                 }
                 .keyboardShortcut("[", modifiers: [.command, .shift])
-                .disabled(appState.openVideoTabs.isEmpty)
+                .disabled(hasModalSheet || appState.openVideoTabs.isEmpty)
 
                 Button("Следующая вкладка") {
                     appState.selectNextTab()
                 }
                 .keyboardShortcut("]", modifiers: [.command, .shift])
-                .disabled(appState.openVideoTabs.isEmpty)
+                .disabled(hasModalSheet || appState.openVideoTabs.isEmpty)
 
                 Button("Закрыть все вкладки") {
                     appState.closeAllVideoTabs()
                 }
-                .disabled(appState.openVideoTabs.isEmpty)
+                .disabled(hasModalSheet || appState.openVideoTabs.isEmpty)
 
                 Divider()
 
@@ -180,17 +201,45 @@ struct VelaApp: App {
                     appState.togglePictureInPicture()
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
-                .disabled(appState.activeVideoTabID == nil && appState.activePlayerTabID == nil && appState.playerEngine.currentVideoId == nil)
+                .disabled(hasModalSheet || (appState.activeVideoTabID == nil && appState.activePlayerTabID == nil && appState.playerEngine.currentVideoId == nil))
 
                 Button("Обновить") {
                     Task { await appState.refreshActiveFeed() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+                .disabled(hasModalSheet)
             }
         }
 
         Settings {
             SettingsView(appState: appState)
+        }
+    }
+
+    private var hasModalSheet: Bool {
+        appState.auth.isShowingLoginSheet || appState.updater.isShowingSheet
+    }
+
+    private var closeCommandTitle: String {
+        if appState.activeVideoTabID != nil,
+           !appState.auth.isShowingLoginSheet,
+           !appState.updater.isShowingSheet {
+            return "Закрыть вкладку видео"
+        }
+        return "Закрыть"
+    }
+
+    private func handleCloseCommand() {
+        guard !appState.updater.isBusy else { return }
+        if appState.activeVideoTabID != nil,
+           let keyWindow = NSApp.keyWindow,
+           keyWindow === NSApp.mainWindow,
+           keyWindow.attachedSheet == nil,
+           !appState.auth.isShowingLoginSheet,
+           !appState.updater.isShowingSheet {
+            appState.closeActiveVideoTab()
+        } else {
+            NSApp.keyWindow?.performClose(nil)
         }
     }
 }

@@ -24,10 +24,13 @@ struct HomeView: View {
                     emptyDescription: "Нажмите «Обновить» или воспользуйтесь поиском сверху.",
                     isExternallyLoading: isStartupLoading,
                     openTabVideoIDs: appState.openVideoTabVideoIDs,
+                    savedToWatchLaterVideoIDs: appState.watchLaterVideoIDs,
+                    watchLaterError: appState.watchLaterActionError,
+                    onDismissWatchLaterError: { appState.clearWatchLaterActionError() },
                     onSelectVideo: { appState.openVideo($0) },
                     onOpenChannel: { appState.openChannel($0) },
                     onWatchLater: { video in
-                        Task { await appState.saveToWatchLater(videoId: video.id) }
+                        Task { await appState.toggleWatchLater(videoId: video.id) }
                     },
                     onOpenInBackgroundTab: { appState.openVideoInBackgroundTab($0) }
                 )

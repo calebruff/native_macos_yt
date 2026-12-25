@@ -2,6 +2,12 @@ import SwiftUI
 import VelaCore
 import VelaState
 
+private struct PlaylistsTaskKey: Equatable {
+    let isAuthenticated: Bool
+    let generation: UInt64
+    let isBootstrapping: Bool
+}
+
 struct PlaylistsView: View {
     let appState: AppState
 
@@ -11,14 +17,29 @@ struct PlaylistsView: View {
 
     var body: some View {
         Group {
-            if !appState.auth.isAuthenticated {
+            if !appState.isStartupLoading && !appState.auth.isAuthenticated {
                 SignInCalloutView(
                     title: "Личные плейлисты",
                     subtitle: "Войдите в аккаунт Google, чтобы просматривать ваши плейлисты и последние добавленные видео.",
                     onSignIn: { appState.auth.isShowingLoginSheet = true }
                 )
-            } else if appState.isLoadingPlaylists && appState.userPlaylists.isEmpty {
+            } else if (appState.isStartupLoading || appState.isLoadingPlaylists) && appState.userPlaylists.isEmpty {
                 skeletonGrid
+            } else if let error = appState.playlistsError, appState.userPlaylists.isEmpty {
+                VStack(spacing: 14) {
+                    ContentUnavailableView(
+                        "Не удалось загрузить плейлисты",
+                        systemImage: "wifi.exclamationmark",
+                        description: Text(error)
+                    )
+                    Button("Повторить") {
+                        Task { await appState.refreshPlaylists(force: true) }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 360)
+                .padding()
             } else if appState.userPlaylists.isEmpty {
                 ContentUnavailableView(
                     "Плейлистов пока нет",
@@ -29,6 +50,36 @@ struct PlaylistsView: View {
                 .padding()
             } else {
                 ScrollView {
+                    if let error = appState.playlistsError {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .foregroundStyle(.secondary)
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Spacer()
+                            Button("Повторить") {
+                                Task { await appState.refreshPlaylists(force: true) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(.primary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.secondary.opacity(0.10))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                        )
+                        .padding(.horizontal, 20)
+                        .padding(.top, 14)
+                    }
+
                     LazyVGrid(columns: columns, spacing: 24) {
                         ForEach(appState.userPlaylists) { playlist in
                             PlaylistCardView(playlist: playlist) {
@@ -43,8 +94,13 @@ struct PlaylistsView: View {
                 }
             }
         }
-        .task(id: appState.auth.isAuthenticated) {
-            if appState.auth.isAuthenticated && appState.userPlaylists.isEmpty {
+        .task(id: PlaylistsTaskKey(
+            isAuthenticated: appState.auth.isAuthenticated,
+            generation: appState.sessionGeneration,
+            isBootstrapping: appState.isBootstrapping
+        )) {
+            guard appState.auth.isAuthenticated, !appState.isBootstrapping else { return }
+            if appState.userPlaylists.isEmpty {
                 await appState.refreshPlaylists()
             }
         }
@@ -131,21 +187,12 @@ private struct PlaylistCardView: View {
             }
             .padding(.top, 6)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(playlist.title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-
-                if let count = playlist.videoCountText, !count.isEmpty {
-                    Text(count)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 2)
+            Text(playlist.title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 2)
         }
         .contentShape(Rectangle())
         .onTapGesture {

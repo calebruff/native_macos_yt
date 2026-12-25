@@ -361,7 +361,8 @@ struct AppUpdateIntegrationTests {
         try Data("#!/bin/sh\necho ok\n".utf8).write(to: newMacOS.appendingPathComponent("Vela"))
 
         let scriptURL = workDir.appendingPathComponent("apply_update.sh")
-        try DefaultAppUpdateInstaller.makeApplyUpdateScript().write(to: scriptURL, atomically: true, encoding: .utf8)
+        try DefaultAppUpdateInstaller.makeApplyUpdateScriptForTesting(skipOpen: true)
+            .write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
 
         let process = Process()
@@ -373,9 +374,7 @@ struct AppUpdateIntegrationTests {
             stagedApp.path,
             workDir.path
         ]
-        var env = ProcessInfo.processInfo.environment
-        env["VELA_UPDATE_SKIP_OPEN"] = "1"
-        process.environment = env
+        process.environment = DefaultAppUpdateInstaller.makeMinimalHelperEnvironment()
 
         try process.run()
         process.waitUntilExit()
@@ -416,7 +415,12 @@ struct AppUpdateIntegrationTests {
         try Data("#!/bin/sh\necho ok\n".utf8).write(to: newMacOS.appendingPathComponent("Vela"))
 
         let scriptURL = workDir.appendingPathComponent("apply_update.sh")
-        try DefaultAppUpdateInstaller.makeApplyUpdateScript().write(to: scriptURL, atomically: true, encoding: .utf8)
+        try DefaultAppUpdateInstaller.makeApplyUpdateScriptForTesting(
+            graceTicks: 3,
+            termTicks: 3,
+            killTicks: 20,
+            skipOpen: true
+        ).write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
 
         let readyFile = root.appendingPathComponent("stuck.ready")
@@ -461,12 +465,7 @@ struct AppUpdateIntegrationTests {
             stagedApp.path,
             workDir.path
         ]
-        var env = ProcessInfo.processInfo.environment
-        env["VELA_UPDATE_GRACE_TICKS"] = "3"
-        env["VELA_UPDATE_TERM_TICKS"] = "3"
-        env["VELA_UPDATE_KILL_TICKS"] = "20"
-        env["VELA_UPDATE_SKIP_OPEN"] = "1"
-        applyProcess.environment = env
+        applyProcess.environment = DefaultAppUpdateInstaller.makeMinimalHelperEnvironment()
 
         let applyBox = UncheckedProcessBox(applyProcess)
         let applyExitCode = try await Task.detached {
@@ -910,20 +909,21 @@ struct AppUpdateIntegrationTests {
         #expect(scriptSource.contains("renamex_np"))
         #expect(scriptSource.contains("atomic_swap"))
         #expect(!scriptSource.contains("mv \"$TARGET_APP\" \"$BACKUP_APP\""))
-        try scriptSource.write(to: script1, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script1.path)
 
         let failLauncher = root.appendingPathComponent("fail_launch.sh")
         try Data("#!/bin/sh\nexit 1\n".utf8).write(to: failLauncher)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: failLauncher.path)
 
+        try DefaultAppUpdateInstaller.makeApplyUpdateScriptForTesting(
+            launchTicks: 2,
+            launchCommandPath: failLauncher.path
+        ).write(to: script1, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script1.path)
+
         let proc1 = Process()
         proc1.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc1.arguments = [script1.path, "99999999", targetApp1.path, stagedApp1.path, workDir1.path]
-        var env1 = ProcessInfo.processInfo.environment
-        env1["VELA_UPDATE_LAUNCH_CMD"] = failLauncher.path
-        env1["VELA_UPDATE_LAUNCH_TICKS"] = "2"
-        proc1.environment = env1
+        proc1.environment = DefaultAppUpdateInstaller.makeMinimalHelperEnvironment()
 
         let box1 = UncheckedProcessBox(proc1)
         let exit1 = try await Task.detached {
@@ -939,6 +939,7 @@ struct AppUpdateIntegrationTests {
 
         // 2. Launch writes marker via AppUpdateManager.writeUpdateLaunchMarkerIfRequested -> keeps "new-plist" and removes backup.
         let markerWorkDir = root.appendingPathComponent("work-marker", isDirectory: true)
+        try FileManager.default.createDirectory(at: markerWorkDir, withIntermediateDirectories: true)
         let expectedMarker = markerWorkDir.appendingPathComponent("launch.ok")
         AppUpdateManager.writeUpdateLaunchMarkerIfRequested(
             arguments: ["Vela", "--vela-update-marker", expectedMarker.path],
@@ -959,21 +960,21 @@ struct AppUpdateIntegrationTests {
         try FileManager.default.createDirectory(at: stagedApp2.appendingPathComponent("Contents"), withIntermediateDirectories: true)
         try Data("new-plist".utf8).write(to: stagedApp2.appendingPathComponent("Contents/Info.plist"))
 
-        let script2 = workDir2.appendingPathComponent("apply_update.sh")
-        try DefaultAppUpdateInstaller.makeApplyUpdateScript().write(to: script2, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script2.path)
-
         let okLauncher = root.appendingPathComponent("ok_launch.sh")
         try Data("#!/bin/sh\nmkdir -p \"$(dirname \"$2\")\"\necho ok > \"$2\"\nexit 0\n".utf8).write(to: okLauncher)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: okLauncher.path)
 
+        let script2 = workDir2.appendingPathComponent("apply_update.sh")
+        try DefaultAppUpdateInstaller.makeApplyUpdateScriptForTesting(
+            launchTicks: 5,
+            launchCommandPath: okLauncher.path
+        ).write(to: script2, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script2.path)
+
         let proc2 = Process()
         proc2.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc2.arguments = [script2.path, "99999999", targetApp1.path, stagedApp2.path, workDir2.path]
-        var env2 = ProcessInfo.processInfo.environment
-        env2["VELA_UPDATE_LAUNCH_CMD"] = okLauncher.path
-        env2["VELA_UPDATE_LAUNCH_TICKS"] = "5"
-        proc2.environment = env2
+        proc2.environment = DefaultAppUpdateInstaller.makeMinimalHelperEnvironment()
 
         let box2 = UncheckedProcessBox(proc2)
         let exit2 = try await Task.detached {
@@ -1010,8 +1011,6 @@ struct AppUpdateIntegrationTests {
             try? FileManager.default.removeItem(at: root)
         }
 
-        let scriptSource = DefaultAppUpdateInstaller.makeApplyUpdateScript()
-
         // Case A: Target .app is moved away before rollback -> rollback moves backup copy back to TARGET_APP.
         try FileManager.default.createDirectory(at: targetMoved.appendingPathComponent("Contents"), withIntermediateDirectories: true)
         try Data("original-moved".utf8).write(to: targetMoved.appendingPathComponent("Contents/Info.plist"))
@@ -1021,22 +1020,22 @@ struct AppUpdateIntegrationTests {
         try FileManager.default.createDirectory(at: stagedA.appendingPathComponent("Contents"), withIntermediateDirectories: true)
         try Data("new-failed".utf8).write(to: stagedA.appendingPathComponent("Contents/Info.plist"))
 
-        let scriptA = workDirA.appendingPathComponent("apply_update.sh")
-        try scriptSource.write(to: scriptA, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptA.path)
-
         let moveLauncher = root.appendingPathComponent("move_launcher.sh")
         let movedAsidePath = root.appendingPathComponent("MovedAside.app").path
         try Data("#!/bin/sh\n/bin/mv \"$1\" \"\(movedAsidePath)\"\nexit 1\n".utf8).write(to: moveLauncher)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: moveLauncher.path)
 
+        let scriptA = workDirA.appendingPathComponent("apply_update.sh")
+        try DefaultAppUpdateInstaller.makeApplyUpdateScriptForTesting(
+            launchTicks: 2,
+            launchCommandPath: moveLauncher.path
+        ).write(to: scriptA, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptA.path)
+
         let procA = Process()
         procA.executableURL = URL(fileURLWithPath: "/bin/sh")
         procA.arguments = [scriptA.path, "99999999", targetMoved.path, stagedA.path, workDirA.path]
-        var envA = ProcessInfo.processInfo.environment
-        envA["VELA_UPDATE_LAUNCH_CMD"] = moveLauncher.path
-        envA["VELA_UPDATE_LAUNCH_TICKS"] = "2"
-        procA.environment = envA
+        procA.environment = DefaultAppUpdateInstaller.makeMinimalHelperEnvironment()
 
         let boxA = UncheckedProcessBox(procA)
         let exitA = try await Task.detached {
@@ -1057,21 +1056,21 @@ struct AppUpdateIntegrationTests {
         try FileManager.default.createDirectory(at: stagedB.appendingPathComponent("Contents"), withIntermediateDirectories: true)
         try Data("new-locked".utf8).write(to: stagedB.appendingPathComponent("Contents/Info.plist"))
 
-        let scriptB = workDirB.appendingPathComponent("apply_update.sh")
-        try scriptSource.write(to: scriptB, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptB.path)
-
         let lockLauncher = root.appendingPathComponent("lock_launcher.sh")
         try Data("#!/bin/sh\n/usr/bin/chflags uchg \"$1\"\nexit 1\n".utf8).write(to: lockLauncher)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockLauncher.path)
 
+        let scriptB = workDirB.appendingPathComponent("apply_update.sh")
+        try DefaultAppUpdateInstaller.makeApplyUpdateScriptForTesting(
+            launchTicks: 2,
+            launchCommandPath: lockLauncher.path
+        ).write(to: scriptB, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptB.path)
+
         let procB = Process()
         procB.executableURL = URL(fileURLWithPath: "/bin/sh")
         procB.arguments = [scriptB.path, "99999999", targetLocked.path, stagedB.path, workDirB.path]
-        var envB = ProcessInfo.processInfo.environment
-        envB["VELA_UPDATE_LAUNCH_CMD"] = lockLauncher.path
-        envB["VELA_UPDATE_LAUNCH_TICKS"] = "2"
-        procB.environment = envB
+        procB.environment = DefaultAppUpdateInstaller.makeMinimalHelperEnvironment()
 
         let boxB = UncheckedProcessBox(procB)
         let exitB = try await Task.detached {

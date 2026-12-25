@@ -2,9 +2,11 @@ import SwiftUI
 import VelaState
 
 struct SettingsView: View {
-    @Bindable var appState: AppState
+    let appState: AppState
 
     var body: some View {
+        @Bindable var updater = appState.updater
+
         Form {
             Section("Воспроизведение") {
                 Toggle(
@@ -27,9 +29,21 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            Section("Обновления") {
+                Toggle("Включать предрелизы", isOn: $updater.includePrereleases)
+                    .toggleStyle(.switch)
+
+                Text("Показывать предрелизные сборки при проверке обновлений на GitHub.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .formStyle(.grouped)
+        .fixedSize(horizontal: false, vertical: true)
         .frame(width: 440)
+        .frame(minHeight: 340, alignment: .top)
     }
 
     private var statusDescription: String {

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 import WebKit
 
 @MainActor
@@ -14,14 +15,43 @@ final class PictureInPictureWindowController: NSObject, NSWindowDelegate {
 
     private var panel: PiPPanel?
     private var rootView: PiPContentNSView?
+    private nonisolated(unsafe) var screenParametersObserver: (any NSObjectProtocol)?
 
     internal var activePanel: NSPanel? { panel }
     internal var isCompactHoverBarActive: Bool { rootView?.isCompactLayout ?? false }
+    internal var isHoverBarHidden: Bool { rootView?.isHoverBarHidden ?? true }
+    internal var hoverBarView: NSView? { rootView?.hoverBarView }
+
+    override init() {
+        super.init()
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.clampPanelToVisibleScreen()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.clampPanelToVisibleScreen()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
+        }
+    }
 
     func show(webView: WKWebView, title: String) {
         let panel = ensurePanel()
         panel.title = title.isEmpty ? "Картинка в картинке" : title
         rootView?.attach(webView: webView)
+        clampPanelToVisibleScreen()
         panel.orderFrontRegardless()
     }
 
@@ -31,14 +61,89 @@ final class PictureInPictureWindowController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        rootView?.resetHoverControlsImmediately()
         rootView?.detach()
         panel?.orderOut(nil)
     }
 
+    internal func setHoverControlsVisibleForTesting(_ visible: Bool, animated: Bool = false) {
+        rootView?.setHoverControlsVisible(visible, animated: animated)
+    }
+
+    internal static func clampedFrame(_ frame: NSRect, within visibleFrames: [NSRect]) -> NSRect {
+        guard !visibleFrames.isEmpty else { return frame }
+
+        let target: NSRect
+        if let bestOverlap = visibleFrames
+            .map({ screenFrame -> (frame: NSRect, area: CGFloat) in
+                let overlap = frame.intersection(screenFrame)
+                let area = overlap.isNull ? 0 : (overlap.width * overlap.height)
+                return (screenFrame, area)
+            })
+            .max(by: { $0.area < $1.area }),
+           bestOverlap.area > 0 {
+            target = bestOverlap.frame
+        } else {
+            let center = NSPoint(x: frame.midX, y: frame.midY)
+            target = visibleFrames.min { lhs, rhs in
+                squaredDistance(from: center, to: lhs) < squaredDistance(from: center, to: rhs)
+            } ?? visibleFrames[0]
+        }
+
+        var width = frame.width
+        var height = frame.height
+        if width > target.width || height > target.height {
+            let scale = min(target.width / max(width, 1), target.height / max(height, 1))
+            width = max(min(Self.minimumPanelSize.width, target.width), floor(width * scale))
+            height = max(min(Self.minimumPanelSize.height, target.height), floor(height * scale))
+        }
+
+        let maxX = max(target.minX, target.maxX - width)
+        let maxY = max(target.minY, target.maxY - height)
+        let clampedX = min(max(frame.origin.x, target.minX), maxX)
+        let clampedY = min(max(frame.origin.y, target.minY), maxY)
+        return NSRect(x: clampedX, y: clampedY, width: width, height: height)
+    }
+
+    private static func squaredDistance(from point: NSPoint, to rect: NSRect) -> CGFloat {
+        let clampedX = min(max(point.x, rect.minX), rect.maxX)
+        let clampedY = min(max(point.y, rect.minY), rect.maxY)
+        let dx = point.x - clampedX
+        let dy = point.y - clampedY
+        return dx * dx + dy * dy
+    }
+
+    private func currentVisibleFrames() -> [NSRect] {
+        var frames: [NSRect] = []
+        if let mainFrame = NSScreen.main?.visibleFrame {
+            frames.append(mainFrame)
+        }
+        for screen in NSScreen.screens {
+            let frame = screen.visibleFrame
+            if !frames.contains(frame) {
+                frames.append(frame)
+            }
+        }
+        return frames
+    }
+
+    internal func clampPanelToVisibleScreen(visibleFrames: [NSRect]? = nil) {
+        guard let panel else { return }
+        let frames = visibleFrames ?? currentVisibleFrames()
+        guard !frames.isEmpty else { return }
+        let clamped = Self.clampedFrame(panel.frame, within: frames)
+        if clamped != panel.frame {
+            panel.setFrame(clamped, display: panel.isVisible)
+        }
+    }
+
     func activateMainAppWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        if let mainWindow = NSApp.windows.first(where: { $0 !== panel && $0.isVisible })
+        if let mainWindow = NSApp.windows.first(where: { $0 !== panel && $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized) })
             ?? NSApp.windows.first(where: { $0 !== panel && $0.canBecomeMain }) {
+            if mainWindow.isMiniaturized {
+                mainWindow.deminiaturize(nil)
+            }
             mainWindow.makeKeyAndOrderFront(nil)
         }
     }
@@ -128,7 +233,11 @@ private final class PiPContentNSView: NSView {
     private var trackingArea: NSTrackingArea?
     private var hoverBarHeightConstraint: NSLayoutConstraint!
     private var appliedCompactLayout: Bool?
+    private var hoverAnimationGeneration: UInt64 = 0
     private(set) var isCompactLayout = false
+
+    var isHoverBarHidden: Bool { hoverBar.isHidden }
+    var hoverBarView: NSView { hoverBar }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -142,6 +251,7 @@ private final class PiPContentNSView: NSView {
         playerContainer.translatesAutoresizingMaskIntoConstraints = false
         hoverBar.translatesAutoresizingMaskIntoConstraints = false
         hoverBar.alphaValue = 0
+        hoverBar.isHidden = true
 
         hoverBar.onRestore = { [weak self] in
             self?.onRestoreRequested?()
@@ -175,9 +285,9 @@ private final class PiPContentNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func layout() {
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
         updateLayoutForCurrentSize()
-        super.layout()
     }
 
     private func updateLayoutForCurrentSize() {
@@ -213,6 +323,10 @@ private final class PiPContentNSView: NSView {
         trackingArea = area
     }
 
+    func resetHoverControlsImmediately() {
+        setHoverControlsVisible(false, animated: false)
+    }
+
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
         setHoverControlsVisible(true)
@@ -223,10 +337,34 @@ private final class PiPContentNSView: NSView {
         setHoverControlsVisible(false)
     }
 
-    private func setHoverControlsVisible(_ visible: Bool) {
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.16
-            hoverBar.animator().alphaValue = visible ? 1 : 0
+    func setHoverControlsVisible(_ visible: Bool, animated: Bool = true) {
+        hoverAnimationGeneration &+= 1
+        let generation = hoverAnimationGeneration
+        if visible {
+            hoverBar.isHidden = false
+            if animated {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.16
+                    hoverBar.animator().alphaValue = 1
+                }
+            } else {
+                hoverBar.alphaValue = 1
+            }
+        } else {
+            if animated {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.16
+                    hoverBar.animator().alphaValue = 0
+                } completionHandler: { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.hoverAnimationGeneration == generation else { return }
+                        self.hoverBar.isHidden = true
+                    }
+                }
+            } else {
+                hoverBar.alphaValue = 0
+                hoverBar.isHidden = true
+            }
         }
     }
 }
@@ -264,7 +402,42 @@ private final class PiPHoverBarNSView: NSView {
         true
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else {
+            return nil
+        }
+        let localPoint = convert(point, from: superview)
+        guard bounds.contains(localPoint) else {
+            return nil
+        }
+
+        let hostSize = superview?.bounds.size ?? bounds.size
+        let resizeMargin = min(6, PlayerWKWebView.pictureInPictureHitMargins(for: hostSize).resizeMargin)
+        let topEdgeInset = isFlipped ? localPoint.y : (bounds.height - localPoint.y)
+
+        if topEdgeInset > min(3, resizeMargin) {
+            if let buttonHit = restoreButton.hitTest(localPoint) {
+                return buttonHit
+            }
+            if let buttonHit = closeButton.hitTest(localPoint) {
+                return buttonHit
+            }
+        }
+
+        if topEdgeInset <= resizeMargin
+            || localPoint.x <= resizeMargin
+            || localPoint.x >= bounds.width - resizeMargin {
+            return nil
+        }
+
+        return super.hitTest(point)
+    }
+
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            super.mouseDown(with: event)
+            return
+        }
         window?.performDrag(with: event)
     }
 
@@ -338,7 +511,10 @@ private final class PiPHoverBarNSView: NSView {
 
     override func layout() {
         super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         gradientLayer.frame = bounds
+        CATransaction.commit()
     }
 
     func setCompactLayout(_ compact: Bool) {

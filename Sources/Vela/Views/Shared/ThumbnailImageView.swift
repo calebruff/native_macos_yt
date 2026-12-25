@@ -24,13 +24,19 @@ private struct CachedThumbnailContent<Content: View>: View {
 
     var body: some View {
         let request = request
-        content(loaded?.request == request ? loaded?.image : nil)
+        let displayImage = (loaded?.request.url == request.url) ? loaded?.image : nil
+        content(displayImage)
             .task(id: request) {
                 guard !Task.isCancelled else { return }
                 let token = UUID()
                 loadToken = token
-                loaded = nil
-                guard let url = request.url else { return }
+                if loaded?.request.url != request.url {
+                    loaded = nil
+                }
+                guard let url = request.url else {
+                    loaded = nil
+                    return
+                }
                 let image = await ThumbnailPipeline.shared.image(for: url, maxPixelSize: request.pixels)
                 guard !Task.isCancelled, loadToken == token, let image else { return }
                 loaded = LoadedThumbnail(request: request, image: image)
@@ -54,17 +60,17 @@ struct ThumbnailImageView: View {
     var body: some View {
         let pixels = ThumbnailPipeline.targetPixelSize(points: maxPixelSize, displayScale: displayScale)
         CachedThumbnailContent(request: ThumbnailLoadRequest(url: url, pixels: pixels)) { cgImage in
-            ZStack {
-                Rectangle()
-                    .fill(Color.secondary.opacity(0.14))
-
-                if let cgImage {
-                    Image(decorative: cgImage, scale: displayScale)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .transition(.opacity.animation(.easeOut(duration: 0.16)))
+            Rectangle()
+                .fill(Color.secondary.opacity(0.14))
+                .overlay {
+                    if let cgImage {
+                        Image(decorative: cgImage, scale: displayScale)
+                            .resizable()
+                            .scaledToFill()
+                    }
                 }
-            }
+                .animation(.easeOut(duration: 0.16), value: cgImage != nil)
+                .clipped()
         }
     }
 }

@@ -39,8 +39,15 @@ public struct VideoItem: Sendable, Identifiable, Hashable, Codable {
         self.isLive = isLive
     }
 
+    private static let fallbackWatchURL = URL(string: "https://www.youtube.com/")!
+
     public var watchURL: URL {
-        URL(string: "https://www.youtube.com/watch?v=\(id)")!
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "www.youtube.com"
+        components.path = "/watch"
+        components.queryItems = [URLQueryItem(name: "v", value: id)]
+        return components.url ?? Self.fallbackWatchURL
     }
 
     public var metadataLine: String {
@@ -74,14 +81,20 @@ public struct ChannelSummary: Sendable, Identifiable, Hashable, Codable {
 }
 
 /// A partial list can explicitly revoke a subscription. An omitted channel
-/// has unknown status and must not be interpreted as an unsubscribe.
+/// has unknown status unless `isComplete` is true.
 public struct SubscriptionPage: Sendable, Equatable {
     public let channels: [ChannelSummary]
     public let unsubscribedIDs: Set<String>
+    public let isComplete: Bool
 
-    public init(channels: [ChannelSummary], unsubscribedIDs: Set<String> = []) {
+    public init(
+        channels: [ChannelSummary],
+        unsubscribedIDs: Set<String> = [],
+        isComplete: Bool = false
+    ) {
         self.channels = channels.filter { !unsubscribedIDs.contains($0.id) }
         self.unsubscribedIDs = unsubscribedIDs
+        self.isComplete = isComplete
     }
 }
 
@@ -235,20 +248,43 @@ public struct WatchDetails: Sendable, Equatable, Codable {
     }
 
     /// Merge presentation fields only; never turn historical action status into a fresh server confirmation.
-    public func preservingOmittedPresentation(from previous: WatchDetails?) -> WatchDetails {
+    public func preservingOmittedPresentation(
+        from previous: WatchDetails?, previousChannelId: String? = nil
+    ) -> WatchDetails {
         guard let previous, previous.videoId == videoId else { return self }
         let descriptionKnown = descriptionWasPresent ?? !descriptionText.isEmpty
         let commentsKnown = hasKnownCommentsAvailability
+        // Partial details may omit the ID already supplied by the video card.
+        let sameChannel = channelId == nil || channelId == (previous.channelId ?? previousChannelId)
+        let previousChannel = sameChannel ? previous : nil
+        let resolvedDescriptionWasPresent: Bool? = if descriptionKnown {
+            descriptionWasPresent
+        } else if let previousFlag = previous.descriptionWasPresent {
+            previousFlag
+        } else if !previous.descriptionText.isEmpty {
+            nil
+        } else {
+            descriptionWasPresent
+        }
+        let resolvedCommentsAvailabilityKnown: Bool? = if commentsKnown {
+            commentsAvailabilityKnown
+        } else if let previousFlag = previous.commentsAvailabilityKnown {
+            previousFlag
+        } else if previous.hasKnownCommentsAvailability {
+            nil
+        } else {
+            commentsAvailabilityKnown
+        }
         return WatchDetails(
             videoId: videoId,
             title: title.isEmpty ? previous.title : title,
             viewsText: viewsText ?? previous.viewsText,
             publishedText: publishedText ?? previous.publishedText,
             descriptionText: descriptionKnown ? descriptionText : previous.descriptionText,
-            channelName: channelName.isEmpty ? previous.channelName : channelName,
+            channelName: channelName.isEmpty ? (previousChannel?.channelName ?? "") : channelName,
             channelId: channelId ?? previous.channelId,
-            channelAvatarURL: channelAvatarURL ?? previous.channelAvatarURL,
-            subscriberCountText: subscriberCountText ?? previous.subscriberCountText,
+            channelAvatarURL: channelAvatarURL ?? previousChannel?.channelAvatarURL,
+            subscriberCountText: subscriberCountText ?? previousChannel?.subscriberCountText,
             isSubscribed: subscriptionStatus,
             likeCountText: likeCountText ?? previous.likeCountText,
             isLiked: likeStatus,
@@ -256,8 +292,8 @@ public struct WatchDetails: Sendable, Equatable, Codable {
             chapters: descriptionKnown || !chapters.isEmpty ? chapters : previous.chapters,
             commentsCountText: commentsKnown ? commentsCountText : previous.commentsCountText,
             commentsContinuation: commentsKnown ? commentsContinuation : previous.commentsContinuation,
-            descriptionWasPresent: descriptionWasPresent,
-            commentsAvailabilityKnown: commentsAvailabilityKnown
+            descriptionWasPresent: resolvedDescriptionWasPresent,
+            commentsAvailabilityKnown: resolvedCommentsAvailabilityKnown
         )
     }
 }
@@ -315,4 +351,47 @@ public enum FeedSource: Hashable, Sendable {
     case watchLater
     case playlist(PlaylistSummary)
     case search(String)
+
+    public static func == (lhs: FeedSource, rhs: FeedSource) -> Bool {
+        switch (lhs, rhs) {
+        case (.home, .home),
+             (.subscriptions, .subscriptions),
+             (.history, .history),
+             (.liked, .liked),
+             (.watchLater, .watchLater):
+            return true
+        case (.channel(let lhsChannel), .channel(let rhsChannel)):
+            return lhsChannel.id == rhsChannel.id
+        case (.playlist(let lhsPlaylist), .playlist(let rhsPlaylist)):
+            return lhsPlaylist.id == rhsPlaylist.id
+        case (.search(let lhsQuery), .search(let rhsQuery)):
+            return lhsQuery == rhsQuery
+        default:
+            return false
+        }
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .home:
+            hasher.combine(0)
+        case .subscriptions:
+            hasher.combine(1)
+        case .channel(let channel):
+            hasher.combine(2)
+            hasher.combine(channel.id)
+        case .history:
+            hasher.combine(3)
+        case .liked:
+            hasher.combine(4)
+        case .watchLater:
+            hasher.combine(5)
+        case .playlist(let playlist):
+            hasher.combine(6)
+            hasher.combine(playlist.id)
+        case .search(let query):
+            hasher.combine(7)
+            hasher.combine(query)
+        }
+    }
 }

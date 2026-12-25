@@ -73,27 +73,28 @@ struct DescriptionSectionView: View {
                     .tint(.primary)
                     .textSelection(.enabled)
                     .environment(\.openURL, OpenURLAction { url in
-                        if url.scheme == "vela-seek",
+                        let scheme = url.scheme?.lowercased()
+                        if scheme == "vela-seek",
                            let host = url.host,
-                           let seconds = Double(host) {
+                           let seconds = Double(host),
+                           seconds.isFinite,
+                           seconds >= 0 {
                             onSeek(seconds)
                             return .handled
                         }
-                        return .systemAction
+                        if Self.isAllowedExternalURL(url) {
+                            return .systemAction
+                        }
+                        return .discarded
                     })
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        if !isExpanded {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                isExpanded = true
-                            }
-                        }
-                    }
             }
         }
         .onAppear {
             updateCachedDescriptionIfNeeded(for: details.descriptionText)
+        }
+        .onChange(of: details.videoId) { _, _ in
+            isExpanded = false
         }
         .onChange(of: details.descriptionText) { _, newText in
             updateCachedDescriptionIfNeeded(for: newText)
@@ -111,28 +112,40 @@ struct DescriptionSectionView: View {
         cachedDescription = Self.attributedDescription(from: raw)
     }
 
-    private static func attributedDescription(from raw: String) -> AttributedString {
-        var result = AttributedString(raw)
+    static func isAllowedExternalURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+    }
 
-        // Link HTTP(S) URLs
+    static func attributedDescription(from raw: String) -> AttributedString {
+        var result = AttributedString(raw)
+        var linkedRanges: [Range<String.Index>] = []
+
+        // Link HTTP(S) URLs only
         if let detector = linkDetector {
             let nsRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
             for match in detector.matches(in: raw, range: nsRange) {
-                if let url = match.url,
-                   let range = Range(match.range, in: raw),
-                   let attrRange = Range(range, in: result) {
-                    result[attrRange].link = url
-                    result[attrRange].foregroundColor = .primary
-                    result[attrRange].underlineStyle = .single
+                guard let url = match.url,
+                      let range = Range(match.range, in: raw) else {
+                    continue
                 }
+                linkedRanges.append(range)
+                guard isAllowedExternalURL(url),
+                      let attrRange = Range(range, in: result) else {
+                    continue
+                }
+                result[attrRange].link = url
+                result[attrRange].foregroundColor = .primary
+                result[attrRange].underlineStyle = .single
             }
         }
 
-        // Link video timestamps like 01:23 or 1:05:10
+        // Link video timestamps like 01:23 or 1:05:10, skipping ranges overlapping any URL
         if let tsRegex = timestampRegex {
             let nsRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
             for match in tsRegex.matches(in: raw, range: nsRange) {
                 guard let fullRange = Range(match.range, in: raw),
+                      !linkedRanges.contains(where: { $0.overlaps(fullRange) }),
                       let attrRange = Range(fullRange, in: result) else {
                     continue
                 }

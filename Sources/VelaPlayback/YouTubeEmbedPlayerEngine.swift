@@ -19,7 +19,7 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 
 @MainActor
 @Observable
-public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKScriptMessageHandler, WKNavigationDelegate {
+public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     public private(set) var state: PlaybackState = .idle
     public private(set) var mode: PlaybackMode = .minimalFallback
     public private(set) var currentVideoId: String?
@@ -47,6 +47,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     private var pendingMuted: Bool = false
     private var hasAppliedPendingSessionSettings = true
     private var didAutoFallbackForCurrentVideo = false
+    @ObservationIgnored private var processTerminationRetries = 0
+    private static let maxProcessTerminationRetries = 2
 
     @ObservationIgnored
     private var _webView: PlayerWKWebView?
@@ -55,10 +57,16 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     private var remoteTargetsConfigured = false
 
     @ObservationIgnored
+    private nonisolated(unsafe) var remoteCommandTargets: (play: Any, pause: Any, toggle: Any, seek: Any)?
+
+    @ObservationIgnored
     private var compiledAdBlockRuleList: WKContentRuleList?
 
     @ObservationIgnored
     private var adBlockCompileTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var adBlockCompileGeneration: UInt64 = 0
 
     @ObservationIgnored
     private var pendingNavigation: WKNavigation?
@@ -74,6 +82,16 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     @ObservationIgnored
     private lazy var pipController = PictureInPictureWindowController()
+
+    deinit {
+        if let tokens = remoteCommandTargets {
+            let center = MPRemoteCommandCenter.shared()
+            center.playCommand.removeTarget(tokens.play)
+            center.pauseCommand.removeTarget(tokens.pause)
+            center.togglePlayPauseCommand.removeTarget(tokens.toggle)
+            center.changePlaybackPositionCommand.removeTarget(tokens.seek)
+        }
+    }
 
     public var webView: WKWebView {
         playerWebView
@@ -122,6 +140,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
         let wv = PlayerWKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 540), configuration: config)
         wv.navigationDelegate = self
+        wv.uiDelegate = self
         wv.allowsMagnification = false
         wv.underPageBackgroundColor = .black
         return wv
@@ -165,16 +184,26 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         }
         guard adBlockCompileTask == nil else { return }
         guard let store = customRuleListStore ?? WKContentRuleListStore.default() else { return }
+        let generation = adBlockCompileGeneration
         adBlockCompileTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.adBlockCompileTask = nil }
-            let compiled = try? await store.compileContentRuleList(
-                forIdentifier: YouTubeAdBlockRules.ruleListIdentifier,
-                encodedContentRuleList: YouTubeAdBlockRules.contentRuleListJSON
-            )
-            guard !Task.isCancelled, let compiled else { return }
+            let existing = try? await store.contentRuleList(forIdentifier: YouTubeAdBlockRules.ruleListIdentifier)
+            let compiled: WKContentRuleList?
+            if let existing {
+                compiled = existing
+            } else {
+                compiled = try? await store.compileContentRuleList(
+                    forIdentifier: YouTubeAdBlockRules.ruleListIdentifier,
+                    encodedContentRuleList: YouTubeAdBlockRules.contentRuleListJSON
+                )
+            }
+            guard !Task.isCancelled,
+                  self.adBlockCompileGeneration == generation,
+                  self.isAdBlockEnabled,
+                  let compiled else { return }
             self.compiledAdBlockRuleList = compiled
-            if self.isAdBlockEnabled, let controller = self._webView?.configuration.userContentController {
+            if let controller = self._webView?.configuration.userContentController {
                 controller.removeAllContentRuleLists()
                 controller.add(compiled)
             }
@@ -204,8 +233,15 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         isMuted: Bool,
         preferredMode: PlaybackMode
     ) {
+        guard Self.isValidVideoId(videoId) else {
+            stop()
+            state = .error("Некорректный идентификатор видео")
+            return
+        }
+
         configureRemoteCommandCenterIfNeeded()
 
+        let clampedStart = startSeconds.isFinite ? max(0, startSeconds) : 0
         let normalizedRate = (playbackRate.isFinite && playbackRate > 0) ? playbackRate : 1.0
 
         if currentVideoId == videoId, state == .playing || state == .paused || state == .buffering || state == .loading {
@@ -215,8 +251,16 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             if !channelName.isEmpty {
                 currentChannelName = channelName
             }
-            if startSeconds > 0 && abs(currentTime - startSeconds) > 2 {
-                seek(to: startSeconds)
+            if state == .loading {
+                pendingPlaybackRate = normalizedRate
+                pendingMuted = isMuted
+                hasAppliedPendingSessionSettings = false
+                if abs(resumePosition - clampedStart) > 2 {
+                    pendingStartSeconds = clampedStart
+                    currentTime = clampedStart
+                }
+            } else if abs(currentTime - clampedStart) > 2 {
+                seek(to: clampedStart)
             }
             if abs(self.playbackRate - normalizedRate) > 0.01 {
                 setPlaybackRate(normalizedRate)
@@ -225,18 +269,19 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
                 setMuted(isMuted)
             }
             if mode != preferredMode {
-                pendingReloadTask?.cancel()
-                pendingReloadTask = nil
-                mode = preferredMode
-                state = .loading
-                pendingStartSeconds = currentTime
-                pendingPlaybackRate = normalizedRate
-                pendingMuted = isMuted
-                hasAppliedPendingSessionSettings = false
+                let targetStart = abs(resumePosition - clampedStart) > 2 ? clampedStart : resumePosition
+                let start = prepareReload(
+                    videoId: videoId,
+                    targetMode: preferredMode,
+                    startSeconds: targetStart,
+                    playbackRate: normalizedRate,
+                    isMuted: isMuted,
+                    resetAutoFallback: false
+                )
                 if preferredMode == .embed {
-                    loadEmbedRequest(videoId: videoId, startSeconds: pendingStartSeconds)
+                    loadEmbedRequest(videoId: videoId, startSeconds: start)
                 } else {
-                    loadDirectWatchRequest(videoId: videoId, startSeconds: pendingStartSeconds)
+                    loadDirectWatchRequest(videoId: videoId, startSeconds: start)
                 }
             } else if state == .paused {
                 play()
@@ -247,14 +292,15 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
         pendingReloadTask?.cancel()
         pendingReloadTask = nil
+        processTerminationRetries = 0
         currentVideoId = videoId
         currentTitle = title
         currentChannelName = channelName
-        pendingStartSeconds = max(0, startSeconds)
+        pendingStartSeconds = clampedStart
         pendingPlaybackRate = normalizedRate
         pendingMuted = isMuted
         hasAppliedPendingSessionSettings = false
-        currentTime = pendingStartSeconds
+        currentTime = clampedStart
         duration = 0
         self.playbackRate = normalizedRate
         self.isMuted = isMuted
@@ -280,6 +326,70 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         "www.youtube-nocookie.com"
     ]
 
+    public static let allowedMainFrameNavigationHosts: Set<String> = allowedYouTubeHosts.union([
+        "consent.youtube.com",
+        "consent.google.com",
+        "accounts.google.com",
+        "accounts.youtube.com"
+    ])
+
+    public static let allowedSubframeSchemes: Set<String> = [
+        "https",
+        "http",
+        "about",
+        "blob",
+        "data"
+    ]
+
+    public static func isValidVideoId(_ videoId: String) -> Bool {
+        guard !videoId.isEmpty, videoId.utf8.count <= 64 else { return false }
+        for byte in videoId.utf8 {
+            let isUpper = byte >= 65 && byte <= 90
+            let isLower = byte >= 97 && byte <= 122
+            let isDigit = byte >= 48 && byte <= 57
+            let isDashOrUnderscore = byte == 45 || byte == 95
+            if !(isUpper || isLower || isDigit || isDashOrUnderscore) {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func makeDirectWatchURL(videoId: String, startSeconds: TimeInterval = 0) -> URL? {
+        guard isValidVideoId(videoId) else { return nil }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "www.youtube.com"
+        components.path = "/watch"
+        var items = [URLQueryItem(name: "v", value: videoId)]
+        let start = clampedSeconds(startSeconds)
+        if start > 0 {
+            items.append(URLQueryItem(name: "t", value: "\(start)s"))
+        }
+        components.queryItems = items
+        return components.url
+    }
+
+    public static func makeEmbedURL(videoId: String, startSeconds: TimeInterval = 0) -> URL? {
+        guard isValidVideoId(videoId) else { return nil }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "www.youtube.com"
+        components.path = "/embed/\(videoId)"
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "autoplay", value: "1"),
+            URLQueryItem(name: "rel", value: "0"),
+            URLQueryItem(name: "playsinline", value: "1"),
+            URLQueryItem(name: "iv_load_policy", value: "3")
+        ]
+        let start = clampedSeconds(startSeconds)
+        if start > 0 {
+            items.append(URLQueryItem(name: "start", value: "\(start)"))
+        }
+        components.queryItems = items
+        return components.url
+    }
+
     public static func isAllowedBridgeOrigin(
         protocol scheme: String,
         host: String,
@@ -301,14 +411,29 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     }
 
     public static func isAllowedMainFrameNavigationURL(_ url: URL) -> Bool {
-        if url.absoluteString == "about:blank" {
+        if url.absoluteString.lowercased() == "about:blank" {
             return true
         }
         guard let scheme = url.scheme?.lowercased(),
               scheme == "https",
-              let host = url.host,
+              let host = url.host?.lowercased(),
               !host.isEmpty else {
             return false
+        }
+        return allowedMainFrameNavigationHosts.contains(host)
+    }
+
+    public static func isAllowedSubframeNavigationURL(_ url: URL?) -> Bool {
+        guard let url, let scheme = url.scheme?.lowercased() else {
+            return false
+        }
+        guard allowedSubframeSchemes.contains(scheme) else {
+            return false
+        }
+        if scheme == "https" || scheme == "http" {
+            guard let host = url.host, !host.isEmpty else {
+                return false
+            }
         }
         return true
     }
@@ -350,20 +475,14 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         startSeconds: TimeInterval,
         reloadIgnoringCache: Bool = false
     ) {
-        var components = URLComponents(string: "https://www.youtube.com/watch")!
-        var items = [URLQueryItem(name: "v", value: videoId)]
-        let start = Self.clampedSeconds(startSeconds)
-        if start > 0 {
-            items.append(URLQueryItem(name: "t", value: "\(start)s"))
+        guard let url = Self.makeDirectWatchURL(videoId: videoId, startSeconds: startSeconds) else {
+            state = .error("Некорректный идентификатор видео")
+            return
         }
-        components.queryItems = items
-
-        if let url = components.url {
-            let policy: URLRequest.CachePolicy = reloadIgnoringCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
-            var request = URLRequest(url: url, cachePolicy: policy)
-            request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
-            performNavigation(request)
-        }
+        let policy: URLRequest.CachePolicy = reloadIgnoringCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+        var request = URLRequest(url: url, cachePolicy: policy)
+        request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
+        performNavigation(request)
     }
 
     private func loadEmbedRequest(
@@ -371,50 +490,77 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         startSeconds: TimeInterval,
         reloadIgnoringCache: Bool = false
     ) {
-        var components = URLComponents(string: "https://www.youtube.com/embed/\(videoId)")!
-        var items: [URLQueryItem] = [
-            URLQueryItem(name: "autoplay", value: "1"),
-            URLQueryItem(name: "rel", value: "0"),
-            URLQueryItem(name: "playsinline", value: "1"),
-            URLQueryItem(name: "iv_load_policy", value: "3")
-        ]
-        let start = Self.clampedSeconds(startSeconds)
-        if start > 0 {
-            items.append(URLQueryItem(name: "start", value: "\(start)"))
+        guard let url = Self.makeEmbedURL(videoId: videoId, startSeconds: startSeconds) else {
+            state = .error("Некорректный идентификатор видео")
+            return
         }
-        components.queryItems = items
+        let policy: URLRequest.CachePolicy = reloadIgnoringCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+        var request = URLRequest(url: url, cachePolicy: policy)
+        request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
+        performNavigation(request)
+    }
 
-        if let url = components.url {
-            let policy: URLRequest.CachePolicy = reloadIgnoringCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
-            var request = URLRequest(url: url, cachePolicy: policy)
-            request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
-            performNavigation(request)
+    private func prepareReload(
+        videoId: String,
+        targetMode: PlaybackMode,
+        startSeconds: TimeInterval,
+        playbackRate targetRate: Double,
+        isMuted targetMuted: Bool,
+        resetAutoFallback: Bool
+    ) -> TimeInterval {
+        pendingReloadTask?.cancel()
+        pendingReloadTask = nil
+
+        let start = startSeconds.isFinite ? max(0, startSeconds) : 0
+        let normalizedRate = (targetRate.isFinite && targetRate > 0) ? targetRate : 1.0
+        mode = targetMode
+        pendingStartSeconds = start
+        pendingPlaybackRate = normalizedRate
+        pendingMuted = targetMuted
+        hasAppliedPendingSessionSettings = false
+        if resetAutoFallback {
+            didAutoFallbackForCurrentVideo = false
         }
+        currentTime = start
+        self.playbackRate = normalizedRate
+        self.isMuted = targetMuted
+        state = .loading
+        _ = videoId
+        return start
     }
 
     public func switchToEmbedMode() {
         guard let videoId = currentVideoId else { return }
-        pendingReloadTask?.cancel()
-        pendingReloadTask = nil
-        mode = .embed
-        state = .loading
-        let start = resumePosition
+        let start = prepareReload(
+            videoId: videoId,
+            targetMode: .embed,
+            startSeconds: resumePosition,
+            playbackRate: playbackRate,
+            isMuted: isMuted,
+            resetAutoFallback: false
+        )
         loadEmbedRequest(videoId: videoId, startSeconds: start)
     }
 
     public func switchToMinimalFallback() {
         guard let videoId = currentVideoId else { return }
-        pendingReloadTask?.cancel()
-        pendingReloadTask = nil
-        mode = .minimalFallback
-        state = .loading
-        let start = resumePosition
+        let start = prepareReload(
+            videoId: videoId,
+            targetMode: .minimalFallback,
+            startSeconds: resumePosition,
+            playbackRate: playbackRate,
+            isMuted: isMuted,
+            resetAutoFallback: false
+        )
         loadDirectWatchRequest(videoId: videoId, startSeconds: start)
     }
 
     public func setAdBlockEnabled(_ enabled: Bool) {
         let changed = (isAdBlockEnabled != enabled)
         isAdBlockEnabled = enabled
+        if changed {
+            adBlockCompileGeneration &+= 1
+        }
 
         if let wv = _webView {
             if changed {
@@ -438,18 +584,15 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     public func reloadCurrentVideoPreservingPosition() {
         guard let videoId = currentVideoId else { return }
-        pendingReloadTask?.cancel()
-        pendingReloadTask = nil
-
-        let start = resumePosition
         let targetMode = mode
-        pendingStartSeconds = start
-        pendingPlaybackRate = playbackRate
-        pendingMuted = isMuted
-        hasAppliedPendingSessionSettings = false
-        didAutoFallbackForCurrentVideo = false
-        currentTime = start
-        state = .loading
+        let start = prepareReload(
+            videoId: videoId,
+            targetMode: targetMode,
+            startSeconds: resumePosition,
+            playbackRate: playbackRate,
+            isMuted: isMuted,
+            resetAutoFallback: true
+        )
 
         if isAdBlockEnabled && compiledAdBlockRuleList == nil {
             compileAndAttachAdBlockRuleListIfNeeded()
@@ -504,12 +647,15 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     }
 
     public func seekBy(_ delta: TimeInterval) {
+        guard delta.isFinite else { return }
         runJS("window.velaSeekBy && window.velaSeekBy(\(delta));")
     }
 
     public func setPlaybackRate(_ rate: Double) {
-        playbackRate = rate
-        runJS("window.velaSetRate && window.velaSetRate(\(rate));")
+        guard rate.isFinite else { return }
+        let clampedRate = min(max(rate, 0.25), 4.0)
+        playbackRate = clampedRate
+        runJS("window.velaSetRate && window.velaSetRate(\(clampedRate));")
         updateNowPlayingInfo()
     }
 
@@ -600,6 +746,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         pendingReloadTask = nil
         pendingNavigation = nil
         activeNavigation = nil
+        processTerminationRetries = 0
+        pendingStartSeconds = 0
         if isPictureInPictureActive {
             isPictureInPictureActive = false
             _webView?.isInPictureInPicture = false
@@ -685,6 +833,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         let errorCode = (payload["code"] as? NSNumber)?.intValue
         let mutedVal = (payload["muted"] as? NSNumber)?.boolValue
         let rateVal = (payload["rate"] as? NSNumber)?.doubleValue
+        let errorMessage = payload["message"] as? String
 
         handlePlayerEvent(
             type: type,
@@ -695,6 +844,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             time: timeVal,
             stateCode: stateCode,
             errorCode: errorCode,
+            errorMessage: errorMessage,
             muted: mutedVal,
             rate: rateVal
         )
@@ -709,23 +859,45 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         time: Double? = nil,
         stateCode: Int? = nil,
         errorCode: Int? = nil,
+        errorMessage: String? = nil,
         muted: Bool? = nil,
         rate: Double? = nil
     ) {
         guard currentVideoId != nil else { return }
 
         if let incomingId = videoId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !incomingId.isEmpty,
-           incomingId != currentVideoId {
-            currentVideoId = incomingId
-            currentTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            currentChannelName = channelName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            pendingStartSeconds = 0
-            didAutoFallbackForCurrentVideo = false
-            self.currentTime = (time?.isFinite == true && (time ?? -1) >= 0) ? (time ?? 0) : 0
-            self.duration = (duration?.isFinite == true && (duration ?? -1) > 0) ? (duration ?? 0) : 0
-            updateNowPlayingInfo()
-            onActiveVideoChanged?(incomingId, currentTitle, currentChannelName)
+           !incomingId.isEmpty {
+            guard Self.isValidVideoId(incomingId) else {
+                return
+            }
+            if incomingId != currentVideoId {
+                currentVideoId = incomingId
+                currentTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                currentChannelName = channelName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                pendingStartSeconds = 0
+                didAutoFallbackForCurrentVideo = false
+                self.currentTime = (time?.isFinite == true && (time ?? -1) >= 0) ? (time ?? 0) : 0
+                self.duration = (duration?.isFinite == true && (duration ?? -1) > 0) ? (duration ?? 0) : 0
+                updateNowPlayingInfo()
+                onActiveVideoChanged?(incomingId, currentTitle, currentChannelName)
+            } else {
+                var metadataUpdated = false
+                if let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !cleanTitle.isEmpty,
+                   currentTitle.isEmpty {
+                    currentTitle = cleanTitle
+                    metadataUpdated = true
+                }
+                if let cleanChannel = channelName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !cleanChannel.isEmpty,
+                   currentChannelName.isEmpty {
+                    currentChannelName = cleanChannel
+                    metadataUpdated = true
+                }
+                if metadataUpdated, let activeId = currentVideoId {
+                    onActiveVideoChanged?(activeId, currentTitle, currentChannelName)
+                }
+            }
         } else {
             var metadataUpdated = false
             if let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -749,8 +921,14 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             self.duration = duration
         }
         if let time, time.isFinite, time >= 0 {
-            self.currentTime = time
-            if time > 1 { pendingStartSeconds = 0 }
+            if time > 1 {
+                pendingStartSeconds = 0
+                self.currentTime = time
+            } else if pendingStartSeconds > 1 {
+                self.currentTime = pendingStartSeconds
+            } else {
+                self.currentTime = time
+            }
         }
         if let muted {
             self.isMuted = muted
@@ -770,9 +948,11 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             guard let stateCode else { return }
             switch stateCode {
             case 1:
+                processTerminationRetries = 0
                 state = .playing
                 applyPendingSessionSettingsIfNeeded()
             case 2:
+                processTerminationRetries = 0
                 state = .paused
                 applyPendingSessionSettingsIfNeeded()
             case 3:
@@ -794,6 +974,14 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
                 switchToMinimalFallback()
             }
 
+        case "watchError":
+            let cleaned = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let cleaned, !cleaned.isEmpty {
+                state = .error(cleaned)
+            } else {
+                state = .error("Не удалось загрузить видео")
+            }
+
         case "error":
             guard let errorCode else { return }
             if (errorCode == 101 || errorCode == 150 || errorCode == 153),
@@ -813,7 +1001,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
     private func applyPendingSessionSettingsIfNeeded() {
         guard !hasAppliedPendingSessionSettings else { return }
         hasAppliedPendingSessionSettings = true
-        if abs(pendingPlaybackRate - 1.0) > 0.01 {
+        if abs(playbackRate - pendingPlaybackRate) > 0.01 || abs(pendingPlaybackRate - 1.0) > 0.01 {
             setPlaybackRate(pendingPlaybackRate)
         }
         if pendingMuted {
@@ -825,35 +1013,57 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
     // MARK: - WKNavigationDelegate
 
+    internal static func navigationDecision(
+        url: URL?,
+        isMainFrame: Bool,
+        isLinkActivated: Bool
+    ) -> (policy: WKNavigationActionPolicy, shouldOpenExternally: Bool) {
+        if !isMainFrame {
+            return (isAllowedSubframeNavigationURL(url) ? .allow : .cancel, false)
+        }
+
+        guard let url else {
+            return (.cancel, false)
+        }
+
+        if url.absoluteString.lowercased() == "about:blank" {
+            return (.allow, false)
+        }
+
+        if isLinkActivated {
+            return (.cancel, isAllowedExternalURL(url))
+        }
+
+        return (isAllowedMainFrameNavigationURL(url) ? .allow : .cancel, false)
+    }
+
     public func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
     ) {
-        if navigationAction.targetFrame?.isMainFrame == false {
-            decisionHandler(.allow)
-            return
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        let decision = Self.navigationDecision(
+            url: navigationAction.request.url,
+            isMainFrame: isMainFrame,
+            isLinkActivated: navigationAction.navigationType == .linkActivated
+        )
+        if decision.shouldOpenExternally, let url = navigationAction.request.url {
+            NSWorkspace.shared.open(url)
         }
+        decisionHandler(decision.policy)
+    }
 
-        guard let url = navigationAction.request.url else {
-            decisionHandler(.cancel)
-            return
+    public func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url, Self.isAllowedExternalURL(url) {
+            NSWorkspace.shared.open(url)
         }
-
-        if url.absoluteString == "about:blank" {
-            decisionHandler(.allow)
-            return
-        }
-
-        if navigationAction.navigationType == .linkActivated {
-            if Self.isAllowedExternalURL(url) {
-                NSWorkspace.shared.open(url)
-            }
-            decisionHandler(.cancel)
-            return
-        }
-
-        decisionHandler(Self.isAllowedMainFrameNavigationURL(url) ? .allow : .cancel)
+        return nil
     }
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -903,6 +1113,26 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         }
     }
 
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === _webView else { return }
+        _webView?.scrollableMenuRects = []
+        pendingNavigation = nil
+        activeNavigation = nil
+
+        guard currentVideoId != nil, state != .idle else {
+            return
+        }
+
+        if processTerminationRetries < Self.maxProcessTerminationRetries {
+            processTerminationRetries += 1
+            reloadCurrentVideoPreservingPosition()
+        } else {
+            pendingReloadTask?.cancel()
+            pendingReloadTask = nil
+            state = .error("Процесс плеера неожиданно завершился")
+        }
+    }
+
     // MARK: - Media Keys & Now Playing
 
     private func configureRemoteCommandCenterIfNeeded() {
@@ -911,25 +1141,25 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
+        let playToken = center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in self?.play() }
             return .success
         }
 
         center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
+        let pauseToken = center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in self?.pause() }
             return .success
         }
 
         center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+        let toggleToken = center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in self?.togglePlayPause() }
             return .success
         }
 
         center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        let seekToken = center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
@@ -937,6 +1167,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             Task { @MainActor [weak self] in self?.seek(to: target) }
             return .success
         }
+
+        remoteCommandTargets = (playToken, pauseToken, toggleToken, seekToken)
     }
 
     private func updateNowPlayingInfo() {
@@ -1128,9 +1360,57 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
       window.__velaPageSuperseded = false;
       window.__velaExplicitlyPaused = false;
-      window.addEventListener('pagehide', function() {
+      var observer = null;
+      var observingPlayer = null;
+      var timeInterval = null;
+      var startupWatchdog = null;
+      var mutationRafId = null;
+      var mutationThrottleTimer = null;
+
+      function teardownBridge() {
         window.__velaPageSuperseded = true;
-      });
+        if (observer && typeof observer.disconnect === 'function') {
+          try { observer.disconnect(); } catch (_) {}
+        }
+        observer = null;
+        observingPlayer = null;
+        if (timeInterval && typeof clearInterval === 'function') {
+          try { clearInterval(timeInterval); } catch (_) {}
+          timeInterval = null;
+        }
+        if (startupWatchdog && typeof clearInterval === 'function') {
+          try { clearInterval(startupWatchdog); } catch (_) {}
+          startupWatchdog = null;
+        }
+        if (mutationRafId && typeof cancelAnimationFrame === 'function') {
+          try { cancelAnimationFrame(mutationRafId); } catch (_) {}
+          mutationRafId = null;
+        }
+        if (mutationThrottleTimer && typeof clearTimeout === 'function') {
+          try { clearTimeout(mutationThrottleTimer); } catch (_) {}
+          mutationThrottleTimer = null;
+        }
+        if (menuSyncTimer && typeof clearTimeout === 'function') {
+          try { clearTimeout(menuSyncTimer); } catch (_) {}
+          menuSyncTimer = null;
+        }
+        if (menuSettleTimer1 && typeof clearTimeout === 'function') {
+          try { clearTimeout(menuSettleTimer1); } catch (_) {}
+          menuSettleTimer1 = null;
+        }
+        if (menuSettleTimer2 && typeof clearTimeout === 'function') {
+          try { clearTimeout(menuSettleTimer2); } catch (_) {}
+          menuSettleTimer2 = null;
+        }
+        if (typeof document.removeEventListener === 'function') {
+          document.removeEventListener('pointerdown', markUserInteraction, true);
+          document.removeEventListener('pointerup', markUserInteraction, true);
+          document.removeEventListener('click', markUserInteraction, true);
+          document.removeEventListener('keydown', markUserInteraction, true);
+        }
+      }
+
+      window.addEventListener('pagehide', teardownBridge);
 
       var playbackProgressed = false;
       var userInteracted = false;
@@ -1147,12 +1427,15 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       var stuckRecoveryAttempts = 0;
 
       function markUserInteraction(e) {
+        if (window.__velaPageSuperseded) return;
         if (e && e.isTrusted) {
           userInteracted = true;
           lastTrustedInteractionAt = Date.now();
         }
       }
       document.addEventListener('pointerdown', markUserInteraction, true);
+      document.addEventListener('pointerup', markUserInteraction, true);
+      document.addEventListener('click', markUserInteraction, true);
       document.addEventListener('keydown', markUserInteraction, true);
 
       function getPlayer() {
@@ -1174,6 +1457,13 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       }
 
       function getCurrentVideoId() {
+        if (isWatch) {
+          try {
+            var watchParams = new URLSearchParams(window.location.search);
+            var watchVideoId = watchParams.get('v');
+            if (watchVideoId) return watchVideoId;
+          } catch (_) {}
+        }
         try {
           var p = getPlayer();
           if (p && typeof p.getVideoData === 'function') {
@@ -1193,14 +1483,14 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         return '';
       }
 
-      function getCurrentMetadata() {
+      function getCurrentMetadata(expectedVideoId) {
         var title = '';
         var author = '';
         try {
           var p = getPlayer();
           if (p && typeof p.getVideoData === 'function') {
             var data = p.getVideoData();
-            if (data) {
+            if (data && (!expectedVideoId || !data.video_id || String(data.video_id) === expectedVideoId)) {
               title = data.title || '';
               author = data.author || '';
             }
@@ -1279,10 +1569,10 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
           if (pState === 1 && p && typeof p.pauseVideo === 'function' && typeof p.playVideo === 'function') {
             playVideoElement(v);
             setTimeout(function() {
-              if (v.paused && !v.ended && !userInteracted && !isUserPaused() && !window.__velaPageSuperseded) {
+              if (v.paused && !v.ended && (forceWake || !userInteracted) && !isUserPaused() && !window.__velaPageSuperseded) {
                 try { p.pauseVideo(); } catch (_) {}
                 setTimeout(function() {
-                  if (!v.ended && !userInteracted && !isUserPaused() && !window.__velaPageSuperseded) {
+                  if (!v.ended && (forceWake || !userInteracted) && !isUserPaused() && !window.__velaPageSuperseded) {
                     try { p.playVideo(); } catch (_) {}
                     if (v.paused) playVideoElement(v);
                   }
@@ -1307,7 +1597,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             if (p && typeof p.pauseVideo === 'function' && typeof p.playVideo === 'function') {
               try { p.pauseVideo(); } catch (_) {}
               setTimeout(function() {
-                if (!v.ended && !userInteracted && !isUserPaused() && !window.__velaPageSuperseded) {
+                if (!v.ended && (forceWake || !userInteracted) && !isUserPaused() && !window.__velaPageSuperseded) {
                   try { p.playVideo(); } catch (_) {}
                   playVideoElement(v);
                 }
@@ -1315,7 +1605,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
             } else {
               try { v.pause(); } catch (_) {}
               setTimeout(function() {
-                if (!v.ended && !userInteracted && !isUserPaused() && !window.__velaPageSuperseded) {
+                if (!v.ended && (forceWake || !userInteracted) && !isUserPaused() && !window.__velaPageSuperseded) {
                   playVideoElement(v);
                 }
               }, 100);
@@ -1325,20 +1615,37 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       }
 
       var lastReportedVideoId = '';
+      var embedBlockedSent = false;
+      var watchErrorSent = false;
       function reportVideoChangeIfNeeded() {
+        if (window.__velaPageSuperseded) return;
         if (isAdShowing()) return;
         var vid = getCurrentVideoId();
         if (!vid || vid === lastReportedVideoId) return;
+        var isInitialReport = (lastReportedVideoId === '');
         lastReportedVideoId = vid;
-        var meta = getCurrentMetadata();
+        watchErrorSent = false;
+        if (!isInitialReport) {
+          playbackProgressed = false;
+          lastObservedTime = -1;
+        }
+        var meta = getCurrentMetadata(vid);
         var v = getVideo();
+        var playerMatches = false;
+        try {
+          var p = getPlayer();
+          var pData = p && typeof p.getVideoData === 'function' ? p.getVideoData() : null;
+          playerMatches = !!(pData && pData.video_id && String(pData.video_id) === vid);
+        } catch (_) {}
+        var reportTime = (isInitialReport || playerMatches) && v && typeof v.currentTime === 'number' && isFinite(v.currentTime) ? v.currentTime : 0;
+        var reportDuration = (isInitialReport || playerMatches) && v && typeof v.duration === 'number' && isFinite(v.duration) ? v.duration : 0;
         post({
           type: 'videoChanged',
           videoId: vid,
           title: meta.title,
           channelName: meta.author,
-          time: (v && typeof v.currentTime === 'number') ? v.currentTime : 0,
-          duration: (v && typeof v.duration === 'number') ? v.duration : 0
+          time: reportTime,
+          duration: reportDuration
         });
       }
 
@@ -1353,16 +1660,47 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         }
       }
 
-      var embedBlockedSent = false;
       function checkEmbedError() {
-        if (!isEmbed || embedBlockedSent) return;
-        var err = document.querySelector('.ytp-error .ytp-error-content-wrap');
-        var hasOverlayErr = err && err.offsetParent !== null && (err.textContent || '').trim().length > 0;
-        var bodyText = (document.body && document.body.innerText) || '';
-        var hasErrorCode = bodyText.includes('Error code:');
-        if (hasOverlayErr || hasErrorCode) {
-          embedBlockedSent = true;
-          post({ type: 'embedBlocked' });
+        if (window.__velaPageSuperseded) return;
+        if (isEmbed && !embedBlockedSent) {
+          var errWrap = document.querySelector('.ytp-error .ytp-error-content-wrap');
+          var errRoot = errWrap || document.querySelector('.ytp-error');
+          if (!errRoot) return;
+          var isVisible = true;
+          if (errRoot.style && errRoot.style.display === 'none') {
+            isVisible = false;
+          } else if ('offsetParent' in errRoot && errRoot.offsetParent === null) {
+            var style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(errRoot) : null;
+            if (!style || style.display === 'none' || style.visibility === 'hidden') {
+              isVisible = false;
+            }
+          }
+          var errText = (errRoot.textContent || '').trim();
+          if (isVisible && errText.length > 0) {
+            embedBlockedSent = true;
+            post({ type: 'embedBlocked' });
+          }
+          return;
+        }
+        if (isWatch && !watchErrorSent) {
+          var watchErrRoot = document.querySelector('.ytp-error .ytp-error-content-wrap')
+            || document.querySelector('.ytp-error')
+            || document.querySelector('#error-screen yt-player-error-message-renderer');
+          if (!watchErrRoot) return;
+          var watchErrVisible = true;
+          if (watchErrRoot.style && watchErrRoot.style.display === 'none') {
+            watchErrVisible = false;
+          } else if ('offsetParent' in watchErrRoot && watchErrRoot.offsetParent === null) {
+            var watchStyle = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(watchErrRoot) : null;
+            if (!watchStyle || watchStyle.display === 'none' || watchStyle.visibility === 'hidden') {
+              watchErrVisible = false;
+            }
+          }
+          var watchErrText = (watchErrRoot.textContent || '').trim();
+          if (watchErrVisible && watchErrText.length > 0) {
+            watchErrorSent = true;
+            post({ type: 'watchError', message: watchErrText });
+          }
         }
       }
 
@@ -1476,7 +1814,54 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       }
 
       var timeIntervalStarted = false;
+      function ensureMutationObserver() {
+        if (window.__velaPageSuperseded || typeof MutationObserver !== 'function') return;
+        var player = getPlayer();
+        if (player) {
+          if (observingPlayer === player && observer) return;
+          if (observer && typeof observer.disconnect === 'function') {
+            try { observer.disconnect(); } catch (_) {}
+          }
+          observer = new MutationObserver(scheduleAttachVideoHooks);
+          observingPlayer = player;
+          try {
+            observer.observe(player, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ['class', 'style']
+            });
+          } catch (_) {}
+          return;
+        }
+        if (!observer && document.documentElement) {
+          observer = new MutationObserver(scheduleAttachVideoHooks);
+          try {
+            observer.observe(document.documentElement, { childList: true, subtree: true });
+          } catch (_) {}
+        }
+      }
+
+      function scheduleAttachVideoHooks() {
+        if (window.__velaPageSuperseded) return;
+        if (typeof requestAnimationFrame === 'function') {
+          if (mutationRafId !== null) return;
+          mutationRafId = requestAnimationFrame(function() {
+            mutationRafId = null;
+            if (!window.__velaPageSuperseded) attachVideoHooks();
+          });
+        } else {
+          if (mutationThrottleTimer !== null) return;
+          mutationThrottleTimer = setTimeout(function() {
+            mutationThrottleTimer = null;
+            if (!window.__velaPageSuperseded) attachVideoHooks();
+          }, 50);
+        }
+      }
+
       function attachVideoHooks() {
+        if (window.__velaPageSuperseded) return;
+        ensureMutationObserver();
         scheduleScrollableMenuSync(false);
         checkEmbedError();
         reportVideoChangeIfNeeded();
@@ -1554,7 +1939,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
 
         if (!timeIntervalStarted) {
           timeIntervalStarted = true;
-          setInterval(function() {
+          timeInterval = setInterval(function() {
+            if (window.__velaPageSuperseded) return;
             reportVideoChangeIfNeeded();
             var vid = getVideo();
             if (vid && !vid.paused) {
@@ -1565,9 +1951,9 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
         }
       }
 
-      var startupWatchdog = setInterval(function() {
+      startupWatchdog = setInterval(function() {
         if (playbackProgressed || userInteracted || isUserPaused() || window.__velaPageSuperseded || Date.now() > startupDeadline) {
-          clearInterval(startupWatchdog);
+          if (startupWatchdog && typeof clearInterval === 'function') clearInterval(startupWatchdog);
           startupWatchdog = null;
           return;
         }
@@ -1620,6 +2006,8 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       };
 
       window.velaSeek = function(sec) {
+        if (typeof sec !== 'number' || !isFinite(sec)) return;
+        sec = Math.max(0, sec);
         var p = getPlayer();
         if (p && typeof p.seekTo === 'function') { p.seekTo(sec, true); return; }
         var v = getVideo();
@@ -1627,14 +2015,19 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       };
 
       window.velaSeekBy = function(delta) {
+        if (typeof delta !== 'number' || !isFinite(delta)) return;
         var v = getVideo();
         if (!v) return;
+        var rawDuration = (typeof v.duration === 'number' && isFinite(v.duration) && v.duration > 0) ? v.duration : null;
         var target = Math.max(0, (v.currentTime || 0) + delta);
+        if (rawDuration !== null) target = Math.min(rawDuration, target);
         window.velaSeek(target);
-        post({ type: 'timeUpdate', time: target, duration: v.duration || 0 });
+        post({ type: 'timeUpdate', time: target, duration: rawDuration || 0 });
       };
 
       window.velaSetRate = function(rate) {
+        if (typeof rate !== 'number' || !isFinite(rate)) return;
+        rate = Math.min(4.0, Math.max(0.25, rate));
         var p = getPlayer();
         if (p && typeof p.setPlaybackRate === 'function') p.setPlaybackRate(rate);
         var v = getVideo();
@@ -1670,7 +2063,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       window.velaStop = function() {
         explicitlyPausedByBridge = true;
         window.__velaExplicitlyPaused = true;
-        window.__velaPageSuperseded = true;
+        teardownBridge();
         var v = getVideo();
         if (v) v.pause();
       };
@@ -1689,8 +2082,7 @@ public final class YouTubeEmbedPlayerEngine: NSObject, VideoPlaybackEngine, WKSc
       }, true);
       window.velaSyncScrollableMenus = syncScrollableMenus;
 
-      var observer = new MutationObserver(attachVideoHooks);
-      observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+      ensureMutationObserver();
       window.addEventListener('yt-navigate-finish', reportVideoChangeIfNeeded);
       window.addEventListener('popstate', reportVideoChangeIfNeeded);
       attachVideoHooks();

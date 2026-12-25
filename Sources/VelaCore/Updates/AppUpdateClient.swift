@@ -31,7 +31,8 @@ public struct SemanticVersion: Comparable, Hashable, Sendable, CustomStringConve
         if let dashIdx = trimmed.firstIndex(of: "-") {
             coreString = String(trimmed[..<dashIdx])
             let suffix = String(trimmed[trimmed.index(after: dashIdx)...])
-            guard !suffix.isEmpty else { return nil }
+            let segments = suffix.split(separator: ".", omittingEmptySubsequences: false)
+            guard !suffix.isEmpty, segments.allSatisfy({ !$0.isEmpty }) else { return nil }
             prereleasePart = suffix
         } else {
             coreString = trimmed
@@ -40,13 +41,13 @@ public struct SemanticVersion: Comparable, Hashable, Sendable, CustomStringConve
 
         let parts = coreString.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 2 || parts.count == 3 else { return nil }
-        guard let majorVal = Int(parts[0]), majorVal >= 0,
-              let minorVal = Int(parts[1]), minorVal >= 0 else {
+        guard let majorVal = Self.parseNonNegativeASCIIDecimal(parts[0]),
+              let minorVal = Self.parseNonNegativeASCIIDecimal(parts[1]) else {
             return nil
         }
         let patchVal: Int
         if parts.count == 3 {
-            guard let parsedPatch = Int(parts[2]), parsedPatch >= 0 else { return nil }
+            guard let parsedPatch = Self.parseNonNegativeASCIIDecimal(parts[2]) else { return nil }
             patchVal = parsedPatch
         } else {
             patchVal = 0
@@ -56,6 +57,25 @@ public struct SemanticVersion: Comparable, Hashable, Sendable, CustomStringConve
         self.minor = minorVal
         self.patch = patchVal
         self.prerelease = prereleasePart
+    }
+
+    private static func parseNonNegativeASCIIDecimal<S: StringProtocol>(_ raw: S) -> Int? {
+        guard !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return nil
+        }
+        return Int(raw)
+    }
+
+    private static func isASCIIDigits<S: StringProtocol>(_ raw: S) -> Bool {
+        !raw.isEmpty && raw.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func canonicalASCIIDigits(_ raw: Substring) -> Substring {
+        let stripped = raw.drop(while: { $0 == "0" })
+        if stripped.isEmpty {
+            return raw.suffix(1)
+        }
+        return stripped
     }
 
     public var description: String {
@@ -87,16 +107,23 @@ public struct SemanticVersion: Comparable, Hashable, Sendable, CustomStringConve
         let rParts = rhs.split(separator: ".", omittingEmptySubsequences: false)
         for (lSeg, rSeg) in zip(lParts, rParts) {
             if lSeg == rSeg { continue }
-            let lInt = Int(lSeg)
-            let rInt = Int(rSeg)
-            switch (lInt, rInt) {
-            case let (.some(li), .some(ri)):
-                return li < ri
-            case (.some, nil):
+            let lIsNum = isASCIIDigits(lSeg)
+            let rIsNum = isASCIIDigits(rSeg)
+            switch (lIsNum, rIsNum) {
+            case (true, true):
+                let lCanonical = canonicalASCIIDigits(lSeg)
+                let rCanonical = canonicalASCIIDigits(rSeg)
+                if lCanonical.count != rCanonical.count {
+                    return lCanonical.count < rCanonical.count
+                }
+                if lCanonical != rCanonical {
+                    return lCanonical < rCanonical
+                }
+            case (true, false):
                 return true
-            case (nil, .some):
+            case (false, true):
                 return false
-            case (nil, nil):
+            case (false, false):
                 return lSeg < rSeg
             }
         }
@@ -241,23 +268,34 @@ public extension AppUpdateService {
 
 private final class CachedAPIResponseStore: @unchecked Sendable {
     private let lock = NSLock()
-    private var etag: String?
-    private var data: Data?
+    private var entries: [String: (etag: String?, data: Data)] = [:]
 
-    func snapshot() -> (etag: String?, data: Data?) {
-        lock.withLock { (etag, data) }
+    func snapshot(for url: URL) -> (etag: String?, data: Data?) {
+        lock.withLock {
+            let entry = entries[url.absoluteString]
+            return (entry?.etag, entry?.data)
+        }
     }
 
-    func store(etag: String?, data: Data) {
+    func store(etag: String?, data: Data, for url: URL) {
         let trimmed = etag?.trimmingCharacters(in: .whitespacesAndNewlines)
         lock.withLock {
-            self.etag = (trimmed?.isEmpty == false) ? trimmed : nil
-            self.data = data
+            entries[url.absoluteString] = (
+                etag: (trimmed?.isEmpty == false) ? trimmed : nil,
+                data: data
+            )
         }
     }
 }
 
-private final class TrustedGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+private final class TrustedGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var blockedUntrustedRedirect = false
+
+    var didBlockUntrustedRedirect: Bool {
+        lock.withLock { blockedUntrustedRedirect }
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -268,12 +306,16 @@ private final class TrustedGitHubRedirectDelegate: NSObject, URLSessionTaskDeleg
         if let targetURL = request.url, GitHubReleaseUpdateClient.isAllowedReleaseURL(targetURL) {
             completionHandler(request)
         } else {
+            lock.withLock { blockedUntrustedRedirect = true }
             completionHandler(nil)
+            task.cancel()
         }
     }
 }
 
 public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
+    public static let maxAssetDownloadBytes: Int64 = 512 * 1024 * 1024
+
     public let owner: String
     public let repo: String
     public let releasesPageURL: URL
@@ -328,11 +370,37 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         includePrereleases: Bool,
         preferredArchitecture: UpdateArchitecture
     ) async throws -> AppReleaseLookup {
-        guard let apiURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=10") else {
+        let primaryURLString = includePrereleases
+            ? "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=30"
+            : "https://api.github.com/repos/\(owner)/\(repo)/releases/latest"
+        guard let apiURL = URL(string: primaryURLString) else {
             throw AppUpdateError.invalidResponse
         }
 
-        let cached = cachedAPIResponse.snapshot()
+        do {
+            return try await fetchAPIReleaseLookup(
+                from: apiURL,
+                includePrereleases: includePrereleases,
+                preferredArchitecture: preferredArchitecture
+            )
+        } catch AppUpdateError.httpError(404) where !includePrereleases {
+            guard let fallbackListURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=30") else {
+                throw AppUpdateError.httpError(404)
+            }
+            return try await fetchAPIReleaseLookup(
+                from: fallbackListURL,
+                includePrereleases: false,
+                preferredArchitecture: preferredArchitecture
+            )
+        }
+    }
+
+    private func fetchAPIReleaseLookup(
+        from apiURL: URL,
+        includePrereleases: Bool,
+        preferredArchitecture: UpdateArchitecture
+    ) async throws -> AppReleaseLookup {
+        let cached = cachedAPIResponse.snapshot(for: apiURL)
         var request = URLRequest(url: apiURL)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
@@ -341,12 +409,20 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
 
+        let redirectDelegate = TrustedGitHubRedirectDelegate()
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: redirectDelegate)
         } catch {
+            if redirectDelegate.didBlockUntrustedRedirect {
+                throw AppUpdateError.untrustedDownloadURL
+            }
             if error is CancellationError { throw error }
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain, nsErr.code == NSURLErrorCancelled, Task.isCancelled {
+                throw CancellationError()
+            }
             throw AppUpdateError.networkError(error.localizedDescription)
         }
 
@@ -366,7 +442,7 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         }
 
         if (200...299).contains(http.statusCode) {
-            cachedAPIResponse.store(etag: http.value(forHTTPHeaderField: "ETag"), data: data)
+            cachedAPIResponse.store(etag: http.value(forHTTPHeaderField: "ETag"), data: data, for: apiURL)
             return try Self.inspectLatestRelease(
                 from: data,
                 includePrereleases: includePrereleases,
@@ -397,25 +473,61 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         expectedBytes: Int64,
         onProgress: @escaping @Sendable (Double?) -> Void
     ) async throws -> (fileURL: URL, sha256Hex: String) {
+        try await downloadAsset(
+            from: url,
+            destinationDirectory: destinationDirectory,
+            filename: filename,
+            expectedBytes: expectedBytes,
+            maxBytes: Self.maxAssetDownloadBytes,
+            sessionConfiguration: nil,
+            onProgress: onProgress
+        )
+    }
+
+    func downloadAsset(
+        from url: URL,
+        destinationDirectory: URL,
+        filename: String,
+        expectedBytes: Int64,
+        maxBytes: Int64,
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        onProgress: @escaping @Sendable (Double?) -> Void
+    ) async throws -> (fileURL: URL, sha256Hex: String) {
         guard Self.isAllowedReleaseURL(url) else {
             throw AppUpdateError.untrustedDownloadURL
         }
+        guard expectedBytes <= maxBytes else {
+            throw AppUpdateError.networkError("Размер файла обновления превышает допустимый лимит.")
+        }
 
         try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-        let safeName = URL(fileURLWithPath: filename).lastPathComponent
-        let finalName = safeName.isEmpty || safeName == "." || safeName == ".." ? "Vela-update.dmg" : safeName
+        let trimmedInput = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = URL(fileURLWithPath: trimmedInput).lastPathComponent
+        let isUnsafeName = safeName.isEmpty || safeName == "." || safeName == ".." || safeName == "/" || safeName.contains("/")
+        let finalName = isUnsafeName ? "Vela-update.dmg" : safeName
         let destinationURL = destinationDirectory.appendingPathComponent(finalName)
+        guard destinationURL.standardizedFileURL.deletingLastPathComponent() == destinationDirectory.standardizedFileURL,
+              destinationURL.standardizedFileURL != destinationDirectory.standardizedFileURL else {
+            throw AppUpdateError.invalidResponse
+        }
         try? FileManager.default.removeItem(at: destinationURL)
 
         let coordinator = DownloadTaskCoordinator(
             destinationURL: destinationURL,
             expectedBytes: expectedBytes,
+            maxBytes: maxBytes,
             onProgress: onProgress
         )
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 600
+        let config: URLSessionConfiguration
+        if let sessionConfiguration {
+            config = sessionConfiguration
+        } else {
+            let ephemeral = URLSessionConfiguration.ephemeral
+            ephemeral.timeoutIntervalForRequest = 30
+            ephemeral.timeoutIntervalForResource = 600
+            config = ephemeral
+        }
         let downloadSession = URLSession(configuration: config, delegate: coordinator, delegateQueue: nil)
 
         var request = URLRequest(url: url)
@@ -487,7 +599,12 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         do {
             rawReleases = try JSONDecoder().decode([RawRelease].self, from: data)
         } catch {
-            throw AppUpdateError.invalidResponse
+            do {
+                let single = try JSONDecoder().decode(RawRelease.self, from: data)
+                rawReleases = [single]
+            } catch {
+                throw AppUpdateError.invalidResponse
+            }
         }
 
         var candidates: [CandidateRelease] = []
@@ -586,11 +703,13 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
                 selected = matchingEntry
             } else {
                 let rawHTML = String(decoding: latestData, as: UTF8.self)
+                let releaseBodyHTML = Self.extractReleaseBodyHTML(from: rawHTML)
+                let notes = releaseBodyHTML.map { Self.htmlToPlainText($0) } ?? ""
                 selected = AtomReleaseEntry(
                     tagName: latestTag,
                     version: latestVersion,
                     title: latestTag,
-                    notes: Self.htmlToPlainText(rawHTML),
+                    notes: notes,
                     publishedAt: nil,
                     htmlURL: finalURL
                 )
@@ -649,12 +768,20 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         request.setValue("Vela-macOS", forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml,application/atom+xml,application/xml", forHTTPHeaderField: "Accept")
 
+        let redirectDelegate = TrustedGitHubRedirectDelegate()
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: redirectDelegate)
         } catch {
+            if redirectDelegate.didBlockUntrustedRedirect {
+                throw AppUpdateError.untrustedDownloadURL
+            }
             if error is CancellationError { throw error }
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain, nsErr.code == NSURLErrorCancelled, Task.isCancelled {
+                throw CancellationError()
+            }
             throw AppUpdateError.networkError(error.localizedDescription)
         }
 
@@ -805,7 +932,7 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
             }
 
             let filename = parts[6]
-            guard !filename.isEmpty, filename != ".", filename != ".." else {
+            guard !filename.isEmpty, filename != ".", filename != "..", filename != "/", !filename.contains("/") else {
                 continue
             }
 
@@ -875,6 +1002,51 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         return Int64(total)
     }
 
+    static func extractReleaseBodyHTML(from html: String) -> String? {
+        let containerPatterns = [
+            "<div\\b[^>]*data-test-selector=(?:\"body-content\"|'body-content')[^>]*>",
+            "<div\\b[^>]*class=(?:\"[^\"]*\\bmarkdown-body\\b[^\"]*\"|'[^']*\\bmarkdown-body\\b[^']*')[^>]*>"
+        ]
+        guard let divTagRegex = try? NSRegularExpression(
+            pattern: "<(/?)div\\b[^>]*>",
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+
+        for pattern in containerPatterns {
+            guard let openRegex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+                continue
+            }
+            let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)
+            guard let openMatch = openRegex.firstMatch(in: html, range: fullRange) else {
+                continue
+            }
+
+            let contentStartNS = openMatch.range.location + openMatch.range.length
+            let nsHTML = html as NSString
+            var depth = 1
+            let searchRange = NSRange(location: contentStartNS, length: nsHTML.length - contentStartNS)
+            for tagMatch in divTagRegex.matches(in: html, range: searchRange) {
+                let isClose = tagMatch.range(at: 1).location != NSNotFound && tagMatch.range(at: 1).length > 0
+                if isClose {
+                    depth -= 1
+                    if depth == 0 {
+                        let innerLength = tagMatch.range.location - contentStartNS
+                        guard innerLength >= 0 else { break }
+                        return nsHTML.substring(with: NSRange(location: contentStartNS, length: innerLength))
+                    }
+                } else {
+                    let tagText = nsHTML.substring(with: tagMatch.range)
+                    if !tagText.hasSuffix("/>") {
+                        depth += 1
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     static func htmlToPlainText(_ html: String) -> String {
         var text = html
         if let stripped = try? NSRegularExpression(
@@ -888,6 +1060,9 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         }
         if let liOpenRegex = try? NSRegularExpression(pattern: "<li\\b[^>]*>", options: [.caseInsensitive]) {
             text = liOpenRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "\n• ")
+        }
+        if let cellCloseRegex = try? NSRegularExpression(pattern: "</(?:td|th)\\s*>", options: [.caseInsensitive]) {
+            text = cellCloseRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: " ")
         }
         if let blockCloseRegex = try? NSRegularExpression(
             pattern: "</(?:p|div|li|ul|ol|h[1-6]|tr|blockquote|pre)>",
@@ -1011,7 +1186,10 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         assetName: String
     ) -> String? {
         guard let releaseBody, !releaseBody.isEmpty else { return nil }
-        guard let regex = try? NSRegularExpression(pattern: "ed25519:([A-Za-z0-9+/=]{80,100})") else {
+        guard let regex = try? NSRegularExpression(
+            pattern: "ed25519:([A-Za-z0-9+/=]{80,100})",
+            options: [.caseInsensitive]
+        ) else {
             return nil
         }
 
@@ -1081,6 +1259,9 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         var bestScore = (-1, -1)
 
         for asset in assets {
+            guard !isExcludedAsset(filename: asset.name) else {
+                continue
+            }
             let lower = asset.name.lowercased()
             let formatScore: Int
             if lower.hasSuffix(".dmg") {
@@ -1111,11 +1292,27 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         return bestAsset
     }
 
+    private static func isExcludedAsset(filename: String) -> Bool {
+        let lower = filename.lowercased()
+        let tokens = Set(lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+        if tokens.contains("dsym") || tokens.contains("dsyms") || lower.contains(".dsym") {
+            return true
+        }
+        if tokens.contains("symbol") || tokens.contains("symbols") {
+            return true
+        }
+        if tokens.contains("source") || tokens.contains("sources") || tokens.contains("src") {
+            return true
+        }
+        return false
+    }
+
     private static func classifyAssetArchitecture(filename: String) -> AssetArchClassification {
         let lower = filename.lowercased()
         let tokens = Set(lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
 
         let hasArm64 = tokens.contains("arm64")
+            || tokens.contains("arm64e")
             || tokens.contains("aarch64")
             || tokens.contains("applesilicon")
             || tokens.contains("silicon")
@@ -1150,32 +1347,30 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
         let targetLower = assetName.lowercased()
         let lines = releaseBody.components(separatedBy: .newlines)
 
-        var previousNonEmptyLine = ""
+        var activeSectionAssets: Set<String> = []
         var unlabeledCandidates: [String] = []
 
         for line in lines {
-            let header = previousNonEmptyLine
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            defer {
-                if !trimmed.isEmpty {
-                    previousNonEmptyLine = line
-                }
+            let lineMentions = mentionedAssetFilenames(in: line)
+
+            if !lineMentions.isEmpty {
+                activeSectionAssets = lineMentions
+            } else if isSectionBoundaryLine(trimmed) {
+                activeSectionAssets = []
             }
 
             guard let value = extract(line) else {
                 continue
             }
 
-            let lineMentions = mentionedAssetFilenames(in: line)
-            let headerMentions = mentionedAssetFilenames(in: header)
-
             if lineMentions.contains(targetLower) {
                 return value
             }
-            if lineMentions.isEmpty && headerMentions.contains(targetLower) {
+            if lineMentions.isEmpty && activeSectionAssets == [targetLower] {
                 return value
             }
-            if lineMentions.isEmpty && headerMentions.isEmpty {
+            if lineMentions.isEmpty && activeSectionAssets.isEmpty {
                 unlabeledCandidates.append(value)
             }
         }
@@ -1185,6 +1380,15 @@ public final class GitHubReleaseUpdateClient: AppUpdateService, Sendable {
             return unlabeledCandidates.first
         }
         return nil
+    }
+
+    private static func isSectionBoundaryLine(_ trimmed: String) -> Bool {
+        if trimmed.hasPrefix("#") {
+            return true
+        }
+        guard trimmed.count >= 3 else { return false }
+        let chars = Set(trimmed)
+        return chars == ["-"] || chars == ["*"] || chars == ["_"] || chars == ["="]
     }
 
     private static func mentionedAssetFilenames(in text: String) -> Set<String> {
@@ -1396,20 +1600,24 @@ final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegate, @unch
     private let lock = NSLock()
     private let destinationURL: URL
     private let expectedBytes: Int64
+    private let maxBytes: Int64
     private let onProgress: @Sendable (Double?) -> Void
 
     private weak var task: URLSessionDownloadTask?
     private var session: URLSession?
     private var state: State = .idle
     private var moveError: Error?
+    private var terminalError: Error?
 
     init(
         destinationURL: URL,
         expectedBytes: Int64,
+        maxBytes: Int64 = GitHubReleaseUpdateClient.maxAssetDownloadBytes,
         onProgress: @escaping @Sendable (Double?) -> Void
     ) {
         self.destinationURL = destinationURL
         self.expectedBytes = expectedBytes
+        self.maxBytes = maxBytes
         self.onProgress = onProgress
     }
 
@@ -1454,6 +1662,10 @@ final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegate, @unch
 
     func cancel() {
         lock.lock()
+        if terminalError != nil {
+            lock.unlock()
+            return
+        }
         switch state {
         case .idle:
             state = .cancelledBeforeStart
@@ -1487,8 +1699,8 @@ final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegate, @unch
         if let targetURL = request.url, GitHubReleaseUpdateClient.isAllowedReleaseURL(targetURL) {
             completionHandler(request)
         } else {
+            failAndCancel(task: task, error: AppUpdateError.untrustedDownloadURL)
             completionHandler(nil)
-            finish(with: .failure(AppUpdateError.untrustedDownloadURL))
         }
     }
 
@@ -1499,6 +1711,13 @@ final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegate, @unch
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        if totalBytesWritten > maxBytes || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > maxBytes) {
+            failAndCancel(
+                task: downloadTask,
+                error: AppUpdateError.networkError("Размер файла обновления превышает допустимый лимит.")
+            )
+            return
+        }
         let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedBytes
         if total > 0 {
             let fraction = min(max(Double(totalBytesWritten) / Double(total), 0.0), 1.0)
@@ -1525,6 +1744,12 @@ final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegate, @unch
             storeMoveError(AppUpdateError.untrustedDownloadURL)
             return
         }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: location.path),
+           let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+           fileSize > maxBytes {
+            storeMoveError(AppUpdateError.networkError("Размер файла обновления превышает допустимый лимит."))
+            return
+        }
 
         do {
             try? FileManager.default.removeItem(at: destinationURL)
@@ -1540,6 +1765,13 @@ final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegate, @unch
         didCompleteWithError error: Error?
     ) {
         if let error {
+            lock.lock()
+            let recordedTerminalError = terminalError
+            lock.unlock()
+            if let recordedTerminalError {
+                finish(with: .failure(recordedTerminalError))
+                return
+            }
             let nsErr = error as NSError
             if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
                 finish(with: .failure(CancellationError()))
@@ -1559,6 +1791,17 @@ final class DownloadTaskCoordinator: NSObject, URLSessionDownloadDelegate, @unch
         } else {
             finish(with: .failure(AppUpdateError.invalidResponse))
         }
+    }
+
+    private func failAndCancel(task: URLSessionTask?, error: Error) {
+        lock.lock()
+        if terminalError == nil {
+            terminalError = error
+        }
+        let failure = terminalError ?? error
+        lock.unlock()
+        task?.cancel()
+        finish(with: .failure(failure))
     }
 
     private func storeMoveError(_ error: Error) {

@@ -22,7 +22,8 @@ public struct AuthCookie: Sendable, Equatable {
         self.name = name
         self.value = value
         self.domain = domain
-        self.path = path
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.path = trimmedPath.isEmpty ? "/" : trimmedPath
         self.isSecure = isSecure
         self.expiresDate = expiresDate
         self.isHostOnly = isHostOnly
@@ -75,9 +76,9 @@ public struct AuthCredentials: Sendable, Equatable {
 
     public let cookieHeader: String
     public let cookies: [AuthCookie]
-    public let sapisid: String?
-    public let sapisid1p: String?
-    public let sapisid3p: String?
+    private let storedSapisid: String?
+    private let storedSapisid1p: String?
+    private let storedSapisid3p: String?
     public let visitorData: String?
 
     public init(
@@ -90,19 +91,57 @@ public struct AuthCredentials: Sendable, Equatable {
     ) {
         self.cookieHeader = cookieHeader
         self.cookies = cookies
-        self.sapisid = sapisid
-        self.sapisid1p = sapisid1p
-        self.sapisid3p = sapisid3p
+        self.storedSapisid = sapisid
+        self.storedSapisid1p = sapisid1p
+        self.storedSapisid3p = sapisid3p
         self.visitorData = visitorData
     }
 
+    public var sapisid: String? {
+        activeSapisid(at: Date())
+    }
+
+    public var sapisid1p: String? {
+        activeSapisid1p(at: Date())
+    }
+
+    public var sapisid3p: String? {
+        activeSapisid3p(at: Date())
+    }
+
     public var isAuthenticated: Bool {
-        (sapisid?.isEmpty == false) || (sapisid3p?.isEmpty == false)
+        isAuthenticated(at: Date())
+    }
+
+    public func activeSapisid(at now: Date) -> String? {
+        guard !cookies.isEmpty else { return storedSapisid }
+        return Self.matchingCookies(cookies, for: Self.defaultInnerTubeURL, now: now)
+            .first(where: { $0.name == "SAPISID" })?.value
+    }
+
+    public func activeSapisid1p(at now: Date) -> String? {
+        guard !cookies.isEmpty else { return storedSapisid1p }
+        return Self.matchingCookies(cookies, for: Self.defaultInnerTubeURL, now: now)
+            .first(where: { $0.name == "__Secure-1PAPISID" })?.value
+    }
+
+    public func activeSapisid3p(at now: Date) -> String? {
+        guard !cookies.isEmpty else { return storedSapisid3p }
+        return Self.matchingCookies(cookies, for: Self.defaultInnerTubeURL, now: now)
+            .first(where: { $0.name == "__Secure-3PAPISID" })?.value
+    }
+
+    public func isAuthenticated(at now: Date) -> Bool {
+        (activeSapisid(at: now)?.isEmpty == false) || (activeSapisid3p(at: now)?.isEmpty == false)
     }
 
     public var cacheNamespace: String? {
-        guard isAuthenticated else { return nil }
-        let raw = "\(sapisid ?? "")|\(sapisid3p ?? "")|\(sapisid1p ?? "")"
+        cacheNamespace(at: Date())
+    }
+
+    public func cacheNamespace(at now: Date) -> String? {
+        guard isAuthenticated(at: now) else { return nil }
+        let raw = "\(activeSapisid(at: now) ?? "")|\(activeSapisid3p(at: now) ?? "")|\(activeSapisid1p(at: now) ?? "")"
         let digest = SHA256.hash(data: Data(raw.utf8))
         let prefix = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
         return "acct_\(prefix)"
@@ -116,20 +155,84 @@ public struct AuthCredentials: Sendable, Equatable {
             .joined(separator: "; ")
     }
 
+    private func seededBaseCookies(for targetURL: URL) -> [AuthCookie] {
+        guard cookies.isEmpty else { return cookies }
+        let defaultDomain = ".youtube.com"
+        var parsed: [AuthCookie] = []
+        var seenNames: Set<String> = []
+        for pair in cookieHeader.split(separator: ";") {
+            let trimmed = pair.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eqIdx = trimmed.firstIndex(of: "=") else { continue }
+            let name = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !value.isEmpty, seenNames.insert(name).inserted else { continue }
+            parsed.append(
+                AuthCookie(
+                    name: name,
+                    value: value,
+                    domain: defaultDomain,
+                    path: "/",
+                    isSecure: true,
+                    expiresDate: nil,
+                    isHostOnly: false
+                )
+            )
+        }
+        let fallbackSecrets: [(String, String?)] = [
+            ("SAPISID", storedSapisid),
+            ("__Secure-1PAPISID", storedSapisid1p),
+            ("__Secure-3PAPISID", storedSapisid3p)
+        ]
+        for (name, value) in fallbackSecrets {
+            if let value, !value.isEmpty, seenNames.insert(name).inserted {
+                parsed.append(
+                    AuthCookie(
+                        name: name,
+                        value: value,
+                        domain: defaultDomain,
+                        path: "/",
+                        isSecure: true,
+                        expiresDate: nil,
+                        isHostOnly: false
+                    )
+                )
+            }
+        }
+        _ = targetURL
+        return parsed
+    }
+
     public func mergingResponseCookies(
         _ responseCookies: [HTTPCookie],
         for responseURL: URL,
         targetURL: URL = AuthCredentials.defaultInnerTubeURL,
         now: Date = Date()
     ) -> AuthCredentials {
-        guard !responseCookies.isEmpty, !cookies.isEmpty,
+        guard !responseCookies.isEmpty,
               let responseHost = responseURL.host, !responseHost.isEmpty,
               let targetHost = targetURL.host, !targetHost.isEmpty else {
             return self
         }
 
-        var merged = cookies
+        let isHTTPSResponse = responseURL.scheme?.lowercased() == "https"
+        let lowerResponseHost = responseHost.lowercased()
+
+        // Prune expired cookies from existing store first.
+        var merged = seededBaseCookies(for: targetURL).filter { cookie in
+            cookie.expiresDate.map { $0 > now } ?? true
+        }
+
         for cookie in responseCookies {
+            if cookie.isSecure && !isHTTPSResponse {
+                continue
+            }
+            if cookie.name.hasPrefix("__Secure-") {
+                guard cookie.isSecure && isHTTPSResponse else {
+                    continue
+                }
+            }
+
+            let isHostOnly = !cookie.domain.hasPrefix(".")
             let authCookie = AuthCookie(
                 name: cookie.name,
                 value: cookie.value,
@@ -137,8 +240,20 @@ public struct AuthCredentials: Sendable, Equatable {
                 path: cookie.path,
                 isSecure: cookie.isSecure,
                 expiresDate: cookie.expiresDate,
-                isHostOnly: !cookie.domain.hasPrefix(".")
+                isHostOnly: isHostOnly
             )
+
+            if cookie.name.hasPrefix("__Host-") {
+                let rawPath = cookie.path.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard cookie.isSecure,
+                      isHTTPSResponse,
+                      isHostOnly,
+                      authCookie.normalizedDomain == lowerResponseHost,
+                      rawPath == "/" else {
+                    continue
+                }
+            }
+
             guard authCookie.matchesDomain(host: responseHost),
                   authCookie.matchesDomain(host: targetHost) else {
                 continue
@@ -207,17 +322,23 @@ public enum SAPISIDHasher {
         origin: String = "https://www.youtube.com",
         timestamp: Int = Int(Date().timeIntervalSince1970)
     ) -> String? {
+        let now = Date()
+        guard credentials.isAuthenticated(at: now) else { return nil }
         var components: [String] = []
 
-        if let primary = nonEmpty(credentials.sapisid) ?? nonEmpty(credentials.sapisid3p) {
+        let sapisid = nonEmpty(credentials.activeSapisid(at: now))
+        let oneP = nonEmpty(credentials.activeSapisid1p(at: now))
+        let threeP = nonEmpty(credentials.activeSapisid3p(at: now))
+
+        if let primary = sapisid ?? threeP {
             let hash = sha1Hex(timestamp: timestamp, secret: primary, origin: origin)
             components.append("SAPISIDHASH \(timestamp)_\(hash)")
         }
-        if let oneP = nonEmpty(credentials.sapisid1p) {
+        if let oneP {
             let hash = sha1Hex(timestamp: timestamp, secret: oneP, origin: origin)
             components.append("SAPISID1PHASH \(timestamp)_\(hash)")
         }
-        if let threeP = nonEmpty(credentials.sapisid3p) {
+        if let threeP {
             let hash = sha1Hex(timestamp: timestamp, secret: threeP, origin: origin)
             components.append("SAPISID3PHASH \(timestamp)_\(hash)")
         }

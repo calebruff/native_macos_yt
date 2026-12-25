@@ -17,6 +17,9 @@ struct VideoGridView: View {
     var emptySystemImage: String = "film.stack"
     var isExternallyLoading: Bool = false
     var openTabVideoIDs: Set<String> = []
+    var savedToWatchLaterVideoIDs: Set<String> = []
+    var watchLaterError: String? = nil
+    var onDismissWatchLaterError: (() -> Void)? = nil
     let onSelectVideo: (VideoItem) -> Void
     let onOpenChannel: (ChannelSummary) -> Void
     let onWatchLater: (VideoItem) -> Void
@@ -66,6 +69,42 @@ struct VideoGridView: View {
                 .frame(maxWidth: .infinity, minHeight: 360)
                 .padding()
             } else {
+                if let watchLaterError {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .foregroundStyle(.secondary)
+                        Text(watchLaterError)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer()
+                        if let onDismissWatchLaterError {
+                            Button {
+                                onDismissWatchLaterError()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Скрыть")
+                            .accessibilityLabel("Скрыть ошибку «Смотреть позже»")
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.secondary.opacity(0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                    )
+                    .padding(.horizontal, 20)
+                    .padding(.top, 14)
+                }
+
                 if let refreshError = store.refreshErrorMessage {
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle")
@@ -90,6 +129,7 @@ struct VideoGridView: View {
                         }
                         .buttonStyle(.plain)
                         .help("Скрыть")
+                        .accessibilityLabel("Скрыть ошибку")
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -110,6 +150,7 @@ struct VideoGridView: View {
                         VideoCardView(
                             video: video,
                             isOpenInTab: openTabVideoIDs.contains(video.id),
+                            isSavedToWatchLater: savedToWatchLaterVideoIDs.contains(video.id),
                             onSelect: { onSelectVideo(video) },
                             onOpenChannel: onOpenChannel,
                             onWatchLater: { onWatchLater(video) },
@@ -141,6 +182,7 @@ struct VideoGridView: View {
                 }
             }
         }
+        .id(store.source)
         .scrollIndicators(.automatic)
     }
 

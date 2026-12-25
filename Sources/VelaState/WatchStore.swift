@@ -1,6 +1,101 @@
 import Foundation
 import Observation
+import Synchronization
 import VelaCore
+
+// SwiftUI can start a new screen task before or after cancelling the old one.
+// Share a live read between overlapping appearances. Withdraw the last reader
+// synchronously so a new appearance never waits for a cancelled transport.
+private final class WatchRead<Result: Sendable>: Sendable {
+    private struct State {
+        var readers: Int = 1
+        var isFinished = false
+        var isCancelled = false
+        var task: Task<Result, Never>?
+    }
+
+    private let state = Mutex(State())
+    private let onDeactivated: @Sendable (WatchRead<Result>, Bool) -> Void
+
+    @MainActor
+    init(
+        onDeactivated: @escaping @Sendable (WatchRead<Result>, Bool) -> Void = { _, _ in },
+        _ operation: @escaping @MainActor @Sendable (WatchRead<Result>) async -> Result
+    ) {
+        self.onDeactivated = onDeactivated
+        let task = Task { @MainActor [self] in
+            defer {
+                self.markFinished()
+            }
+            return await operation(self)
+        }
+        state.withLock { state in
+            state.task = task
+            if state.isCancelled {
+                task.cancel()
+            }
+        }
+    }
+
+    var isActive: Bool {
+        state.withLock { !$0.isFinished && !$0.isCancelled && $0.readers > 0 }
+    }
+
+    func join() -> Bool {
+        state.withLock { state in
+            guard !state.isFinished, !state.isCancelled, state.readers > 0 else { return false }
+            state.readers += 1
+            return true
+        }
+    }
+
+    func markFinished() {
+        let shouldNotify = state.withLock { state -> Bool in
+            guard !state.isFinished else { return false }
+            let wasActive = !state.isCancelled && state.readers > 0
+            state.isFinished = true
+            return wasActive
+        }
+        if shouldNotify {
+            onDeactivated(self, false)
+        }
+    }
+
+    func cancel() {
+        let shouldNotify = state.withLock { state -> Bool in
+            let wasActive = !state.isFinished && !state.isCancelled && state.readers > 0
+            state.isCancelled = true
+            state.task?.cancel()
+            return wasActive
+        }
+        if shouldNotify {
+            onDeactivated(self, true)
+        }
+    }
+
+    @MainActor
+    func value() async -> Result {
+        guard let task = state.withLock({ $0.task }) else {
+            preconditionFailure("WatchRead task was not initialized")
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            let becameInactive = self.state.withLock { state -> Bool in
+                guard state.readers > 0 else { return false }
+                state.readers -= 1
+                guard state.readers == 0 else { return false }
+                let wasActive = !state.isFinished && !state.isCancelled
+                state.isCancelled = true
+                state.task?.cancel()
+                return wasActive
+            }
+            if becameInactive {
+                self.onDeactivated(self, true)
+            }
+        }
+    }
+}
 
 @MainActor
 @Observable
@@ -9,26 +104,59 @@ public final class WatchStore {
     public private(set) var activeVideoId: String
     public private(set) var activeVideoTitle: String
     public private(set) var activeChannelName: String
+    public private(set) var activeChannelId: String?
+    public var activeChannelAvatarURL: URL? {
+        if let avatar = details?.channelAvatarURL { return avatar }
+        guard video.id == activeVideoId, video.channelId == activeChannelId else { return nil }
+        return video.channelAvatarURL
+    }
+    var activeChannelSummary: ChannelSummary? {
+        guard let activeChannelId, !activeChannelId.isEmpty, !activeChannelName.isEmpty else { return nil }
+        return ChannelSummary(id: activeChannelId, title: activeChannelName, avatarURL: activeChannelAvatarURL)
+    }
 
     public private(set) var details: WatchDetails?
-    public private(set) var isLoadingDetails = false
+    @ObservationIgnored private var detailsRead: WatchRead<Bool>?
+    private var detailsReadActive = false
+    public var isLoadingDetails: Bool { detailsReadActive && detailsRead?.isActive == true }
     public private(set) var detailsError: String?
 
     public var isLiked: Bool { library.likes.value(for: activeVideoId, pending: pendingLike) }
+    public var isUpdatingLike: Bool { pendingLike != nil }
     public private(set) var likeCountText: String?
     public var isSubscribed: Bool {
         guard let activeChannelId else { return false }
         return library.subscriptions.value(for: activeChannelId, pending: pendingSubscription)
     }
+    public var isUpdatingSubscription: Bool { pendingSubscription != nil }
     public var isSavedToWatchLater: Bool {
         library.watchLater.value(for: activeVideoId, pending: pendingSave)
     }
-    public private(set) var actionMessage: String?
+    public var isUpdatingWatchLater: Bool { pendingSave != nil }
+    private enum ActionNotice {
+        case failure(String)
+        case watchLaterConfirmation(version: UInt64)
+    }
+    private var actionNotice: ActionNotice?
+    public var actionMessage: String? {
+        switch actionNotice {
+        case nil: return nil
+        case .failure(let message): return message
+        case .watchLaterConfirmation(let version):
+            // Observe the shared membership. A subsequent decision about this
+            // video invalidates the notice even if the value later flips back.
+            let saved = isSavedToWatchLater
+            guard library.watchLater.currentVersion(for: activeVideoId) == version else { return nil }
+            return saved ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
+        }
+    }
 
     public private(set) var comments: [CommentItem] = []
     public private(set) var commentsContinuation: String?
-    public private(set) var isLoadingComments = false
-    public private(set) var isLoadingMoreComments = false
+    @ObservationIgnored private var commentsRead: WatchRead<Void>?
+    private var commentsReadActive = false
+    public var isLoadingComments: Bool { !hasTriggeredCommentsLoad && commentsReadActive && commentsRead?.isActive == true }
+    public var isLoadingMoreComments: Bool { hasTriggeredCommentsLoad && commentsReadActive && commentsRead?.isActive == true }
     public private(set) var commentsError: String?
 
     private struct CommentCursor {
@@ -66,7 +194,6 @@ public final class WatchStore {
     private let onWatchLaterMutationConfirmed: (@MainActor (String, Bool, UInt64) -> Bool)?
     private let isWatchLaterIntentObsolete: (@MainActor (String, UInt64) -> Bool)?
     private let subscriptionLookup: (@MainActor (String) -> Bool?)?
-    private var activeChannelId: String?
     private var hasTriggeredCommentsLoad = false
     private var lastDetailsConfirmedCommentsAvailability = false
     private var loadedCommentTokens: Set<String> = []
@@ -74,6 +201,7 @@ public final class WatchStore {
     private var videoGeneration: UInt64 = 0
     private var detailsGeneration: UInt64 = 0
     private var commentsGeneration: UInt64 = 0
+    private var commentsReadGeneration: UInt64 = 0
 
     // App-managed stores always read the session's shared library. The public
     // initializer below also supports standalone playback and legacy callbacks.
@@ -125,6 +253,15 @@ public final class WatchStore {
         }
     }
 
+    private func updateChannel(id: String?, name: String) {
+        if let id, !id.isEmpty, id != activeChannelId {
+            activeChannelId = id
+            activeChannelName = name
+        } else if !name.isEmpty {
+            activeChannelName = name
+        }
+    }
+
     public func retarget(to newVideo: VideoItem, savedToWatchLater: Bool? = nil) {
         self.video = newVideo
         guard newVideo.id != activeVideoId else {
@@ -132,12 +269,7 @@ public final class WatchStore {
                 if !newVideo.title.isEmpty {
                     activeVideoTitle = newVideo.title
                 }
-                if !newVideo.channelName.isEmpty {
-                    activeChannelName = newVideo.channelName
-                }
-                if activeChannelId == nil {
-                    activeChannelId = newVideo.channelId
-                }
+                updateChannel(id: newVideo.channelId, name: newVideo.channelName)
             }
             return
         }
@@ -176,6 +308,7 @@ public final class WatchStore {
         videoGeneration &+= 1
         detailsGeneration &+= 1
         commentsGeneration &+= 1
+        commentsReadGeneration &+= 1
         pendingLike = nil
         pendingSubscription = nil
         pendingSave = nil
@@ -185,24 +318,48 @@ public final class WatchStore {
         activeChannelId = channelId
         details = nil
         detailsError = nil
-        isLoadingDetails = false
+        let previousDetailsRead = detailsRead
+        detailsRead = nil
+        detailsReadActive = false
+        previousDetailsRead?.cancel()
         likeCountText = nil
         if savedToWatchLater { library.watchLater.seed([videoId]) }
         if let channelId, subscriptionLookup?(channelId) == true {
             library.subscriptions.seed([channelId])
         }
-        actionMessage = nil
+        actionNotice = nil
         hasTriggeredCommentsLoad = false
         lastDetailsConfirmedCommentsAvailability = false
         loadedCommentTokens.removeAll()
         comments = []
         commentsContinuation = nil
-        isLoadingComments = false
-        isLoadingMoreComments = false
+        let previousCommentsRead = commentsRead
+        commentsRead = nil
+        commentsReadActive = false
+        previousCommentsRead?.cancel()
         commentsError = nil
         expandedReplies = [:]
         replyCursors = [:]
         loadingRepliesFor = []
+    }
+
+    public func cancelReads() {
+        replyGeneration &+= 1
+        detailsGeneration &+= 1
+        commentsGeneration &+= 1
+        commentsReadGeneration &+= 1
+
+        let previousDetailsRead = detailsRead
+        detailsRead = nil
+        detailsReadActive = false
+        previousDetailsRead?.cancel()
+
+        let previousCommentsRead = commentsRead
+        commentsRead = nil
+        commentsReadActive = false
+        previousCommentsRead?.cancel()
+
+        loadingRepliesFor.removeAll()
     }
 
     public func syncToVideo(videoId: String, using client: any InnerTubeService) async {
@@ -220,28 +377,80 @@ public final class WatchStore {
         await loadDetails(using: client)
     }
 
+    private nonisolated func notifyDetailsReadDeactivated(_ read: WatchRead<Bool>, cancelled: Bool) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.clearDetailsReadIfCurrent(read, bumpGeneration: cancelled)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.clearDetailsReadIfCurrent(read, bumpGeneration: cancelled)
+            }
+        }
+    }
+
+    private func clearDetailsReadIfCurrent(_ read: WatchRead<Bool>, bumpGeneration: Bool) {
+        guard detailsRead === read else { return }
+        detailsRead = nil
+        detailsReadActive = false
+        if bumpGeneration {
+            detailsGeneration &+= 1
+        }
+    }
+
+    private nonisolated func notifyCommentsReadDeactivated(_ read: WatchRead<Void>, cancelled: Bool) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.clearCommentsReadIfCurrent(read, bumpGeneration: cancelled)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.clearCommentsReadIfCurrent(read, bumpGeneration: cancelled)
+            }
+        }
+    }
+
+    private func clearCommentsReadIfCurrent(_ read: WatchRead<Void>, bumpGeneration: Bool) {
+        guard commentsRead === read else { return }
+        commentsRead = nil
+        commentsReadActive = false
+        if bumpGeneration {
+            commentsReadGeneration &+= 1
+        }
+    }
+
     public func loadDetails(using client: any InnerTubeService) async {
         _ = await performLoadDetails(using: client)
     }
 
     @discardableResult
-    private func performLoadDetails(using client: any InnerTubeService) async -> Bool {
-        guard !isLoadingDetails, canRead else { return false }
+    private func performLoadDetails(using client: any InnerTubeService) async -> (loaded: Bool, generation: UInt64) {
+        guard canRead else { return (false, detailsGeneration) }
+        if let read = detailsRead, read.join() {
+            let generation = detailsGeneration
+            return (await read.value(), generation)
+        }
+        detailsError = nil
+        detailsGeneration &+= 1
+        let targetDetailsGeneration = detailsGeneration
+        let read = WatchRead<Bool>(onDeactivated: { [weak self] finishedRead, cancelled in
+            self?.notifyDetailsReadDeactivated(finishedRead, cancelled: cancelled)
+        }) { [weak self] _ in
+            guard let self else { return false }
+            return await self.fetchDetails(using: client, targetDetailsGeneration: targetDetailsGeneration)
+        }
+        detailsRead = read
+        detailsReadActive = read.isActive
+        return (await read.value(), targetDetailsGeneration)
+    }
+
+    private func fetchDetails(using client: any InnerTubeService, targetDetailsGeneration: UInt64) async -> Bool {
+        guard canRead, detailsGeneration == targetDetailsGeneration else { return false }
         let targetVideoId = activeVideoId
         let targetVideoGeneration = videoGeneration
-        let targetDetailsGeneration = detailsGeneration
         let likeRead = library.likes.beginRead()
         let subscriptionRead = library.subscriptions.beginRead()
         let watchLaterRead = library.watchLater.beginRead()
-        isLoadingDetails = true
-        detailsError = nil
-        defer {
-            if detailsGeneration == targetDetailsGeneration,
-               videoGeneration == targetVideoGeneration,
-               activeVideoId == targetVideoId {
-                isLoadingDetails = false
-            }
-        }
 
         do {
             let loaded = try await client.fetchWatchDetails(videoId: targetVideoId)
@@ -253,17 +462,12 @@ public final class WatchStore {
                   || loaded.channelId != nil || !loaded.chapters.isEmpty || loaded.commentsContinuation != nil else {
                 throw InnerTubeError.invalidResponse
             }
-            details = loaded.preservingOmittedPresentation(from: details)
+            details = loaded.preservingOmittedPresentation(from: details, previousChannelId: activeChannelId)
             lastDetailsConfirmedCommentsAvailability = loaded.hasKnownCommentsAvailability
             if !loaded.title.isEmpty {
                 activeVideoTitle = loaded.title
             }
-            if !loaded.channelName.isEmpty {
-                activeChannelName = loaded.channelName
-            }
-            if let loadedChannelId = loaded.channelId, !loadedChannelId.isEmpty {
-                activeChannelId = loadedChannelId
-            }
+            updateChannel(id: loaded.channelId, name: loaded.channelName)
             if let liked = loaded.likeStatus,
                library.likes.observe(targetVideoId, value: liked, at: likeRead) {
                 likeCountText = loaded.likeCountText
@@ -296,6 +500,7 @@ public final class WatchStore {
     }
 
     public func reload(using client: any InnerTubeService) async {
+        guard canRead else { return }
         let hadCommentsActivityBeforeReload = hasTriggeredCommentsLoad
             || isLoadingComments
             || !comments.isEmpty
@@ -303,11 +508,13 @@ public final class WatchStore {
 
         detailsGeneration &+= 1
         let targetVideoGeneration = videoGeneration
-        let targetDetailsGeneration = detailsGeneration
-        isLoadingDetails = false
+        let previousDetailsRead = detailsRead
+        detailsRead = nil
+        detailsReadActive = false
+        previousDetailsRead?.cancel()
 
-        let didLoad = await performLoadDetails(using: client)
-        guard didLoad,
+        let (didLoad, targetDetailsGeneration) = await performLoadDetails(using: client)
+        guard didLoad, canRead,
               detailsGeneration == targetDetailsGeneration,
               videoGeneration == targetVideoGeneration else { return }
 
@@ -320,8 +527,11 @@ public final class WatchStore {
             || commentsError != nil
 
         commentsGeneration &+= 1
-        isLoadingComments = false
-        isLoadingMoreComments = false
+        commentsReadGeneration &+= 1
+        let previousCommentsRead = commentsRead
+        commentsRead = nil
+        commentsReadActive = false
+        previousCommentsRead?.cancel()
         hasTriggeredCommentsLoad = false
         loadedCommentTokens.removeAll()
         commentsError = nil
@@ -344,23 +554,50 @@ public final class WatchStore {
     }
 
     public func loadMoreComments(using client: any InnerTubeService) async {
-        guard let token = commentsContinuation, !isLoadingMoreComments, !isLoadingComments else { return }
-        let generation = commentsGeneration
-        let replacing = !hasTriggeredCommentsLoad
-        isLoadingComments = replacing
-        isLoadingMoreComments = !replacing
+        guard canRead, let token = commentsContinuation else { return }
+        if let read = commentsRead, read.join() { return await read.value() }
         commentsError = nil
-        defer {
-            if commentsGeneration == generation {
-                isLoadingComments = false
-                isLoadingMoreComments = false
-            }
+        commentsReadGeneration &+= 1
+        let targetGeneration = commentsGeneration
+        let targetReadGeneration = commentsReadGeneration
+        let read = WatchRead<Void>(onDeactivated: { [weak self] finishedRead, cancelled in
+            self?.notifyCommentsReadDeactivated(finishedRead, cancelled: cancelled)
+        }) { [weak self] _ in
+            guard let self else { return }
+            await self.fetchComments(
+                from: token,
+                generation: targetGeneration,
+                readGeneration: targetReadGeneration,
+                using: client
+            )
         }
+        commentsRead = read
+        commentsReadActive = read.isActive
+        await read.value()
+    }
+
+    private func fetchComments(
+        from token: String,
+        generation: UInt64,
+        readGeneration: UInt64,
+        using client: any InnerTubeService
+    ) async {
+        guard generation == commentsGeneration,
+              readGeneration == commentsReadGeneration,
+              canRead else { return }
+        let replacing = !hasTriggeredCommentsLoad
 
         let cursor = CommentCursor(next: token, seen: loadedCommentTokens)
-        guard let batch = await fetchCommentBatch(cursor, existing: replacing ? [] : comments,
-                                                  generation: generation, using: client),
-              generation == commentsGeneration, canRead else { return }
+        guard let batch = await fetchCommentBatch(
+            cursor,
+            existing: replacing ? [] : comments,
+            generation: generation,
+            readGeneration: readGeneration,
+            using: client
+        ),
+              generation == commentsGeneration,
+              readGeneration == commentsReadGeneration,
+              canRead else { return }
         // Publish a new cursor only once. The view task is keyed by this token.
         loadedCommentTokens = batch.cursor.seen
         commentsContinuation = batch.cursor.next
@@ -386,11 +623,15 @@ public final class WatchStore {
         _ initial: CommentCursor,
         existing: [CommentItem],
         generation: UInt64,
+        readGeneration: UInt64? = nil,
         replies: UInt64? = nil,
         using client: any InnerTubeService
     ) async -> (items: [CommentItem], cursor: CommentCursor)? {
         func isCurrent() -> Bool {
-            canRead && generation == commentsGeneration && (replies == nil || replies == replyGeneration)
+            canRead
+                && generation == commentsGeneration
+                && (readGeneration == nil || readGeneration == commentsReadGeneration)
+                && (replies == nil || replies == replyGeneration)
         }
         var cursor = initial
         cursor.error = nil
@@ -454,6 +695,7 @@ public final class WatchStore {
         guard isSessionActive?() ?? true else { return }
         let membership = library.likes
         let edit = membership.beginEdit(activeVideoId, value: !isLiked)
+        actionNotice = nil
         pendingLike = edit
         defer { if pendingLike == edit { pendingLike = nil } }
         do {
@@ -464,8 +706,9 @@ public final class WatchStore {
             // A retargeted tab still confirms the operation for its original ID.
             membership.confirm(edit)
         } catch {
+            if error is CancellationError { return }
             guard pendingLike == edit, !membership.supersedes(edit), isSessionActive?() ?? true else { return }
-            actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы оценить видео"
+            actionNotice = .failure((error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы оценить видео")
         }
     }
 
@@ -474,10 +717,11 @@ public final class WatchStore {
         let membership = library.watchLater
         let intent = beginWatchLaterMutation?(activeVideoId)
         guard intent != 0 else {
-            actionMessage = "Войдите в аккаунт для сохранения"
+            actionNotice = .failure("Войдите в аккаунт для сохранения")
             return
         }
         let edit = membership.beginEdit(activeVideoId, value: !isSavedToWatchLater, intent: intent)
+        actionNotice = nil
         pendingSave = edit
         defer { if pendingSave == edit { pendingSave = nil } }
         do {
@@ -491,12 +735,13 @@ public final class WatchStore {
                 onWatchLaterChanged?(edit.id, edit.value)
             }
             guard membership.confirm(edit), pendingSave == edit else { return }
-            actionMessage = edit.value ? "Добавлено в «Смотреть позже»" : "Удалено из «Смотреть позже»"
+            actionNotice = .watchLaterConfirmation(version: membership.currentVersion(for: edit.id))
         } catch {
+            if error is CancellationError { return }
             guard pendingSave == edit, isSessionActive?() ?? true, !membership.supersedes(edit),
                   isWatchLaterIntentObsolete?(edit.id, edit.intent) != true,
                   membership.value(for: edit.id) != edit.value else { return }
-            actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт для сохранения"
+            actionNotice = .failure((error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт для сохранения")
         }
     }
 
@@ -506,6 +751,9 @@ public final class WatchStore {
         let intent = beginSubscriptionMutation?(channelId)
         guard intent != 0 else { return }
         let edit = membership.beginEdit(channelId, value: !isSubscribed, intent: intent)
+        // The tab can close or advance to a different channel during the write.
+        let channel = edit.value ? activeChannelSummary : nil
+        actionNotice = nil
         pendingSubscription = edit
         defer { if pendingSubscription == edit { pendingSubscription = nil } }
         do {
@@ -518,11 +766,12 @@ public final class WatchStore {
             } else {
                 onSubscriptionChanged?(edit.id, edit.value)
             }
-            membership.confirm(edit)
+            membership.confirm(edit, channel: channel)
         } catch {
+            if error is CancellationError { return }
             guard pendingSubscription == edit, activeChannelId == edit.id,
                   isSessionActive?() ?? true, !membership.supersedes(edit) else { return }
-            actionMessage = (error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы подписаться"
+            actionNotice = .failure((error as? LocalizedError)?.errorDescription ?? "Войдите в аккаунт, чтобы подписаться")
         }
     }
 }

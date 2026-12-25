@@ -60,6 +60,7 @@ public final class FeedStore {
     @ObservationIgnored private var hasLoadedOnce = false
     @ObservationIgnored private(set) var needsRefreshAfterInsertion = false
     @ObservationIgnored private var requestGeneration: UInt64 = 0
+    @ObservationIgnored private var loadMoreGeneration: UInt64 = 0
     @ObservationIgnored private var committedGeneration: UInt64 = 0
     @ObservationIgnored private var itemMutationVersion: UInt64 = 0
     @ObservationIgnored private var removedVideoVersions: [String: UInt64] = [:]
@@ -172,7 +173,7 @@ public final class FeedStore {
             }
             return
         }
-        let keepExistingGrid = isLoading && !items.isEmpty && !isVisible
+        let keepExistingGrid = isLoading && !items.isEmpty && (!isVisible || activeRefreshReadVersion > readVersion)
         if isLoading, activeRefreshReadVersion < readVersion {
             requestGeneration &+= 1
             activeRefreshTask?.cancel()
@@ -188,11 +189,17 @@ public final class FeedStore {
     }
 
     @discardableResult
+    public func applyPendingWatchLaterPageIfNeeded() -> Bool {
+        applyPendingWatchLaterPage()
+    }
+
+    @discardableResult
     private func applyPendingWatchLaterPage() -> Bool {
         guard let page = pendingWatchLaterPage, isSessionStillActive() else { return false }
         pendingWatchLaterPage = nil
         if isLoadingMore {
             requestGeneration &+= 1
+            loadMoreGeneration &+= 1
             activeLoadMoreTask?.cancel()
             activeLoadMoreTask = nil
             isLoadingMore = false
@@ -202,6 +209,7 @@ public final class FeedStore {
         needsRefreshAfterInsertion = false
         items = preservingConfirmedRows(visible)
         resetPagination()
+        paginationReadVersion = page.externalVersion
         hasLoadedOnce = true
         lastRefreshedAt = Date()
         errorMessage = nil
@@ -240,11 +248,13 @@ public final class FeedStore {
     func performRefresh(using client: any InnerTubeService, force: Bool = false) async -> Bool {
         guard isSessionStillActive() else { return false }
         if isLoading {
-            guard force else { return false }
+            let canSupersedeCancelled = activeRefreshTask?.isCancelled == true
+            guard force || canSupersedeCancelled else { return false }
             activeRefreshTask?.cancel()
             activeRefreshTask = nil
         }
         requestGeneration &+= 1
+        loadMoreGeneration &+= 1
         let generation = requestGeneration
         let localStartVersion = itemMutationVersion
         activeRefreshMutationVersion = localStartVersion
@@ -335,7 +345,13 @@ public final class FeedStore {
                 fullTraversalStartExternalVersion = nil
                 fullTraversalGeneration = nil
             }
-            if itemMutationVersion == localStartVersion { needsRefreshAfterInsertion = false }
+            if itemMutationVersion == localStartVersion {
+                // A newer sidebar read can confirm a row still on screen and
+                // therefore see no insertion. Check again just before replacing
+                // the grid: the older cursor may start *after* the displaced row.
+                needsRefreshAfterInsertion = !reconcilesAll &&
+                    displacesNewerWatchLaterRow(with: filtered, at: readVersionAtStart)
+            }
             items = reconcilesAll ? preservingConfirmedRows(filtered) : filtered
             continuation = nextToken
             hasLoadedOnce = true
@@ -385,7 +401,10 @@ public final class FeedStore {
 
     public func loadMoreIfNeeded(currentItem: VideoItem, using client: any InnerTubeService) async {
         guard let token = continuation, !token.isEmpty,
-              paginationErrorMessage == nil, !isLoading, !isLoadingMore, isSessionStillActive() else {
+              paginationErrorMessage == nil,
+              !isLoading,
+              !isLoadingMore || activeLoadMoreTask?.isCancelled == true,
+              isSessionStillActive() else {
             return
         }
         let thresholdIndex = max(0, items.count - 5)
@@ -399,12 +418,21 @@ public final class FeedStore {
 
     public func loadMore(using client: any InnerTubeService) async {
         if applyPendingWatchLaterPage() { return }
+        let canSupersedeCancelledLoadMore = isLoadingMore && activeLoadMoreTask?.isCancelled == true
         guard let initialToken = continuation, !initialToken.isEmpty,
-              !isLoading, !isLoadingMore, isSessionStillActive() else {
+              !isLoading,
+              !isLoadingMore || canSupersedeCancelledLoadMore,
+              isSessionStillActive() else {
             return
+        }
+        if canSupersedeCancelledLoadMore {
+            activeLoadMoreTask?.cancel()
+            activeLoadMoreTask = nil
         }
 
         let generation = requestGeneration
+        loadMoreGeneration &+= 1
+        let currentLoadMoreGeneration = loadMoreGeneration
         let committedSnapshotAtStart = committedGeneration
         let filterLocalVersion = (paginationSnapshotGeneration == committedSnapshotAtStart)
             ? (paginationSnapshotLocalVersion ?? itemMutationVersion)
@@ -419,7 +447,7 @@ public final class FeedStore {
         paginationErrorMessage = nil
 
         defer {
-            if requestGeneration == generation {
+            if requestGeneration == generation, loadMoreGeneration == currentLoadMoreGeneration {
                 activeLoadMoreTask = nil
                 isLoadingMore = false
             }
@@ -442,9 +470,15 @@ public final class FeedStore {
                     nextToken = nil
                     break
                 }
-                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
+                guard requestGeneration == generation,
+                      loadMoreGeneration == currentLoadMoreGeneration,
+                      !Task.isCancelled,
+                      isSessionStillActive() else { return }
                 let nextPage = try await runLoadMoreStep(continuation: token, using: client)
-                guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
+                guard requestGeneration == generation,
+                      loadMoreGeneration == currentLoadMoreGeneration,
+                      !Task.isCancelled,
+                      isSessionStillActive() else { return }
                 pagesFetched += 1
                 newlyFetchedItems.append(contentsOf: nextPage.items)
                 let filteredPage = applyingMutations(
@@ -471,7 +505,10 @@ public final class FeedStore {
                 }
             }
 
-            guard requestGeneration == generation, !Task.isCancelled, isSessionStillActive() else { return }
+            guard requestGeneration == generation,
+                  loadMoreGeneration == currentLoadMoreGeneration,
+                  !Task.isCancelled,
+                  isSessionStillActive() else { return }
             let survivingExisting = applyingMutations(
                 to: items,
                 localStartVersion: filterLocalVersion,
@@ -509,7 +546,9 @@ public final class FeedStore {
             prefetchThumbnails(for: newlyFetchedItems.prefix(10))
         } catch {
             // Preserve traversal and token for an explicit retry of the same page.
-            guard requestGeneration == generation, committedGeneration == committedSnapshotAtStart,
+            guard requestGeneration == generation,
+                  loadMoreGeneration == currentLoadMoreGeneration,
+                  committedGeneration == committedSnapshotAtStart,
                   !Task.isCancelled, !(error is CancellationError), isSessionStillActive() else { return }
             paginationErrorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
@@ -542,6 +581,7 @@ public final class FeedStore {
 
     public func reset() {
         requestGeneration &+= 1
+        loadMoreGeneration &+= 1
         itemMutationVersion &+= 1
         pendingWatchLaterPage = nil
         removedVideoVersions.removeAll()
@@ -591,6 +631,15 @@ public final class FeedStore {
         let filtered = externalItemFilter?(rows, version) ?? rows
         guard let libraryMembership else { return filtered }
         return filtered.filter { libraryMembership.allowsRow($0.id, at: version) }
+    }
+
+    private func displacesNewerWatchLaterRow(with rows: [VideoItem], at version: UInt64) -> Bool {
+        guard source == .watchLater, let libraryMembership, !items.isEmpty else { return false }
+        let incoming = Set(rows.map(\.id))
+        return items.contains {
+            !incoming.contains($0.id) && libraryMembership.ids.contains($0.id)
+                && libraryMembership.currentVersion(for: $0.id) > version
+        }
     }
 
     private func commitMembership(_ page: FeedPageLoadOutcome) -> Bool {

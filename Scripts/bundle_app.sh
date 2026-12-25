@@ -3,9 +3,24 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="release"
-if [[ "${1:-}" == "--debug" ]]; then
-    CONFIG="debug"
-fi
+for arg in "$@"; do
+    case "$arg" in
+        --debug)
+            CONFIG="debug"
+            ;;
+        --release)
+            CONFIG="release"
+            ;;
+        -h|--help)
+            echo "Usage: Scripts/bundle_app.sh [--debug|--release]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
 
 if [[ -z "${DEVELOPER_DIR:-}" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
     ACTIVE_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
@@ -17,8 +32,12 @@ fi
 echo "Building Vela ($CONFIG)..."
 cd "$ROOT_DIR"
 
+EXTRA_FLAGS=()
 if [[ -n "${SWIFT_PM_FLAGS:-}" ]]; then
-    read -r -a EXTRA_FLAGS <<< "${SWIFT_PM_FLAGS}"
+    read -r -a EXTRA_FLAGS <<< "${SWIFT_PM_FLAGS}" || true
+fi
+
+if (( ${#EXTRA_FLAGS[@]} > 0 )); then
     swift build -c "$CONFIG" "${EXTRA_FLAGS[@]}" --product Vela
     BIN_DIR="$(swift build -c "$CONFIG" "${EXTRA_FLAGS[@]}" --show-bin-path)"
 else
@@ -40,6 +59,7 @@ if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
 fi
 
 echo "Signing Vela.app (ad-hoc)..."
+xattr -cr "$APP_DIR"
 codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
