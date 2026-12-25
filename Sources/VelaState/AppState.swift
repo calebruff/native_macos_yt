@@ -1705,6 +1705,34 @@ public final class AppState {
         watchStoresByTabID[tabID]
     }
 
+    public enum WatchAction {
+        case toggleLike
+        case toggleWatchLater
+        case toggleSubscription(channelId: String)
+    }
+
+    @discardableResult
+    public func performWatchAction(_ action: WatchAction, for tab: VideoTab) -> Task<Void, Never>? {
+        guard let liveTab = openVideoTabs.first(where: { $0.id == tab.id }),
+              liveTab.video.id == tab.video.id else { return nil }
+        let store = watchStoresByTabID[tab.id] ?? watchStore(for: liveTab)
+        guard store.activeVideoId == tab.video.id else { return nil }
+
+        // Each toggle captures its edit before its first suspension. Start it
+        // in this MainActor turn, before autoplay can retarget the same store.
+        return Task.immediate { @MainActor [innerTube] in
+            switch action {
+            case .toggleLike:
+                await store.toggleLike(using: innerTube)
+            case .toggleWatchLater:
+                await store.toggleWatchLater(using: innerTube)
+            case .toggleSubscription(let channelId):
+                guard store.activeChannelId == channelId else { return }
+                await store.toggleSubscribe(using: innerTube)
+            }
+        }
+    }
+
     public func watchStore(for tab: VideoTab) -> WatchStore {
         if let existing = watchStoresByTabID[tab.id] {
             if existing.activeVideoId != tab.video.id {

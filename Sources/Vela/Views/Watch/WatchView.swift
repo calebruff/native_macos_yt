@@ -446,10 +446,9 @@ struct WatchView: View {
                 .buttonStyle(.plain)
                 .disabled(channelId == nil || channelName.isEmpty)
 
-                if channelId != nil {
+                if let channelId {
                     Button {
-                        let targetStore = resolvedStore()
-                        Task { await targetStore.toggleSubscribe(using: appState.innerTube) }
+                        appState.performWatchAction(.toggleSubscription(channelId: channelId), for: tab)
                     } label: {
                         Text(isSubscribed ? "Вы подписаны" : "Подписаться")
                             .font(.subheadline.weight(.semibold))
@@ -472,8 +471,7 @@ struct WatchView: View {
 
                 HStack(spacing: 8) {
                     Button {
-                        let targetStore = resolvedStore()
-                        Task { await targetStore.toggleLike(using: appState.innerTube) }
+                        appState.performWatchAction(.toggleLike, for: tab)
                     } label: {
                         Label(
                             currentStore?.likeCountText ?? "Нравится",
@@ -486,8 +484,7 @@ struct WatchView: View {
                     .accessibilityLabel(isLiked ? "Убрать отметку «Нравится»" : "Отметить «Нравится»")
 
                     Button {
-                        let targetStore = resolvedStore()
-                        Task { await targetStore.toggleWatchLater(using: appState.innerTube) }
+                        appState.performWatchAction(.toggleWatchLater, for: tab)
                     } label: {
                         Label(
                             isSavedToWatchLater ? "Сохранено" : "Смотреть позже",

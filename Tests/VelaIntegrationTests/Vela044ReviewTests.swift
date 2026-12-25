@@ -497,7 +497,9 @@ struct Vela044ReviewTests {
         override func stopLoading() {}
     }
 
-    @Test func reusedPlayerRestoresOtherTabsSavedZeroOnNormalPlay() throws {
+    private func withOfflinePlayer(
+        _ check: (AppState, YouTubeEmbedPlayerEngine) async throws -> Void
+    ) async rethrows {
         defer { try? FileManager.default.removeItem(at: root) }
         @MainActor
         final class OfflineDelegate: NSObject, WKNavigationDelegate {
@@ -521,22 +523,90 @@ struct Vela044ReviewTests {
         let app = AppState(innerTube: service, playerEngine: player,
             auth: MockAuthSession(snapshotCache: snapshots, thumbnailPipeline: thumbs),
             snapshotCache: snapshots, thumbnailPipeline: thumbs)
-        app.openVideo(b)
-        let other = try #require(app.activeVideoTab)
-        player.handlePlayerEvent(type: "state", videoId: b.id, time: 40, stateCode: 1)
-        app.seekInTab(other.id, to: 0)
-        app.openVideo(a)
-        player.handlePlayerEvent(type: "videoChanged", videoId: b.id, title: "B", duration: 220, time: 0)
-        player.handlePlayerEvent(type: "state", videoId: b.id, time: 125, stateCode: 1)
-        try #require(app.openVideoTabs.map(\.video.id) == ["B", "B"])
-        try #require(!app.isTabLoadedInPlayer(other.id) && player.currentTime == 125)
-        app.selectVideoTab(other.id)
-        try #require(app.activeVideoTab?.session.currentTime == 0)
-        app.activatePlayback(for: other.id)
-        try #require(app.isTabLoadedInPlayer(other.id))
-        let current = player.currentTime
-        let stored = app.openVideoTabs.first { $0.id == other.id }?.session.currentTime
-        #expect(current == 0)
-        #expect(stored == current)
+        try await check(app, player)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func watchLaterTapSurvivesImmediateAutoplay(savedA: Bool, savedB: Bool) async throws {
+        try await withOfflinePlayer { app, player in
+            app.updateWatchLaterStatus(videoId: a.id, saved: savedA)
+            app.updateWatchLaterStatus(videoId: b.id, saved: savedB)
+            app.openVideo(a)
+            let tab = try #require(app.activeVideoTab)
+            let watch = app.watchStore(for: tab)
+            try #require(watch.isSavedToWatchLater == savedA)
+
+            let work = try #require(app.performWatchAction(.toggleWatchLater, for: tab))
+            // No actor hop between the tap and autoplay. A queued toggle would now target B.
+            player.handlePlayerEvent(type: "videoChanged", videoId: b.id, title: b.title, duration: 220, time: 0)
+            try #require(watch.activeVideoId == b.id && app.activeVideoTab?.video.id == b.id)
+            await work.value
+
+            let actions = await service.watchLaterActions
+            #expect(actions.map(\.videoId) == [a.id])
+            #expect(actions.map(\.add) == [!savedA])
+            #expect(app.isVideoInWatchLater(a.id) == !savedA)
+            #expect(app.isVideoInWatchLater(b.id) == savedB)
+            #expect(watch.isSavedToWatchLater == savedB && watch.actionMessage == nil)
+        }
+    }
+
+    @Test func likeAndSubscriptionTapsSurviveImmediateAutoplay() async throws {
+        try await withOfflinePlayer { app, player in
+            app.openVideo(a)
+            let tab = try #require(app.activeVideoTab)
+            let watch = app.watchStore(for: tab)
+            let channelId = try #require(watch.activeChannelId)
+            let like = try #require(app.performWatchAction(.toggleLike, for: tab))
+            let subscription = try #require(app.performWatchAction(.toggleSubscription(channelId: channelId), for: tab))
+            player.handlePlayerEvent(type: "videoChanged", videoId: b.id, title: b.title, duration: 220, time: 0)
+            try #require(watch.activeVideoId == b.id)
+            await like.value
+            await subscription.value
+
+            #expect(await service.likedActions.map(\.videoId) == [a.id])
+            #expect(await service.subscriptionActions.map(\.channelId) == [channelId])
+            let original = app.makeWatchStore(for: a)
+            #expect(original.isLiked && original.isSubscribed)
+            #expect(!watch.isLiked && !watch.isSubscribed)
+        }
+    }
+
+    @Test func staleWatchButtonCannotRetargetAnAutoplayedTab() async throws {
+        try await withOfflinePlayer { app, player in
+            app.openVideo(a)
+            let tab = try #require(app.activeVideoTab)
+            let watch = app.watchStore(for: tab)
+            player.handlePlayerEvent(type: "videoChanged", videoId: b.id, title: b.title, duration: 220, time: 0)
+            try #require(watch.activeVideoId == b.id)
+
+            let work = app.performWatchAction(.toggleWatchLater, for: tab)
+            await work?.value
+            #expect(work == nil)
+            #expect(watch.activeVideoId == b.id)
+            #expect(await service.watchLaterActions.isEmpty)
+        }
+    }
+
+    @Test func reusedPlayerRestoresOtherTabsSavedZeroOnNormalPlay() async throws {
+        try await withOfflinePlayer { app, player in
+            app.openVideo(b)
+            let other = try #require(app.activeVideoTab)
+            player.handlePlayerEvent(type: "state", videoId: b.id, time: 40, stateCode: 1)
+            app.seekInTab(other.id, to: 0)
+            app.openVideo(a)
+            player.handlePlayerEvent(type: "videoChanged", videoId: b.id, title: "B", duration: 220, time: 0)
+            player.handlePlayerEvent(type: "state", videoId: b.id, time: 125, stateCode: 1)
+            try #require(app.openVideoTabs.map(\.video.id) == ["B", "B"])
+            try #require(!app.isTabLoadedInPlayer(other.id) && player.currentTime == 125)
+            app.selectVideoTab(other.id)
+            try #require(app.activeVideoTab?.session.currentTime == 0)
+            app.activatePlayback(for: other.id)
+            try #require(app.isTabLoadedInPlayer(other.id))
+            let current = player.currentTime
+            let stored = app.openVideoTabs.first { $0.id == other.id }?.session.currentTime
+            #expect(current == 0)
+            #expect(stored == current)
+        }
     }
 }
